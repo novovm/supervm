@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["signal"] }
 mio = { version = "1.1.1", default-features = false, features = ["os-poll", "net"] }
 
 windows-service = "0.8.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"

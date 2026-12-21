@@ -705,6 +705,121 @@ fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr>
     Some(previous)
 }
 
+// Explicit process-local physical egress. Never override an explicit bind,
+// silently fall back to a tunnel, or change the system forwarding table.
+fn bind_asas_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
+    #[cfg(windows)]
+    if bind == SocketAddr::from(([0; 4], 0))
+        && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        return bind_physical_ipv4();
+    }
+    UdpSocket::bind(bind)
+}
+
+#[cfg(windows)]
+fn bind_physical_ipv4() -> std::io::Result<UdpSocket> {
+    use std::{io, net::Ipv4Addr, os::windows::io::AsRawSocket};
+    use windows_sys::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
+        Networking::WinSock::{
+            setsockopt, IpDadStatePreferred, WSAGetLastError, AF_INET, IPPROTO_IP, IP_UNICAST_IF,
+            SOCKADDR_IN,
+        },
+    };
+    let mut size = 15_360u32;
+    let mut candidates = Vec::new();
+    for _ in 0..3 {
+        let mut storage = vec![0u64; (size as usize).div_ceil(8)];
+        let mut ptr = storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the aligned buffer owns all linked entries for this iteration.
+        // Only copy indices, metrics and IPv4 values out of it.
+        unsafe {
+            let err = GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                std::ptr::null(),
+                ptr,
+                &mut size,
+            );
+            if err == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            while let Some(adapter) = ptr.as_ref() {
+                ptr = adapter.Next;
+                if adapter.OperStatus != IfOperStatusUp || adapter.FirstGatewayAddress.is_null() {
+                    continue;
+                }
+                let index = adapter.Anonymous1.Anonymous.IfIndex;
+                let mut row = MIB_IF_ROW2 {
+                    InterfaceIndex: index,
+                    ..Default::default()
+                };
+                // HardwareInterface is bit zero of InterfaceAndOperStatusFlags.
+                if index == 0
+                    || GetIfEntry2(&mut row) != 0
+                    || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+                {
+                    continue;
+                }
+                let mut addr = adapter.FirstUnicastAddress;
+                while let Some(item) = addr.as_ref() {
+                    addr = item.Next;
+                    let raw = item.Address.lpSockaddr;
+                    if item.DadState != IpDadStatePreferred
+                        || raw.is_null()
+                        || item.Address.iSockaddrLength < std::mem::size_of::<SOCKADDR_IN>() as i32
+                        || (*raw).sa_family != AF_INET
+                    {
+                        continue;
+                    }
+                    let ip = Ipv4Addr::from(
+                        (*raw.cast::<SOCKADDR_IN>())
+                            .sin_addr
+                            .S_un
+                            .S_addr
+                            .to_ne_bytes(),
+                    );
+                    if !ip.is_link_local() && !ip.is_loopback() && !ip.is_unspecified() {
+                        candidates.push((adapter.Ipv4Metric, index, ip));
+                    }
+                }
+            }
+        }
+        break;
+    }
+    candidates.sort_unstable();
+    let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    for (_, index, ip) in candidates {
+        let socket = match UdpSocket::bind((ip, 0)) {
+            Ok(socket) => socket,
+            Err(e) => {
+                failure = e;
+                continue;
+            }
+        };
+        // SAFETY: live socket and a network-order DWORD valid throughout the call.
+        unsafe {
+            if setsockopt(
+                socket.as_raw_socket() as _,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                index.to_be_bytes().as_ptr(),
+                4,
+            ) == 0
+            {
+                return Ok(socket);
+            }
+            failure = io::Error::from_raw_os_error(WSAGetLastError());
+        }
+    }
+    Err(failure)
+}
+
 /// Start discovery only on silent retransmission or transport unavailability.
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     config.validate().context(ClientFailureStage::Profile)?;
@@ -967,31 +1082,42 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        let stream = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                        // Only the authenticated relay fallback needs a private
+                        // candidate. Do not hold login for DNS or a silent server.
+                        let bind=config.bind_address;
+                        let discover=async {
+                            if config.uca.is_none() || bind.port()!=0 || (bind.is_ipv6() && !bind.ip().is_unspecified()){return None}
+                            let socket=bind_asas_udp(if bind.is_ipv4(){bind}else{SocketAddr::from(([0;4],0))}).ok()?;
+                            socket.set_nonblocking(true).ok()?;
+                            let addr=novovm_network::novorudp::stun::before_handshake(&socket).await?;
+                            Some((socket,addr,Instant::now()))
+                        };
+                        tokio::pin!(discover);
+                        let connect = carrier.connect(&address);
+                        tokio::pin!(connect);
+                        let mut binding = None;
+                        let mut finished = false;
+                        let stream = tokio::select! {
+                            result = &mut connect => result,
+                            candidate = &mut discover => {
+                                finished = true;
+                                binding = candidate;
+                                connect.await
+                            }
+                        }.context(ClientFailureStage::Transport)?;
                         let path = stream.path_observer();
                         let mut stream: CarrierStreamV1<'_> = stream.into();
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                         let mut moved = None;
-                        let mut binding=None;
                         let mut client =
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                         if let Some(uca) = &config.uca {
-                            // Only the authenticated relay fallback needs a private
-                            // candidate. Do not hold login for DNS or a silent server.
-                            let bind=config.bind_address;
-                            let discover=async {
-                                if bind.port()!=0 || (bind.is_ipv6() && !bind.ip().is_unspecified()){return None}
-                                let socket=UdpSocket::bind(if bind.is_ipv4(){bind}else{SocketAddr::from(([0;4],0))}).ok()?;
-                                socket.set_nonblocking(true).ok()?;
-                                let addr=novovm_network::novorudp::stun::before_handshake(&socket).await?;
-                                Some((socket,addr,Instant::now()))
-                            };
                             {
                                 let login=client.login(&config,uca,&identity);
                                 tokio::pin!(login);
                                 tokio::select!{
                                     result=&mut login=>result?,
-                                    candidate=discover=>{binding=candidate;login.await?;}
+                                    candidate=&mut discover, if !finished=>{binding=candidate;login.await?;}
                                 }
                             }
                             restore_hint();
@@ -1205,7 +1331,7 @@ impl ClientOwnerV1<'static> {
                 }
                 Err(error)
             });
-            primary.or_else(|_| UdpSocket::bind(bind))
+            primary.or_else(|_| bind_asas_udp(bind))
         } else if let Some(flight) = recovery
             .as_deref_mut()
             .filter(|_| bind.is_ipv4() && bind.port() == 0)
@@ -1214,7 +1340,7 @@ impl ClientOwnerV1<'static> {
             // the authenticated carrier is waiting for a new signed locator.
             if flight.ipv4.is_none() {
                 flight.ipv4 =
-                    Some(UdpSocket::bind(bind).map_err(|error| native_io_error(error.into()))?);
+                    Some(bind_asas_udp(bind).map_err(|error| native_io_error(error.into()))?);
             }
             flight
                 .ipv4
@@ -1222,7 +1348,7 @@ impl ClientOwnerV1<'static> {
                 .context("missing recovery socket")?
                 .try_clone()
         } else {
-            UdpSocket::bind(bind)
+            bind_asas_udp(bind)
         }
         .map_err(|error| native_io_error(error.into()))?;
         socket.set_nonblocking(true)?;
