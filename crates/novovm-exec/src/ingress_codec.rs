@@ -38,6 +38,9 @@ impl OpsWireV1Builder {
     }
 
     pub fn push(&mut self, op: OpsWireOp<'_>) -> Result<()> {
+        if matches!(op.opcode, 116 | 117) {
+            bail!("retired Classic payment opcode {}", op.opcode);
+        }
         if op.key.len() > u32::MAX as usize {
             bail!("ops-wire key too large: {}", op.key.len());
         }

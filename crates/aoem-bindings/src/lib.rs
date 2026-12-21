@@ -986,10 +986,8 @@ impl AoemDyn {
             .get::<AoemRingctVerifyBatchV1>(b"aoem_ringct_verify_batch_v1")
             .ok()
             .map(|f| *f);
-        let privacy_execute_v1 = lib
-            .get::<classic_privacy::AoemPrivacyExecuteV1>(b"aoem_privacy_execute_v1")
-            .ok()
-            .map(|f| *f);
+        // Never bind the retired RingCT dispatcher, even on older runtime builds.
+        let privacy_execute_v1 = None;
         let kms_sign_v1: Option<AoemKmsSignV1> = lib
             .get::<AoemKmsSignV1>(b"aoem_kms_sign_v1")
             .ok()

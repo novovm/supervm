@@ -60,7 +60,7 @@ def build(args):
              else Path.home() / ".cache" / "novovm") / "crypto-wallet-android-arm64"
     env.update(CARGO_TARGET_DIR=str(cache), CARGO_BUILD_BUILD_DIR=str(cache))
     command = ["cargo", "build", "--target-dir", str(cache), "--locked", "--release", "--target", "aarch64-linux-android",
-               "--no-default-features", "--features", "native-uca-vulkan,mldsa,privacy-verify", "--lib",
+               "--no-default-features", "--features", "native-uca-vulkan,mldsa,k13-uca32", "--lib",
                "--manifest-path", "crates/ffi/aoem-ffi/Cargo.toml",
                "--message-format=json-render-diagnostics"]
     output = subprocess.check_output(command, cwd=args.aoem, env=env, encoding="utf-8")

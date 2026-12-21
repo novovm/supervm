@@ -14,7 +14,6 @@ const INSPECT_SEALED: &str = "InspectFeeSealedSpendLocations";
 const VERIFY_SEALED: &str = "VerifyFeeSealedTransfers";
 const VERIFY_OPCODE: u8 = 117;
 const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
-const VERIFY_CAPABILITY: &str = "compute_crypto_classic_privacy_verify_v1";
 const VERIFY_RESULT_ID: &str = "classic-fee-sealed-verify";
 // 32 rows with public outputs and key images, with room for JSON metadata.
 const MAX_VERIFY_REPLY_BYTES: usize = 1024 * 1024;
@@ -203,21 +202,7 @@ impl From<WalletFeePolicy> for WirePolicy {
 
 impl AoemDyn {
     pub fn classic_fee_sealed_verifier(&self) -> Result<ClassicFeeSealedVerifier<'_>> {
-        ensure!(
-            self.supports_execute_ops_wire_v1() && self.supports_compute_result_take_v1(),
-            "loaded AOEM package lacks semantic dispatch and result ownership"
-        );
-        ensure!(
-            self.capabilities()?
-                .get(VERIFY_CAPABILITY)
-                .and_then(serde_json::Value::as_bool)
-                == Some(true),
-            "loaded AOEM package lacks the fee-sealed classic verifier"
-        );
-        Ok(ClassicFeeSealedVerifier {
-            handle: self.create_handle()?,
-            sequence: 0,
-        })
+        anyhow::bail!("retired Classic verifier cannot use unified dispatch")
     }
 
     /// Recover the parent lookup coordinates bound by each attachment.
