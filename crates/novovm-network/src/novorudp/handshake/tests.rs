@@ -2,6 +2,28 @@ use super::*;
 use crate::novorudp::{NovoRudpTransportFrameKindV0, NovoRudpTransportFrameV0};
 use std::io::ErrorKind;
 
+#[test]
+fn reverse_controls_front_load_without_more_sends_or_extending_expiry() {
+    let start = Instant::now();
+    let retry = Duration::from_millis(500);
+    for lifetime in [610, 2999, 3000, 3001, 7000, 10000] {
+        let deadline = start + Duration::from_millis(lifetime);
+        let mut at = start;
+        let mut step = 0;
+        let mut count = 0;
+        while at < deadline {
+            let next = control_retry(&mut step, at, deadline, retry);
+            assert!(next > at);
+            if count == 0 && lifetime >= 3000 {
+                assert!(next < at + retry);
+            }
+            at = next;
+            count += 1;
+        }
+        assert_eq!(count, lifetime.div_ceil(500));
+    }
+}
+
 fn keys() -> (TransportIdentity, TransportIdentity) {
     let a = crate::test_identity::key(31);
     let b = crate::test_identity::key(47);
@@ -152,8 +174,8 @@ fn receive_handshake(
     source_socket: &UdpSocket,
     destination: &UdpSocket,
     wall_ms: u64,
-    now: Instant,
-) -> Result<(Vec<u8>, SocketAddr)> {
+    mut now: Instant,
+) -> Result<(Vec<u8>, SocketAddr, Instant)> {
     let mut receiver = handshake_continuation::Receiver::new(now);
     for _ in 0..32 {
         let (wire, source) = receive(destination)?;
@@ -164,9 +186,11 @@ fn receive_handshake(
                 sender.receive_continuation_challenge(source.into(), &challenge, now)?;
             }
             handshake_continuation::Received::Pending => {}
-            handshake_continuation::Received::Complete(wire) => return Ok((wire, source)),
+            handshake_continuation::Received::Complete(wire) => return Ok((wire, source, now)),
             handshake_continuation::Received::Challenge => anyhow::bail!("unexpected challenge"),
         }
+        // Drive paced fragments at the actual send deadline, within the same RTO.
+        now = now.max(sender.next_send);
         ensure!(
             sender.try_send(source_socket, wall_ms, now)?,
             "handshake continuation stalled"
@@ -205,7 +229,7 @@ fn lost_response_retries_same_native_handshake_and_live_channel_survives_expiry(
     let mut right_cache = HandshakeReplayCacheV1::default();
     assert!(left.try_send(&a, 1000, now)?);
     assert!(!right.try_send(&b, 1000, now)?);
-    let (offer, source) = receive_handshake(&mut left, &a, &b, 1000, now)?;
+    let (offer, source, now) = receive_handshake(&mut left, &a, &b, 1000, now)?;
     assert!(right
         .receive("127.0.0.1:1".parse()?, &offer, 1000, now, &mut right_cache)
         .is_err());
@@ -215,10 +239,11 @@ fn lost_response_retries_same_native_handshake_and_live_channel_survives_expiry(
         "signed offer alone is not liveness"
     );
     assert!(right.try_send(&b, 1000, now)?);
-    let (lost_response, _) = receive_handshake(&mut right, &b, &a, 1000, now)?;
+    let (lost_response, _, lost_at) = receive_handshake(&mut right, &b, &a, 1000, now)?;
     let later = now + Duration::from_millis(10);
+    assert!(lost_at <= later);
     assert!(left.try_send(&a, 1010, later)?);
-    let (retry, source) = receive_handshake(&mut left, &a, &b, 1010, later)?;
+    let (retry, source, later) = receive_handshake(&mut left, &a, &b, 1010, later)?;
     assert_eq!(retry, offer);
     right.receive(source, &retry, 1010, later, &mut right_cache)?;
     assert!(
@@ -226,7 +251,7 @@ fn lost_response_retries_same_native_handshake_and_live_channel_survives_expiry(
         "retry recreated encryption sequence state"
     );
     assert!(right.try_send(&b, 1010, later)?);
-    let (response, source) = receive_handshake(&mut right, &b, &a, 1010, later)?;
+    let (response, source, later) = receive_handshake(&mut right, &b, &a, 1010, later)?;
     assert_eq!(response, lost_response);
     let mut forged = response.clone();
     *forged.last_mut().unwrap() ^= 1;

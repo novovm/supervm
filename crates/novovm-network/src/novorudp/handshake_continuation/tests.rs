@@ -380,12 +380,16 @@ fn completed_cookie_tail_cannot_block_new_flight_or_repeat_verification() -> Res
     let bytes = vec![5; MAX_TRANSCRIPT_BYTES];
     let mut receiver = Receiver::new(now);
     let mut sender = Sender::new(&bytes)?;
+    let init = sender.datagram(&bytes)?;
     challenge(&mut receiver, source, &mut sender, &bytes, now)?;
     let flight = parts(&mut sender, &bytes)?;
     for part in &flight {
         receiver.receive(source, part, now)?;
     }
     assert!(receiver.pending.is_empty());
+    let later = now + Duration::from_millis(500);
+    assert!(matches!(receiver.receive(source, &init, later)?, Received::Pending));
+    assert_eq!(receiver.completed.len(), 1);
     for part in &flight {
         assert!(matches!(
             receiver.receive(source, part, now)?,

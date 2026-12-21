@@ -156,6 +156,9 @@ impl Sender {
         self.awaiting_cookie = false;
         Ok(true)
     }
+    pub(super) fn waiting_for_cookie(&self) -> bool {
+        self.awaiting_cookie
+    }
     pub(super) fn datagram(&self, transcript: &[u8]) -> Result<Vec<u8>> {
         ensure!(
             transcript.len() == usize::from(self.commitment.length),
@@ -323,6 +326,14 @@ impl Receiver {
         let flight = (source, packet.commitment.transfer);
         match packet.tag {
             INIT => {
+                // A lost response can make the initiator repeat its offer Init.
+                // Do not mint a second expiry for a completed transfer: that
+                // would re-open reassembly while the response is already in flight.
+                if self.completed.iter().any(|(peer, commitment, _)| {
+                    *peer == source && *commitment == packet.commitment
+                }) {
+                    return Ok(Received::Pending);
+                }
                 let expiry = if let Some(old) = self.pending.get(&flight) {
                     ensure!(
                         old.commitment == packet.commitment,
@@ -372,10 +383,8 @@ impl Receiver {
                     .map_err(|_| {
                         anyhow::anyhow!(crate::novorudp::diagnostics::HandshakeFailure::WrongCookie)
                     })?;
-                if self.completed.iter().any(|(address, commitment, expiry)| {
-                    *address == source
-                        && *commitment == packet.commitment
-                        && *expiry == deadline_ticks
+                if self.completed.iter().any(|(address, commitment, _)| {
+                    *address == source && *commitment == packet.commitment
                 }) {
                     return Ok(Received::Pending);
                 }

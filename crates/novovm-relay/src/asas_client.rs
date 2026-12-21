@@ -874,11 +874,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let started = Instant::now();
     // A manual endpoint is a dial hint only. Try it ahead of the authenticated
     // cache, with the same pinned transport identity and mandatory UCA login.
-    let last =
-        direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
+    let path = direct_hint_path(config, identity.public_key());
+    let last = path.as_deref().and_then(preferred_direct_hint);
+    let hint = path.map(|p| p.with_extension("locator"));
+    // Age is a scheduling hint only. An old private endpoint without recent
+    // signed routing material need not block the start of discovery.
+    let race_stale = config.carrier_fallback && config.server_address.is_none()
+        && last.is_some()
+        && hint.as_ref().is_some_and(|p| {
+            p.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_none_or(|age| age >= Duration::from_secs(30))
+        });
     let cached = last.or(config.server_address);
-    // Keep the original UDP flight alive. Only a successful retransmission
-    // without a challenge may start speculative directory work.
+    // Poll UDP first. Fresh or explicit routes keep the retransmission gate.
     let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
     let probe_config = config.clone();
     let probe_key = identity.clone();
@@ -924,15 +933,14 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             Err(error) if error.is::<NativePathUnavailable>() => ready = Some(Err(error)),
             Err(error) => return Err(error.context(ClientFailureStage::Transport)),
         },
-        _ = retry_rx => {}
+        _ = retry_rx => {},
+        _ = std::future::ready(()), if race_stale => {}
     }
     eprintln!("route-ms cache-miss={}", started.elapsed().as_millis());
     use novovm_network::discovery_control::decode_node_locator_v1;
     // A signed locator is only a short-lived route hint. Never cache
     // login, device grants or transport state. Consume before use so a failed
     // connection returns to discovery. Only a successful login may restore it.
-    let hint =
-        direct_hint_path(config, identity.public_key()).map(|path| path.with_extension("locator"));
     let prior = hint.as_ref().and_then(|path| {
         use std::io::Read;
         let mut bytes = Vec::new();

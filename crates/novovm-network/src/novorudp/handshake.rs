@@ -35,11 +35,32 @@ pub struct NativeHandshake {
     deadline: Instant,
     ttl_ms: u64,
     retry: Duration,
+    reverse_init_retry: u8,
+    finished_retry: u8,
     pending_finished: Option<finished::Pending>,
     cached_finished: Option<Vec<u8>>,
     ready: bool,
     awaiting_peer_data: Option<[u8; 16]>,
     session: Option<NativeUdpSession>,
+}
+
+// Once the signed peer transcript has been checked, a lost small control
+// datagram must not consume the entire residual budget one fixed RTO at
+// a time. Redistribute existing sends; no extra slot or deadline extension.
+fn control_retry(step: &mut u8, now: Instant, deadline: Instant, retry: Duration) -> Instant {
+    const QUARTERS: [u32; 6] = [1, 2, 3, 4, 6, 8];
+    if *step == 0 {
+        let slots = deadline.saturating_duration_since(now).as_nanos() / retry.as_nanos();
+        if slots < QUARTERS.len() as u128 || retry < Duration::from_millis(4) {
+            *step = QUARTERS.len() as u8;
+        }
+    }
+    let Some(&quarters) = QUARTERS.get(*step as usize) else {
+        return now + retry;
+    };
+    *step += 1;
+    let nanos = (retry.as_nanos() * u128::from(quarters)).div_ceil(4);
+    now + Duration::from_nanos(nanos as u64)
 }
 
 impl NativeHandshake {
@@ -114,6 +135,8 @@ impl NativeHandshake {
                 .context("handshake deadline overflow")?,
             ttl_ms,
             retry,
+            reverse_init_retry: 0,
+            finished_retry: 0,
             pending_finished: None,
             cached_finished: None,
             ready: false,
@@ -165,11 +188,19 @@ impl NativeHandshake {
                 return Ok(false);
             }
             self.next_send = sender.accepted_at(now, self.retry);
+            if !self.is_initiator && self.pending_finished.is_some() && sender.waiting_for_cookie() {
+                self.next_send = control_retry(
+                    &mut self.reverse_init_retry, now, self.deadline, self.retry,
+                );
+            }
             return Ok(true);
         }
         if try_send_datagram(io, wire, self.remote, now, budget)? {
             self.next_send = now + self.retry;
             if wire.starts_with(finished::MAGIC) {
+                self.next_send = control_retry(
+                    &mut self.finished_retry, now, self.deadline, self.retry,
+                );
                 if let Some(pending) = &mut self.pending_finished {
                     pending.sent();
                 }
