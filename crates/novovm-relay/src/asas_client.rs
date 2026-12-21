@@ -652,6 +652,17 @@ fn preferred_direct_hint(path: &Path) -> Option<SocketAddr> {
     direct_hint(path).or_else(|| direct_hint(&path.with_extension("previous")))
 }
 
+fn direct_candidates(manual: Option<SocketAddr>, path: Option<&Path>) -> Vec<SocketAddr> {
+    let mut addresses = Vec::new();
+    for addr in [manual, path.and_then(direct_hint),
+        path.and_then(|p| direct_hint(&p.with_extension("previous")))].into_iter().flatten() {
+        if !addresses.contains(&addr) {
+            addresses.push(addr);
+        }
+    }
+    addresses
+}
+
 fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     let Some(path) = direct_hint_path(config, device) else {
         return;
@@ -908,6 +919,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     // cache, with the same pinned transport identity and mandatory UCA login.
     let path = direct_hint_path(config, identity.public_key());
     let last = path.as_deref().and_then(preferred_direct_hint);
+    let candidates = direct_candidates(config.server_address, path.as_deref());
     let hint = path.map(|p| p.with_extension("locator"));
     // Age is a scheduling hint only. An old private endpoint without recent
     // signed routing material need not block the start of discovery.
@@ -925,16 +937,23 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let probe_key = identity.clone();
     let mut probe = Box::pin(async move {
         let mut retry = Some(retry_tx);
-        for addr in probe_config
-            .server_address
-            .into_iter()
-            .chain(last.filter(|a| Some(*a) != probe_config.server_address))
-        {
+        use novovm_network::{adaptive::*, policy::{Policy, RouteGate}};
+        // The validated ASAS profile allows direct dialing of this pinned server.
+        // Only local ordinals enter the planner. Never train on a UDP reply.
+        let mut gate = RouteGate::default();
+        let generation = gate.reconfigure(Policy::DirectAllowed)?;
+        let context = NetworkContext { scope: ScopeId::new()?, generation, kind: NetworkKind::Unknown };
+        let routes: Vec<_> = (0..candidates.len())
+            .map(|i| Candidate { id: i as u32, strategy: Strategy::UdpDirect }).collect();
+        let mut history = History::default();
+        let mut planner = Planner::new(context, &routes, CACHED_OFFER_WINDOW * 2, Instant::now())?;
+        while let Some(attempt) = planner.next(&mut history, &gate, Instant::now())? {
+            let addr = candidates[attempt.candidate.id as usize];
             let result = ClientOwnerV1::probe_native_transport(
                 &probe_config,
                 probe_key.clone(),
                 addr,
-                CACHED_OFFER_WINDOW,
+                CACHED_OFFER_WINDOW.min(attempt.remaining),
                 None,
                 false,
                 &mut retry,
@@ -942,7 +961,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             .await;
             match result {
                 Ok(client) => return Ok((client, addr)),
-                Err(error) if error.is::<NativePathUnavailable>() => continue,
+                Err(error) if error.is::<NativePathUnavailable>() => {
+                    if Instant::now() >= attempt.deadline { break; }
+                    planner.finish(&mut history, &gate, attempt.token, Feedback::TransportFailure, Instant::now())?;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -2711,6 +2733,8 @@ mod tests {
         assert_eq!(direct_hint(&path), Some(old));
         assert_eq!(direct_hint(&previous), Some(latest));
         assert_eq!(preferred_direct_hint(&path), Some(old));
+        assert_eq!(direct_candidates(Some(old), Some(&path)), vec![old, latest]);
+        assert_eq!(direct_candidates(None, Some(&path)), vec![old, latest]);
         std::fs::remove_file(&path)?;
         assert_eq!(preferred_direct_hint(&path), Some(latest));
         std::fs::write(&path, "truncated")?;

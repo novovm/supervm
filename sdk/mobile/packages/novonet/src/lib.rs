@@ -15,6 +15,7 @@ use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
+    adaptive, policy,
     discovery_control::{
         decode_uca_node_locator_v2, native_chain_query_address, native_only_query_endpoint,
         serve_locator_phase_v1, DiscoveryClient, PublicReadReferralUnsupported,
