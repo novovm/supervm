@@ -208,6 +208,18 @@ impl VerifiedFeeSealedOriginBatch<'_> {
                 && review.policy == self.fee_policy(),
             "reviewed origins or fee policy changed"
         );
+        // Reject an impossible grant payer before either protected key is
+        // touched. Membership is necessary, never proof of the hidden input.
+        // Payment outputs have no public account and cannot be treated as grants.
+        for ring in spend.resolved().ring_origins() {
+            if ring.iter().all(|source| source.issuance_account.is_some()) {
+                ensure!(
+                    ring.iter()
+                        .any(|source| source.issuance_account.as_ref() == Some(review.payer)),
+                    "reviewed payer absent from certified issuance ring"
+                );
+            }
+        }
         let parent = self.parent();
         let account = AccountId::Bytes32(*review.payer);
         let key = spend_key_ref_v1(review.controller)?;

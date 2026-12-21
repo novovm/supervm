@@ -534,7 +534,11 @@ pub(crate) fn indexed_classic_origin(
         raw,
     )?;
     let e = recipient.evidence;
+    let AccountId::Bytes32(owner) = &packet.claims[0].account else {
+        anyhow::bail!("Classic enrollment requires a 32-byte UCA payer")
+    };
     Ok(ReplayedConfidentialOutput {
+        issuance_account: Some(*owner),
         output_index: recipient.output_index,
         transaction_hash: Sha256::digest(raw).into(),
         transaction_public_key: e[..32].try_into()?,

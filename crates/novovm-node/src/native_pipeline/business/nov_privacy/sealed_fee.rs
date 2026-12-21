@@ -650,6 +650,7 @@ mod tests {
             std::array::from_fn(|ordinal| {
                 let index = (input * RING_SIZE + ordinal + 1) as u8;
                 ReplayedConfidentialOutput {
+                    issuance_account: None,
                     output_index: u64::from(index),
                     transaction_hash: [20 + input as u8; 32],
                     transaction_public_key: [22 + input as u8; 32],
