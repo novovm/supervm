@@ -158,6 +158,7 @@ pub struct NativeClientAdmissionSnapshotV1 {
 
 #[derive(Default)]
 pub struct NativePoll {
+    pub received_datagrams: usize,
     pub frames: Vec<NativeReceivedFrame>,
     pub rejected_datagrams: usize,
     pub rejection_reasons: NativeRejectCountsV1,
@@ -1354,6 +1355,7 @@ impl NativeEndpoint {
                 }
                 Err(error) => return Err(error.into()),
             };
+            result.received_datagrams += 1;
             let (length, source) = match &packet {
                 ReceivedDatagram::Borrowed(length, source) => (*length, *source),
                 ReceivedDatagram::Owned(bytes, source) => (bytes.len(), *source),

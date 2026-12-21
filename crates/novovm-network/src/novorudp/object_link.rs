@@ -226,6 +226,7 @@ pub struct NativeSendCompletion {
 #[must_use]
 #[derive(Default)]
 pub struct NativeLinkPoll {
+    pub received_datagrams: usize,
     pub rejected: usize,
     pub rejection_reasons: NativeRejectCountsV1,
     pub ack_progress: usize,
@@ -1110,6 +1111,7 @@ impl NativeObjectLink {
             }
         }
         let mut report = NativeLinkPoll {
+            received_datagrams: received.received_datagrams,
             rejected: rejected_datagrams,
             handshakes_sent: received.handshakes_sent,
             handshake_challenge_received: received.handshake_challenge_received,

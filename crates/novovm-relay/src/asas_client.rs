@@ -1118,7 +1118,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     }
                                     let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) }).ok()?;
                                     socket.set_nonblocking(true).ok()?;
-                                    let addr = novovm_network::novorudp::stun::before_handshake(&socket).await?;
+                                    let result = novovm_network::novorudp::stun::before_handshake(&socket).await;
+                                    if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                                        eprintln!("ASAS binding {} {}", socket.local_addr().ok()?.port(), result.map_or(0, |a| a.port()));
+                                    }
+                                    let addr = result?;
                                     let at = Instant::now();
                                     mapping.set((addr, at)).ok()?;
                                     Some((socket, addr, at))
@@ -1393,6 +1397,8 @@ impl ClientOwnerV1<'static> {
                 ttl: DEADLINE,
             },
         )?;
+        let trace = std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let port = readiness.local_addr()?.port();
         let mut rejected = false;
         let attempt = tokio::time::timeout(lifetime, async {
             let mut offers = 0usize;
@@ -1405,6 +1411,16 @@ impl ClientOwnerV1<'static> {
                 // ciphertext or Finished. The endpoint has already discarded
                 // these. Keep the SAME flight alive for a valid pinned response.
                 // A failed attempt with any rejection may never downgrade.
+                if trace && (report.handshakes_sent + report.received_datagrams
+                    + report.receive_errors + report.handshake_send_failures > 0) {
+                    use novovm_network::novorudp::diagnostics::NativeRejectReasonV1;
+                    eprintln!("ASAS udp {port} {} {} {} {} {} {} {} {}",
+                        first_offer.elapsed().as_millis(), report.handshakes_sent,
+                        report.received_datagrams, report.rejected,
+                        report.rejection_reasons.counts[NativeRejectReasonV1::UnknownSource as usize],
+                        report.receive_errors, report.handshake_send_failures,
+                        u8::from(report.handshake_challenge_received));
+                }
                 rejected |= report.rejected != 0;
                 if !challenged && report.handshake_challenge_received {
                     challenged = true;
@@ -1772,43 +1788,45 @@ impl<'a> ClientOwnerV1<'a> {
                         }
                         let Some(addr) = route.address else { continue };
                         changed.store(false, std::sync::atomic::Ordering::Release);
-                        let mut no_retry = None;
-                        let attempt = ClientOwnerV1::probe_native_transport(
-                            cfg,
-                            key.clone(),
-                            addr,
-                            pulse,
-                            Some(&mut flight),
-                            false,
-                            &mut no_retry,
-                        );
-                        tokio::pin!(attempt);
-                        let result = if pending.is_some() || Instant::now() >= refresh_at {
-                            let read = pending.get_or_insert_with(lookup);
-                            tokio::select! {
-                                result = &mut attempt => result,
-                                record = read => {
-                                    pending = None;
-                                    refresh_at = Instant::now() + pulse.max(wait);
-                                    if let Ok(record) = record {
-                                        if route.refresh(&record)? && route.address != Some(addr) {
-                                            // Let a challenged flight finish. Do not log in
-                                            // to a superseded address or mask rejection.
-                                            changed.store(true, std::sync::atomic::Ordering::Release);
-                                            match attempt.await {
-                                                Err(e) if !e.is::<NativePathUnavailable>() => return Err(e),
-                                                _ => {}
+                        let result = {
+                            let mut no_retry = None;
+                            let attempt = ClientOwnerV1::probe_native_transport(
+                                cfg,
+                                key.clone(),
+                                addr,
+                                pulse,
+                                Some(&mut flight),
+                                false,
+                                &mut no_retry,
+                            );
+                            tokio::pin!(attempt);
+                            if pending.is_some() || Instant::now() >= refresh_at {
+                                let read = pending.get_or_insert_with(lookup);
+                                tokio::select! {
+                                    result = &mut attempt => result,
+                                    record = read => {
+                                        pending = None;
+                                        refresh_at = Instant::now() + pulse.max(wait);
+                                        if let Ok(record) = record {
+                                            if route.refresh(&record)? && route.address != Some(addr) {
+                                                // Let a challenged flight finish. Do not log in
+                                                // to a superseded address or mask rejection.
+                                                changed.store(true, std::sync::atomic::Ordering::Release);
+                                                match attempt.await {
+                                                    Err(e) if !e.is::<NativePathUnavailable>() => return Err(e),
+                                                    _ => {}
+                                                }
+                                                wait = pulse / 4;
+                                                immediate = route.address.is_some();
+                                                continue;
                                             }
-                                            wait = pulse / 4;
-                                            immediate = route.address.is_some();
-                                            continue;
                                         }
+                                        attempt.await
                                     }
-                                    attempt.await
                                 }
+                            } else {
+                                attempt.await
                             }
-                        } else {
-                            attempt.await
                         };
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
@@ -1821,7 +1839,28 @@ impl<'a> ClientOwnerV1<'a> {
                                 }
                                 continue;
                             }
-                            Err(e) => return Err(e),
+                            Err(_) => {
+                                // Retire this flight completely. Never retry a rejected
+                                // handshake on a timer, or treat a wake as authority.
+                                // A newer signed route can start a separate handshake.
+                                eprintln!("ASAS probe retired");
+                                flight.ipv4 = None;
+                                pending = None;
+                                route.address = None;
+                                loop {
+                                    if wake.changed().await.is_err() {
+                                        return Err(anyhow::Error::new(NativePathUnavailable));
+                                    }
+                                    if let Ok(record) = lookup().await {
+                                        if route.refresh(&record)? && route.address.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                refresh_at = Instant::now() + pulse;
+                                immediate = true;
+                                continue;
+                            }
                             Ok(mut direct) => {
                                 if !route.current()? {
                                     continue;
@@ -1891,6 +1930,7 @@ impl<'a> ClientOwnerV1<'a> {
                 }, if probing && subscribed_worker.is_some() && matches!(self.readiness, Readiness::Carrier(_)) => {
                     probing = false;
                     let Ok((direct, worker, addr, route, wake)) = upgraded else {
+                        eprintln!("ASAS probe stopped");
                         eprintln!("ASAS native promotion failed; candidate discarded");
                         continue;
                     };

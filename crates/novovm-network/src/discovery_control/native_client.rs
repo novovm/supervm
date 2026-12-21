@@ -18,6 +18,23 @@ use std::net::{IpAddr, SocketAddr};
 
 // Diagnostics are a closed vocabulary. Do not print transport errors, remote
 // disconnect reasons, locator contents, transport keys or device identifiers.
+fn lookup_trace(seed: usize, event: &str, elapsed: Duration) {
+    if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("ASAS directory {seed} {event} {}", elapsed.as_millis());
+    }
+}
+
+fn locator_failure(error: &anyhow::Error) -> &'static str {
+    use crate::product_directory::ProductDirectoryErrorV1 as E;
+    match error.downcast_ref::<E>() {
+        Some(E::Expired) => "expired",
+        Some(E::NotYetValid) => "future",
+        Some(E::InvalidSignature) => "signature",
+        Some(E::RelayIdentityMismatch) => "identity",
+        _ => "invalid",
+    }
+}
+
 fn notify_mapping(
     last: &std::sync::Mutex<Option<(SocketAddr, u64)>>,
     next: Option<SocketAddr>,
@@ -712,7 +729,7 @@ impl NativeLocatorDiscoveryV1 {
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         seed: &NativeLocatorSeedV1,
-        target: Option<(&[u8], bool)>,
+        target: Option<(&[u8], Option<&std::sync::atomic::AtomicBool>)>,
         publication: Option<&PeerSignedRelayRecordV1>,
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
@@ -731,7 +748,9 @@ impl NativeLocatorDiscoveryV1 {
                 seed,
                 publication.map(|record| record.sequence),
             )
-            .await?;
+            .await.inspect_err(|_| {
+                if target.is_some() { lookup_trace(seed_index, "open", opened.elapsed()); }
+            })?;
         let mut client =
             DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
         if let Some(record) = publication {
@@ -954,13 +973,20 @@ impl NativeLocatorDiscoveryV1 {
             return Ok(None);
         }
         let found = if let Some((key, recovering)) = target {
+            lookup_trace(seed_index, "opened", opened.elapsed());
             let sent = tokio::time::Instant::now();
-            let mut reply = client.get_node_locator_v1(key).await?;
+            let read_error = |_: &anyhow::Error| lookup_trace(seed_index, "read", opened.elapsed());
+            let mut reply = client.get_node_locator_v1(key).await.inspect_err(read_error)?;
             // A listener may still be publishing after a move. Reuse this
             // authenticated stream on MISSING only, inside the original deadline.
-            if recovering && reply.is_none() {
-                tokio::time::sleep(sent.elapsed()).await;
-                reply = client.get_node_locator_v1(key).await?;
+            if let Some(first) = recovering.filter(|_| reply.is_none()) {
+                lookup_trace(seed_index, "missing", opened.elapsed());
+                // Stagger the two existing reads. Keep a publication grace period
+                // on the other seed (or the sole seed), not on every stream.
+                if self.seeds.len() == 1 || first.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(sent.elapsed()).await;
+                }
+                reply = client.get_node_locator_v1(key).await.inspect_err(read_error)?;
             }
             reply
                 .map(|record| {
@@ -971,16 +997,14 @@ impl NativeLocatorDiscoveryV1 {
                         now_ms()?,
                         identity,
                     )
+                    .inspect_err(|err| lookup_trace(seed_index, locator_failure(err), opened.elapsed()))
                 })
                 .transpose()?
         } else {
             None
         };
-        if found.is_some() {
-            finish_verified_locator_lookup(client.close()).await?;
-        } else {
-            client.close().await?;
-        }
+        // MISSING is already authenticated. Bound its close just like a hit.
+        finish_verified_locator_lookup(client.close()).await?;
         Ok(found)
     }
     /// Re-run for each new connection; cached IPs never replace the target key.
@@ -1048,7 +1072,7 @@ impl NativeLocatorDiscoveryV1 {
                         scope,
                         identity,
                         seed,
-                        Some((target, false)),
+                        Some((target, None)),
                         None,
                         None,
                         None,
@@ -1083,30 +1107,42 @@ impl NativeLocatorDiscoveryV1 {
             "pinned discovery target required"
         );
         use futures_util::{stream::FuturesUnordered, StreamExt};
+        let claimed = std::sync::atomic::AtomicBool::new(false);
+        let retry = recovering.then_some(&claimed);
         let mut readers = self
             .seeds
             .iter()
-            .map(|seed| {
-                tokio::time::timeout(
+            .enumerate()
+            .map(|(index, seed)| async move {
+                let start = tokio::time::Instant::now();
+                let reply = tokio::time::timeout(
                     Duration::from_secs(8),
                     self.exchange(
                         scope,
                         identity,
                         seed,
-                        Some((target, recovering)),
+                        Some((target, retry)),
                         None,
                         None,
                         None,
                         None,
                     ),
-                )
+                ).await;
+                (index + 1, start.elapsed(), reply)
             })
             .collect::<FuturesUnordered<_>>();
-        while let Some(reply) = readers.next().await {
-            if let Ok(Ok(Some(record))) = reply {
-                if accepts(&record)? {
-                    return Ok(record);
+        while let Some((seed, elapsed, reply)) = readers.next().await {
+            match reply {
+                Ok(Ok(Some(record))) => {
+                    if accepts(&record).inspect_err(|_| lookup_trace(seed, "route", elapsed))? {
+                        lookup_trace(seed, "verified", elapsed);
+                        return Ok(record);
+                    }
+                    lookup_trace(seed, "unusable", elapsed);
                 }
+                Ok(Ok(None)) => lookup_trace(seed, "missing", elapsed),
+                Ok(Err(_)) => lookup_trace(seed, "failed", elapsed),
+                Err(_) => lookup_trace(seed, "timeout", elapsed),
             }
         }
         anyhow::bail!("pinned service has no current authenticated discovery locator")
@@ -1388,6 +1424,16 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locator_failure_keeps_only_the_verified_error_class() {
+        use crate::product_directory::ProductDirectoryErrorV1 as E;
+        for (error, expected) in [(E::Expired, "expired"), (E::NotYetValid, "future"),
+            (E::InvalidSignature, "signature"), (E::RelayIdentityMismatch, "identity")] {
+            assert_eq!(locator_failure(&anyhow::Error::new(error).context("private")), expected);
+        }
+        assert_eq!(locator_failure(&anyhow::anyhow!("private")), "invalid");
+    }
 
     #[tokio::test]
     async fn listener_observers_notify_only_acknowledged_mapping_edges() -> Result<()> {
