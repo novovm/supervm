@@ -8,15 +8,6 @@ const OPCODE: u8 = 119;
 const KEY: &[u8] = b"compute.zk.nov_reward_v1";
 const ID: &str = "novovm-nov-reward";
 
-/// Borrowed only within protected wallet custody. Never a network payload.
-pub struct ClassicGrantOpening<'a> {
-    pub spend: &'a Zeroizing<[u8; 32]>,
-    pub view: &'a Zeroizing<[u8; 32]>,
-    pub position: u8,
-    pub recovery: Option<[u8; 32]>,
-    pub paths: [&'a [Option<super::NovWalletPathBranch>]; 2],
-}
-
 pub struct NovRewardSession {
     runtime: AoemExecSession,
     sequence: u64,
@@ -84,12 +75,7 @@ impl NovRewardSession {
             .runtime
             .handle
             .compute_result_take_v1(ID, self.sequence, size)?;
-        if tag == b"AOAP0001" {
-            ensure!(
-                (1..=size).contains(&result.len()),
-                "missing grant authorization proof"
-            );
-        } else if tag == b"AODP0001" {
+        if tag == b"AODP0001" {
             ensure!(
                 result.len() > 329 && result.len() <= size,
                 "missing Classic recipient proof"
@@ -150,85 +136,6 @@ impl NovRewardSession {
             );
             Ok(result)
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn prove_grant_authorization(
-        &mut self,
-        statement: &[u8; 2478],
-        opening: &ClassicGrantOpening<'_>,
-        payer: &[u8; 32],
-        epoch: u64,
-        controller: &[u8; 1952],
-        signature: &[u8; 3309],
-        domain: &[u8; 32],
-        transaction: &[u8; 32],
-        index: u64,
-    ) -> Result<Vec<u8>> {
-        let paths = opening.paths;
-        ensure!(
-            epoch != 0
-                && opening.position < 16
-                && paths.iter().all(|p| (1..=256).contains(&p.len())),
-            "invalid grant witness"
-        );
-        let depths = paths.map(|p| (p.len() as u16).to_be_bytes());
-        // Reserve the upper bound before copying any sensitive material.
-        let mut private = Zeroizing::new(Vec::with_capacity(
-            5500 + 34 * (paths[0].len() + paths[1].len()),
-        ));
-        private.extend_from_slice(payer);
-        private.extend(epoch.to_be_bytes());
-        private.extend_from_slice(controller);
-        private.extend_from_slice(signature);
-        private.extend_from_slice(&opening.spend[..]);
-        private.extend_from_slice(&opening.view[..]);
-        private.push(opening.position);
-        private.extend_from_slice(domain);
-        private.extend_from_slice(transaction);
-        private.extend(index.to_be_bytes());
-        private.push(u8::from(opening.recovery.is_some()));
-        if let Some(key) = &opening.recovery {
-            private.extend_from_slice(key);
-        }
-        for branch in paths.into_iter().flatten() {
-            private.push(u8::from(branch.is_some()));
-            if let Some(step) = branch {
-                private.push(step.bit);
-                private.extend_from_slice(&step.sibling);
-            }
-        }
-        self.call(
-            b"AOAP0001",
-            &[&depths[0], &depths[1], statement, &private],
-            Some(super::MAX_TRANSCRIPT),
-        )
-    }
-
-    /// Isolated Classic issuance authorization. Geometry belongs to the
-    /// verifier profile. The proof cannot select a verification key.
-    pub fn verify_grant_authorization(
-        &mut self,
-        depths: [u16; 2],
-        statement: &[u8; 2478],
-        proof: &[u8],
-    ) -> Result<()> {
-        ensure!(
-            depths.iter().all(|d| (1..=256).contains(d))
-                && (1..=super::MAX_TRANSCRIPT).contains(&proof.len()),
-            "invalid Classic grant proof profile or length"
-        );
-        self.call(
-            b"AOAV0001",
-            &[
-                &depths[0].to_be_bytes(),
-                &depths[1].to_be_bytes(),
-                statement,
-                proof,
-            ],
-            None,
-        )?;
-        Ok(())
     }
 
     pub fn prove_first_recipient(
