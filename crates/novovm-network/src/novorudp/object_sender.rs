@@ -111,15 +111,19 @@ struct InitialFlight {
 }
 
 impl InitialFlight {
+    fn window_bytes(&self) -> usize {
+        let frames =
+            usize::try_from(OBJECT_WINDOW.saturating_add(self.extra)).unwrap_or(usize::MAX);
+        frames.saturating_mul(super::fragments::UDP_CHUNK_BYTES)
+    }
+
     fn recovering_offer_bytes(&self, first_missing: u64, received: u64) -> Option<usize> {
         // Only a hole with received data beyond it indicates pressure.
         // The unsent tail alone is not a loss report.
         if first_missing >= received {
             return None;
         }
-        let frames =
-            usize::try_from(OBJECT_WINDOW.saturating_add(self.extra)).unwrap_or(usize::MAX);
-        Some(frames.saturating_mul(super::fragments::UDP_CHUNK_BYTES))
+        Some(self.window_bytes())
     }
 
     fn observe(&mut self, sent: u64, previous: u64, received: u64, first_missing: u64) {
@@ -239,10 +243,18 @@ impl NativeObjectSender {
         self.terminal
     }
     // Advisory only for the next independent object. Do not split, cancel
-    // or renew an existing send. Ignore reliable carriers and closed gaps.
+    // or renew an existing send. Reliable carriers have no UDP flight.
     pub(super) fn recovering_offer_bytes(&self) -> Option<usize> {
         if self.terminal != ObjectSendState::Sending {
             return None;
+        }
+        let flight = self.flight.as_ref()?;
+        // A second large offer can arrive before the first ACK. While the
+        // current object needs more than one learned flight, size the next
+        // offer to that flight. This backlog is not a loss indication.
+        let remaining = (self.body.frame_count() as u64).saturating_sub(self.acknowledged_best);
+        if remaining > OBJECT_WINDOW.saturating_add(flight.extra) {
+            return Some(flight.window_bytes());
         }
         let first = self
             .last_plan
@@ -252,9 +264,7 @@ impl NativeObjectSender {
             .first()?
             .start;
         let received = (self.body.frame_count() as u64).checked_sub(self.last_missing?)?;
-        self.flight
-            .as_ref()?
-            .recovering_offer_bytes(first, received)
+        flight.recovering_offer_bytes(first, received)
     }
 
     pub(crate) fn session_id(&self) -> [u8; 16] {

@@ -122,6 +122,25 @@ fn early_ack(
 }
 
 #[test]
+fn input_offer_tracks_udp_backlog_before_first_feedback() -> Result<()> {
+    let (_left, _right, _a, _b, mut sender, now) = initial_prefix(64)?;
+    assert_eq!(sender.recovering_offer_bytes(), None);
+    sender.pace_initial_udp();
+    assert_eq!(
+        sender.recovering_offer_bytes(),
+        Some(OBJECT_WINDOW as usize * UDP_CHUNK_BYTES)
+    );
+    sender.on_ack(
+        &gap_ack(&sender, 1, 64, 127)?,
+        now + Duration::from_millis(293),
+    )?;
+    assert_eq!(sender.recovering_offer_bytes(), None);
+    assert_eq!(sender.status(), ObjectSendState::Sending);
+    assert_eq!(sender.initial, 64);
+    Ok(())
+}
+
+#[test]
 fn input_offer_follows_confirmed_holes_not_the_unsent_tail() {
     let mut flight = InitialFlight::default();
     flight.observe(64, 0, 48, 48);
