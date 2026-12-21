@@ -377,6 +377,32 @@ impl ReadSnapshot {
         Ok(())
     }
 
+    /// Read the controller witnesses from the very same certified spend parent.
+    pub fn grant_controller_paths(
+        &self,
+        batch: &crate::native_pipeline::business::nov_privacy::VerifiedFeeSealedOriginBatch<'_>,
+        review: &crate::native_pipeline::business::nov_privacy::LocalSpendReview<'_>,
+        depths: [u16; 2],
+    ) -> Result<crate::native_pipeline::business::nov_privacy::note_state::PrivateNovSpendPaths>
+    {
+        let p = batch.parent();
+        finalized_header::check_spend_tip(p, &self.tip)?;
+        ensure!(
+            depths.iter().all(|n| (1..=256).contains(n)),
+            "invalid grant controller geometry"
+        );
+        crate::native_pipeline::business::nov_privacy::note_state::read_controller_paths(
+            &self.nodes,
+            p.chain_id,
+            &p.genesis_config_commitment,
+            p.parent_state_root,
+            review.payer,
+            review.epoch,
+            novovm_protocol::uca_spend::spend_key_ref_v1(review.controller)?,
+            depths,
+        )
+    }
+
     // In the isolated enrollment prefix only, one issuance per block starts
     // at H2. The slot is a lookup hint, never evidence of issuance.
     #[cfg(feature = "isolated-classic-reward")]

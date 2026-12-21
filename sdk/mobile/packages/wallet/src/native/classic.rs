@@ -52,12 +52,24 @@ impl ApprovedClassicSpend<'_> {
         resolver: &mut InstalledNovRecipientState,
         verifier: &MldsaRuntime,
         runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
-        opening: &novovm_exec::nov_payment_proof::ClassicGrantOpening<'_>,
+        history: &novovm_node::native_pipeline::service::network::ReadSnapshot,
+        controller_depths: [u16; 2],
+        spend: &Zeroizing<[u8; 32]>,
+        view: &Zeroizing<[u8; 32]>,
+        position: u8,
         check_consent: impl FnMut() -> Result<()>,
         approve: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
         sign_once: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
     ) -> Result<(ClassicSignatureEvidence, Vec<u8>)> {
         let review = self.review;
+        let paths = history.grant_controller_paths(batch, &review, controller_depths)?;
+        let opening = novovm_exec::nov_payment_proof::ClassicGrantOpening {
+            spend,
+            view,
+            position,
+            recovery: paths.controller_recovery,
+            paths: [&paths.controller_length, &paths.controller_page],
+        };
         let mut proof = None;
         let evidence = self.sign(
             batch,
@@ -66,7 +78,7 @@ impl ApprovedClassicSpend<'_> {
             check_consent,
             |key, context, request| {
                 let first = approve(key, context, request)?;
-                proof = Some(batch.prove_local_grant(runtime, &review, &first, opening)?);
+                proof = Some(batch.prove_local_grant(runtime, &review, &first, &opening)?);
                 Ok(first)
             },
             sign_once,

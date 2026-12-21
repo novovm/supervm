@@ -614,10 +614,35 @@ pub fn read_private_nov_spend_proof_paths(
         .map(|(path, &depth)| pad_proof_path(path, depth))
         .collect::<Result<_>>()?;
 
-    let payer = Account::try_from(intent.payer.as_slice()).map_err(anyhow::Error::msg)?;
+    let mut paths = read_controller_paths(
+        reader,
+        public.chain_id,
+        &public.genesis,
+        public.anchor_state_root,
+        &intent.payer,
+        intent.authorization_epoch,
+        intent.spend_key_ref,
+        geometry.controller_depths,
+    )?;
+    paths.notes = notes;
+    Ok(paths)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_controller_paths(
+    reader: &dyn StateNodeReader,
+    chain: u64,
+    genesis: &[u8; 32],
+    root: [u8; 32],
+    account: &[u8],
+    epoch: u64,
+    management: [u8; 32],
+    depths: [u16; 2],
+) -> Result<PrivateNovSpendPaths> {
+    let payer = Account::try_from(account).map_err(anyhow::Error::msg)?;
     let mut controller_paths = Vec::new();
-    let record = read_account_authority_with(public.chain_id, &public.genesis, &payer, |key| {
-        let (value, path) = read_state_value_with_path(reader, public.anchor_state_root, key)?;
+    let record = read_account_authority_with(chain, genesis, &payer, |key| {
+        let (value, path) = read_state_value_with_path(reader, root, key)?;
         if value.is_some() {
             controller_paths.push(path);
         }
@@ -625,17 +650,17 @@ pub fn read_private_nov_spend_proof_paths(
     })?;
     ensure!(
         record.active
-            && record.current_spend_epoch == intent.authorization_epoch
-            && record.management_key_ref == intent.spend_key_ref,
+            && record.current_spend_epoch == epoch
+            && record.management_key_ref == management,
         "private NOV controller does not match the authorization at the verified head"
     );
     let [length, page] = <[_; 2]>::try_from(controller_paths)
         .ok()
         .context("private NOV controller does not use the one-page record format")?;
     Ok(PrivateNovSpendPaths {
-        notes,
-        controller_length: pad_proof_path(length, geometry.controller_depths[0])?,
-        controller_page: pad_proof_path(page, geometry.controller_depths[1])?,
+        notes: Vec::new(),
+        controller_length: pad_proof_path(length, depths[0])?,
+        controller_page: pad_proof_path(page, depths[1])?,
         controller_recovery: record.recovery_key_ref,
     })
 }
