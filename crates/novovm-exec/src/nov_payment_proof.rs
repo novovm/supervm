@@ -13,7 +13,7 @@ pub use destination::{
     FIRST_REWARD_DESTINATION_CONTEXT,
 };
 pub use k13::NovK13WalletApproval;
-pub use reward::NovRewardSession;
+pub use reward::{ClassicGrantOpening, NovRewardSession};
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";

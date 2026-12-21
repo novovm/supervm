@@ -379,7 +379,7 @@ impl ReadSnapshot {
 
     // In the isolated enrollment prefix only, one issuance per block starts
     // at H2. The slot is a lookup hint, never evidence of issuance.
-    #[cfg(all(test, feature = "isolated-classic-reward"))]
+    #[cfg(feature = "isolated-classic-reward")]
     pub(crate) fn enrollment_origin(
         &mut self,
         spend: &crate::native_pipeline::execution::plan::BatchContext,

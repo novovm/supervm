@@ -19,6 +19,7 @@ type Signature = Zeroizing<[u8; MLDSA65_SIGNATURE_BYTES]>;
 const CONTROL: &[u8] = b"NOV/Classic/UCA/controller/v1";
 const ONCE: &[u8] = b"NOV/Classic/UCA/once/v2";
 
+#[derive(Clone, Copy)]
 pub struct LocalSpendReview<'a> {
     pub payer: &'a NodeHash,
     pub epoch: u64,
@@ -109,6 +110,91 @@ fn verify_rows(
 }
 
 impl VerifiedFeeSealedOriginBatch<'_> {
+    #[cfg(feature = "iroh-transport")]
+    fn grant_frame(
+        &self,
+        spend: &super::sealed_fee::VerifiedFeeSealedSpendWithOrigins<'_>,
+        key: &Key,
+        digest: NodeHash,
+    ) -> Result<[u8; 2478]> {
+        let parent = self.parent();
+        let [ring] = spend.resolved().ring_origins() else {
+            anyhow::bail!("expected one certified grant input")
+        };
+        let [image] = spend.verified().key_images() else {
+            anyhow::bail!("expected one signed key image")
+        };
+        let mut frame = Vec::with_capacity(2478);
+        frame.extend(parent.chain_id.to_be_bytes());
+        frame.extend(parent.genesis_config_commitment);
+        frame.extend(parent.parent_state_root);
+        frame.extend(spend.resolved().origin_statement().commitment());
+        frame.extend(spend.signed_transaction_sha256());
+        frame.extend(spend_key_ref_v1(key)?);
+        frame.extend(policy_bytes(self.fee_policy()));
+        frame.extend_from_slice(image);
+        for source in ring {
+            let owner = source
+                .issuance_account
+                .context("missing authenticated grant owner")?;
+            ensure!(source.output_ordinal == 0, "wrong grant ordinal");
+            frame.extend(source.transaction_public_key);
+            frame.push(source.output_ordinal);
+            frame.extend(source.public_key);
+            frame.extend(source.commitment);
+            frame.extend(source.encrypted_amount);
+            frame.push(source.view_tag);
+            frame.extend(owner);
+        }
+        frame.extend(digest);
+
+        Ok(frame.as_slice().try_into()?)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub fn prove_local_grant(
+        &self,
+        runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
+        review: &LocalSpendReview<'_>,
+        first: &[u8; MLDSA65_SIGNATURE_BYTES],
+        opening: &novovm_exec::nov_payment_proof::ClassicGrantOpening<'_>,
+    ) -> Result<Vec<u8>> {
+        let spend = self
+            .spends()
+            .iter()
+            .find(|s| s.signed_transaction_sha256() == review.transaction)
+            .context("missing reviewed grant transaction")?;
+        ensure!(
+            review.origin == spend.resolved().origin_statement().commitment()
+                && review.policy == self.fee_policy(),
+            "grant review changed"
+        );
+        let frame = self.grant_frame(
+            spend,
+            review.one_time,
+            LocalSpendReview::controller_commitment(first),
+        )?;
+        let source = spend.resolved().ring_origins()[0]
+            .get(usize::from(opening.position))
+            .context("invalid grant position")?;
+        ensure!(
+            source.issuance_account.as_ref() == Some(review.payer),
+            "grant owner mismatch"
+        );
+        let parent = self.parent();
+        runtime.prove_grant_authorization(
+            &frame,
+            opening,
+            review.payer,
+            review.epoch,
+            review.controller,
+            first,
+            &super::spend_domain(parent.chain_id, parent.genesis_config_commitment),
+            &source.transaction_hash,
+            source.output_index,
+        )
+    }
+
     /// Rebuild from the verified transaction and certified sources, never a wallet selector.
     #[cfg(feature = "iroh-transport")]
     pub(super) fn verify_grant_authorizations(
@@ -124,38 +210,9 @@ impl VerifiedFeeSealedOriginBatch<'_> {
                 && signatures.len() == proofs.len(),
             "Classic grant authorization count mismatch"
         );
-        let parent = self.parent();
         for ((spend, sig), proof) in self.spends().iter().zip(signatures).zip(proofs) {
-            let [ring] = spend.resolved().ring_origins() else {
-                anyhow::bail!("expected one certified grant input")
-            };
-            let [image] = spend.verified().key_images() else {
-                anyhow::bail!("expected one signed key image")
-            };
-            let mut frame = Vec::with_capacity(2478);
-            frame.extend(parent.chain_id.to_be_bytes());
-            frame.extend(parent.genesis_config_commitment);
-            frame.extend(parent.parent_state_root);
-            frame.extend(spend.resolved().origin_statement().commitment());
-            frame.extend(spend.signed_transaction_sha256());
-            frame.extend(spend_key_ref_v1(sig.public_key)?);
-            frame.extend(policy_bytes(self.fee_policy()));
-            frame.extend_from_slice(image);
-            for source in ring {
-                let owner = source
-                    .issuance_account
-                    .context("missing authenticated grant owner")?;
-                ensure!(source.output_ordinal == 0, "wrong grant ordinal");
-                frame.extend(source.transaction_public_key);
-                frame.push(source.output_ordinal);
-                frame.extend(source.public_key);
-                frame.extend(source.commitment);
-                frame.extend(source.encrypted_amount);
-                frame.push(source.view_tag);
-                frame.extend(owner);
-            }
-            frame.extend(sig.approval_digest);
-            runtime.verify_grant_authorization(depths, frame.as_slice().try_into()?, proof)?;
+            let frame = self.grant_frame(spend, sig.public_key, sig.approval_digest)?;
+            runtime.verify_grant_authorization(depths, &frame, proof)?;
         }
         Ok(())
     }

@@ -43,6 +43,40 @@ impl ClassicSignatureEvidence {
 }
 
 impl ApprovedClassicSpend<'_> {
+    /// Use only the protected local opening. Recheck live authorization after
+    /// proving, before allowing the one-time signature to leave custody.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_grant(
+        self,
+        batch: &VerifiedFeeSealedOriginBatch<'_>,
+        resolver: &mut InstalledNovRecipientState,
+        verifier: &MldsaRuntime,
+        runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
+        opening: &novovm_exec::nov_payment_proof::ClassicGrantOpening<'_>,
+        check_consent: impl FnMut() -> Result<()>,
+        approve: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
+        sign_once: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
+    ) -> Result<(ClassicSignatureEvidence, Vec<u8>)> {
+        let review = self.review;
+        let mut proof = None;
+        let evidence = self.sign(
+            batch,
+            resolver,
+            verifier,
+            check_consent,
+            |key, context, request| {
+                let first = approve(key, context, request)?;
+                proof = Some(batch.prove_local_grant(runtime, &review, &first, opening)?);
+                Ok(first)
+            },
+            sign_once,
+        )?;
+        Ok((
+            evidence,
+            proof.ok_or_else(|| anyhow::anyhow!("missing grant proof"))?,
+        ))
+    }
+
     /// Consume a single approval. Recheck the live permit before each prompt
     /// and after the last callback. Never retry a cancelled request.
     pub fn sign(

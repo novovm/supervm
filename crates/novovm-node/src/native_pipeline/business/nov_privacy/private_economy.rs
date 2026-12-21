@@ -504,7 +504,7 @@ pub(crate) fn certified_classic_origin(
 
 // Called only after the body is matched to a certified ancestor, either by
 // VerifiedHeader above or by the verified snapshot index during spend review.
-#[cfg(all(test, feature = "isolated-classic-reward"))]
+#[cfg(feature = "isolated-classic-reward")]
 pub(crate) fn indexed_classic_origin(
     reader: &dyn StateNodeReader,
     root: NodeHash,

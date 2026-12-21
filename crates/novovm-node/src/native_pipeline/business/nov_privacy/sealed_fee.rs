@@ -423,7 +423,7 @@ impl CapturedFeeSealedSpends {
             "too many confidential source archives"
         );
         let parent = self.0.input.plan().context();
-        #[cfg(all(test, feature = "isolated-classic-reward"))]
+        #[cfg(feature = "isolated-classic-reward")]
         let (domain, resolved) = {
             if !sources.is_empty() {
                 history.check_spend_sources(parent, sources)?;
@@ -449,7 +449,7 @@ impl CapturedFeeSealedSpends {
                 Ok(origins)
             })?
         };
-        #[cfg(not(all(test, feature = "isolated-classic-reward")))]
+        #[cfg(not(feature = "isolated-classic-reward"))]
         let (domain, resolved) = {
             history.check_spend_sources(parent, sources)?;
             self.resolve_with_replayed_origins(sources)?
