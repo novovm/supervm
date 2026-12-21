@@ -267,6 +267,9 @@ impl RouteDriverV1 {
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeLocatorChange"))
                     == Some(1.into());
+            let refresh_binding = operation == "capabilities"
+                && input.as_object_mut().and_then(|v| v.remove("refreshPrivateBinding"))
+                    == Some(1.into());
             let candidate = if matches!(operation.as_str(), "capabilities" | "login_complete") {
                 input
                     .as_object_mut()
@@ -365,9 +368,16 @@ impl RouteDriverV1 {
                         );
                     if value["ucaLogin"]["status"] == "authenticated" {
                         if locator && subscribe && work.peer.authenticated_udp_source().is_none() {
-                            if let Some(addr) = candidate.and_then(|a| self.binding.return_once(a))
-                            {
-                                value["privateBinding"] = addr.to_string().into();
+                            if let Some(peer_addr) = candidate {
+                                let reply = if refresh_binding {
+                                    self.binding.refresh_return_once(peer_addr).await
+                                } else {
+                                    self.binding.return_once(peer_addr)
+                                };
+                                ensure!(work.peer.is_current(), "retired during address refresh");
+                                if let Some(addr) = reply {
+                                    value["privateBinding"] = addr.to_string().into();
+                                }
                             }
                         }
                         if let Some(port) = self.listener_address.get() {

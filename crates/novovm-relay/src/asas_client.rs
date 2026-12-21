@@ -388,6 +388,7 @@ fn pulse_deadline(period: Option<u64>) -> Duration {
 
 #[derive(Default)]
 struct RecoveryFlight {
+    silent: bool,
     changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Duplicated handle only. The current handshake owns the only reader.
     ipv4: Option<UdpSocket>,
@@ -1277,6 +1278,9 @@ impl ClientOwnerV1<'static> {
         temporary_first: bool,
         retry: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<Self> {
+        if let Some(flight) = recovery.as_deref_mut() {
+            flight.silent = false;
+        }
         let mut bind = config.bind_address;
         if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
             bind = if address.is_ipv4() {
@@ -1403,6 +1407,7 @@ impl ClientOwnerV1<'static> {
         let attempt = tokio::time::timeout(lifetime, async {
             let mut offers = 0usize;
             let mut challenged = false;
+            let mut io_failed = false;
             while link.session_id(0).is_none() {
                 let report = link
                     .poll(wall_ms()?, Instant::now(), 64)
@@ -1426,6 +1431,7 @@ impl ClientOwnerV1<'static> {
                     challenged = true;
                     eprintln!("route-ms udp-challenge={}", first_offer.elapsed().as_millis());
                 }
+                io_failed |= report.receive_errors > 0 || report.handshake_send_failures > 0;
                 offers = offers.saturating_add(report.handshakes_sent);
                 if offers >= 2 && !challenged && !rejected && link.session_id(0).is_none() {
                     if let Some(tx) = retry.take() {
@@ -1434,6 +1440,9 @@ impl ClientOwnerV1<'static> {
                 }
                 let superseded = recovery.as_ref().is_some_and(|flight| flight.changed.load(std::sync::atomic::Ordering::Acquire));
                 if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
+                    if let Some(flight) = recovery.as_deref_mut() {
+                        flight.silent = offers > 0 && !superseded && !rejected && !io_failed;
+                    }
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
                 if report.handshake_send_failures > 0 {
@@ -1696,6 +1705,10 @@ impl<'a> ClientOwnerV1<'a> {
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let (signal_tx, wake) = tokio::sync::watch::channel(());
+        // Serialize the control read with desktop IPC; never create another
+        // carrier reader or replay the user's request.
+        type Refresh = (SocketAddr, Instant, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<Refresh>(1);
         let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at)| (socket, addr, at))));
         let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>| {
             if let Some(mut route) = recovery {
@@ -1723,6 +1736,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut refresh_at = started;
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
+                    let mut private_retry = false;
                     if let Some((socket, addr, at)) = private.lock().ok().and_then(|mut v| v.take())
                     {
                         let remaining = Duration::from_secs(15).saturating_sub(at.elapsed());
@@ -1731,6 +1745,7 @@ impl<'a> ClientOwnerV1<'a> {
                             route.expires =
                                 Some(wall_ms()?.saturating_add(remaining.as_millis() as u64));
                             flight.ipv4 = Some(socket);
+                            private_retry = true;
                             immediate = true;
                             refresh_at = started + pulse;
                         }
@@ -1809,6 +1824,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         refresh_at = Instant::now() + pulse.max(wait);
                                         if let Ok(record) = record {
                                             if route.refresh(&record)? && route.address != Some(addr) {
+                                                private_retry = false;
                                                 // Let a challenged flight finish. Do not log in
                                                 // to a superseded address or mask rejection.
                                                 changed.store(true, std::sync::atomic::Ordering::Release);
@@ -1830,6 +1846,37 @@ impl<'a> ClientOwnerV1<'a> {
                         };
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
+                                if std::mem::take(&mut private_retry) && flight.silent {
+                                    // No challenge, no rejection. Re-measure once, after the
+                                    // listener's existing two-second return-probe guard.
+                                    if let Some(socket) = flight.ipv4.as_ref() {
+                                        tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
+                                        let mapping = novovm_network::novorudp::stun::before_handshake(socket).await;
+                                        if let Some(own) = mapping {
+                                            let at = Instant::now();
+                                            if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                                                eprintln!("ASAS binding {} {}", socket.local_addr()?.port(), own.port());
+                                            }
+                                            let (reply, answer) = tokio::sync::oneshot::channel();
+                                            if refresh_tx.try_send((own, at, reply)).is_ok() {
+                                                if let Ok(Ok(Some(next))) = tokio::time::timeout(
+                                                    Duration::from_secs(15), answer
+                                                ).await {
+                                                    let left = Duration::from_secs(15).saturating_sub(at.elapsed());
+                                                    if left.as_millis() > 0 && next.is_ipv4() && next.ip() != own.ip()
+                                                        && next.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(next) {
+                                                        route.address = Some(next);
+                                                        route.expires = Some(wall_ms()?.saturating_add(left.as_millis() as u64));
+                                                        refresh_at = Instant::now() + pulse;
+                                                        immediate = true;
+                                                        eprintln!("ASAS probe refreshed");
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if route.expires.is_none() {
                                     // A silent local hint cannot pin a carrier-only session.
                                     route.address = None;
@@ -1957,6 +2004,20 @@ impl<'a> ClientOwnerV1<'a> {
                     eprintln!("ASAS B transport promoted: native-udp");
                     output.write_all(b"{\"changed\":3}\n").await?;
                     output.flush().await?;
+                    continue;
+                }
+                Some((own, at, reply)) = refresh_rx.recv(), if probing && subscribed_worker.is_some()
+                    && matches!(self.readiness, Readiness::Carrier(_)) => {
+                    if reply.is_closed() || at.elapsed() >= Duration::from_secs(15) {
+                        continue;
+                    }
+                    let caps = self.request("capabilities", json!({
+                        "subscribeChanges":1, "acceptEditsCapability":1,
+                        "privateBinding":own.to_string(), "refreshPrivateBinding":1
+                    })).await?;
+                    ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
+                        && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "ASAS worker changed during refresh");
+                    let _ = reply.send(caps["privateBinding"].as_str().and_then(|v| v.parse().ok()));
                     continue;
                 }
                 read = bounded.read_until(b'\n', &mut frame) => Some(read?),
@@ -2607,6 +2668,7 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(ref err) if err.is::<NativePathUnavailable>()));
+            assert!(flight.silent);
             let (_, local) = target.recv_from(&mut [0; 4096])?;
             assert_eq!(flight.ipv4.as_ref().unwrap().local_addr()?, local);
             assert_eq!(*source.get_or_insert(local), local);

@@ -70,14 +70,42 @@ fn mapped(reply: &[u8], request: &[u8; 20]) -> Option<SocketAddr> {
 #[derive(Default)]
 struct State {
     requested: bool,
+    fresh_request: Option<Instant>,
     hint: Option<(SocketAddr, Instant)>,
     punch: Option<SocketAddr>,
     last: Option<Instant>,
 }
 /// One handle per UDP owner. Only its receiver can populate a mapping.
 #[derive(Default, Clone)]
-pub struct Mapping(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
+pub struct Mapping(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>);
 impl Mapping {
+    /// One bounded refresh on the listener's original socket. Only a new
+    /// response can satisfy this request, never the previous cached address.
+    pub async fn refresh_return_once(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        if !public(addr) || addr.port() < 1024 {
+            return None;
+        }
+        let done = self.2.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        let start = Instant::now();
+        {
+            let mut state = self.0.lock().ok()?;
+            if [state.last, state.fresh_request].into_iter().flatten()
+                .any(|at| start.saturating_duration_since(at) < Duration::from_secs(2)) {
+                return None;
+            }
+            state.fresh_request = Some(start);
+            state.requested = true;
+            self.1.store(true, std::sync::atomic::Ordering::Release);
+        }
+        tokio::time::timeout(WINDOW, done).await.ok()?;
+        if self.0.lock().ok()?.hint?.1 < start {
+            return None;
+        }
+        self.return_once(addr)
+    }
+
     pub fn request(&self) {
         if let Ok(mut s) = self.0.lock() {
             s.requested = true;
@@ -226,8 +254,10 @@ impl Bindings {
             };
             if std::mem::take(&mut s.requested)
                 && !self.active
-                && s.hint
-                    .is_none_or(|(_, at)| now.saturating_duration_since(at) > LIFE / 2)
+                && s.hint.is_none_or(|(_, at)| {
+                    now.saturating_duration_since(at) > LIFE / 2
+                        || s.fresh_request.is_some_and(|requested| requested > at)
+                })
             {
                 self.active = true;
                 for server in &mut self.servers {
@@ -318,6 +348,9 @@ impl Bindings {
         self.record(index, now, Some(now.saturating_duration_since(start)));
         if let Ok(mut s) = self.handle.0.lock() {
             s.hint = Some((addr, now));
+            if s.fresh_request.is_some_and(|at| start >= at) {
+                self.handle.2.notify_waiters();
+            }
         }
         self.flights.clear();
         self.active = false;
@@ -354,6 +387,27 @@ pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stun_refresh_requires_a_fresh_reply_and_rate_limits_duplicate_requests() {
+        let mapping = Mapping::default();
+        let peer = "1.1.1.1:3478".parse().unwrap();
+        let addr = "8.8.8.8:5000".parse().unwrap();
+        mapping.0.lock().unwrap().hint = Some((addr, Instant::now()));
+        let refresh = mapping.refresh_return_once(peer);
+        tokio::pin!(refresh);
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("cached result used as a fresh mapping"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(mapping.refresh_return_once(peer).await, None);
+        assert!(mapping.0.lock().unwrap().punch.is_none());
+        mapping.0.lock().unwrap().hint = Some((addr, Instant::now()));
+        mapping.2.notify_waiters();
+        assert_eq!(refresh.await, Some(addr));
+        assert_eq!(mapping.0.lock().unwrap().punch, Some(peer));
+    }
+
     #[test]
     fn stun_requires_matching_transaction_source_and_public_mapping() {
         let request = binding();
