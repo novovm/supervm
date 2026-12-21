@@ -24,6 +24,41 @@ use std::{
 
 pub mod timing;
 
+/// Lossless compact representation for the fixed-width fields of a V1
+/// device challenge. Never substitute locally cached selector/session data.
+pub fn compact_login_challenge(mut value: serde_json::Value) -> Result<serde_json::Value> {
+    transform_login_challenge(&mut value, true)?;
+    Ok(value)
+}
+
+pub fn decode_login_challenge(mut value: serde_json::Value) -> Result<novovm_protocol::asas_login::LoginChallengeV1> {
+    transform_login_challenge(&mut value, false)?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn transform_login_challenge(value: &mut serde_json::Value, encode: bool) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    for (path, len) in [
+        ("/selector/genesis", 32), ("/selector/application", 32),
+        ("/selector/service", 32), ("/selector/device", 32),
+        ("/session", 16), ("/nonce", 32),
+    ] {
+        let field = value.pointer_mut(path).context("missing challenge field")?;
+        if encode {
+            let bytes: Vec<u8> = serde_json::from_value(field.take())?;
+            ensure!(bytes.len() == len, "challenge field length");
+            *field = STANDARD.encode(bytes).into();
+        } else {
+            let text = field.as_str().context("expected compact challenge")?;
+            ensure!(text.len() == len.div_ceil(3) * 4, "challenge encoding size");
+            let bytes = STANDARD.decode(text)?;
+            ensure!(bytes.len() == len, "challenge field length");
+            *field = serde_json::to_value(bytes)?;
+        }
+    }
+    Ok(())
+}
+
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);

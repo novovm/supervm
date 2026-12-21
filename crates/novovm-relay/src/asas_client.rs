@@ -1267,7 +1267,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     eprintln!("ASAS discovery ready v1");
                                 }
                                 let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping),
-                                    startup.announced.then_some(&mut stdin));
+                                    startup.announced.then_some(&mut stdin), false);
                                 tokio::pin!(login);
                                 startup.health = tokio::select! {
                                     biased;
@@ -1694,7 +1694,7 @@ impl<'a> ClientOwnerV1<'a> {
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
     ) -> Result<()> {
-        self.login_with_mapping(config, uca, key, None, None).await.map(|_| ())
+        self.login_with_mapping(config, uca, key, None, None, false).await.map(|_| ())
     }
     async fn login_with_mapping(
         &mut self,
@@ -1703,13 +1703,14 @@ impl<'a> ClientOwnerV1<'a> {
         key: &novovm_network::product_overlay::TransportIdentity,
         mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
         stdin: Option<&mut BufReader<tokio::io::Stdin>>,
+        native_subscription: bool,
     ) -> Result<Option<Value>> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         use novovm_protocol::asas_login::{application_id, LoginChallengeV1, CONTEXT};
         let number = uca.uca_number.as_deref().context("numeric UCA required")?;
         novovm_protocol::uca_number::parse_identity_number(number)?;
         let begin =
-            json!({"identity":uca.identity,"public_key":STANDARD.encode(key.public_key()),"uca_number":number});
+            json!({"identity":uca.identity,"public_key":STANDARD.encode(key.public_key()),"uca_number":number, "compactChallenge":1});
         let (reply, initial) = {
             let login = self.request("login_begin", begin);
             tokio::pin!(login);
@@ -1725,7 +1726,7 @@ impl<'a> ClientOwnerV1<'a> {
                 (login.await, false)
             }
         };
-        let challenge: LoginChallengeV1 = serde_json::from_value(
+        let challenge: LoginChallengeV1 = novovm_network::native_application::decode_login_challenge(
             reply.context(ClientFailureStage::LoginBegin)?,
         ).context(ClientFailureStage::ChallengeDecode)?;
         let now = wall_ms()?;
@@ -1749,7 +1750,7 @@ impl<'a> ClientOwnerV1<'a> {
         let mut input = json!({"signature64":STANDARD.encode(signature)});
         // If STUN is still pending, keep the normal capability exchange so
         // that its late result can still be offered on the same socket.
-        let initial = initial && mapping.is_some();
+        let initial = native_subscription || (initial && mapping.is_some());
         if initial {
             input["initialHealth"] = 1.into();
         }
@@ -1807,6 +1808,9 @@ impl<'a> ClientOwnerV1<'a> {
         if subscribe {
             input["nativeIdlePulse"] = 1.into();
         }
+        let trace_auth = matches!(operation, "login_begin" | "login_complete")
+            && std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let path = if matches!(self.readiness, Readiness::Udp(_)) { "udp" } else { "carrier" };
         let payload = serde_json::to_vec(&json!({"operation":operation,"input":input}))?;
         ensure!(payload.len() < IPC_LIMIT, "B request bound");
         self.application.begin(&payload, Instant::now())?;
@@ -1814,11 +1818,13 @@ impl<'a> ClientOwnerV1<'a> {
         // poll only drains old traffic and the new job waits for a read/timer.
         // The application's sent flag still owns backpressure and deduplication.
         self.application.progress(&mut self.link, Instant::now())?;
+        if trace_auth { eprintln!("ASAS auth {path} {operation} queued"); }
         let mut peek = vec![0; 65536];
         loop {
             let now = Instant::now();
             let _ = self.link.poll(wall_ms()?, now, 64)?;
             if let Some(bytes) = self.application.poll_subscribed(&mut self.link, now)? {
+                if trace_auth { eprintln!("ASAS auth {path} {operation} reply"); }
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     if subscribe && value["nativeIdlePulse"] == 1 {
@@ -2202,7 +2208,15 @@ impl<'a> ClientOwnerV1<'a> {
                                     observed.request();
                                     Some((observed, start))
                                 });
-                                direct.login(cfg, uca, key).await?;
+                                // A private candidate cannot outlive its authenticated hint.
+                                // Do not let an optional probe consume the business deadline.
+                                let remaining = route.expires.map(|until| {
+                                    Duration::from_millis(until.saturating_sub(wall_ms().unwrap_or(u64::MAX)))
+                                }).unwrap_or(DEADLINE).min(DEADLINE);
+                                let auth = direct.login_with_mapping(cfg, uca, key, None, None, true);
+                                let health = tokio::time::timeout(remaining, auth).await
+                                    .context("candidate expired during login")??
+                                    .context("missing native subscription")?;
                                 ensure!(
                                     direct
                                         .login
@@ -2219,14 +2233,12 @@ impl<'a> ClientOwnerV1<'a> {
                                     refresh_tx.try_send((own, start, reply)).ok()?;
                                     Some((answer, start))
                                 });
-                                let health = direct
-                                    .request(
-                                        "capabilities",
-                                        json!({
-                                            "subscribeChanges":1, "acceptEditsCapability":1
-                                        }),
-                                    )
-                                    .await?;
+                                ensure!(health.get("ucaLogin") == direct.login.as_ref()
+                                    && health["nativeIdlePulse"] == 1, "native login binding changed");
+                                if health["nativeReversePulse"] == 1 {
+                                    direct.application.authenticated_peer()?.enable_idle_pulse();
+                                }
+                                direct.pulse_timeout = Some(pulse_deadline(health["nativeIdlePulseMs"].as_u64()));
                                 ensure!(
                                     health["remoteRouteReady"] == true
                                         && health["changeStream"] == 1
@@ -2526,6 +2538,25 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_challenge_preserves_every_signed_field() -> Result<()> {
+        use novovm_network::native_application::{compact_login_challenge, decode_login_challenge};
+        let challenge: novovm_protocol::asas_login::LoginChallengeV1 = serde_json::from_value(json!({
+            "version":1,"selector":{"chain_id":1,"genesis":vec![211;32],"identity":"test.device",
+            "application":novovm_protocol::asas_login::application_id(),"service":vec![222;32],
+            "device":vec![243;32]},"revision":1,"session":vec![190;16],"nonce":vec![144;32],
+            "expires_at_ms":123456789
+        }))?;
+        let old = serde_json::to_value(&challenge)?;
+        let mut wire = compact_login_challenge(old.clone())?;
+        assert!(serde_json::to_vec(&wire)?.len() < serde_json::to_vec(&old)?.len());
+        let decoded = decode_login_challenge(wire.clone())?;
+        assert_eq!(decoded, challenge);
+        assert_eq!(decoded.signing_bytes().unwrap(), challenge.signing_bytes().unwrap());
+        wire["nonce"] = "AA==".into();
+        assert!(decode_login_challenge(wire).is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn only_the_complete_first_desktop_health_frame_can_join_login() {
         let frame = b"{\"id\":0,\"operation\":\"capabilities\",\"input\":{\"acceptEditsCapability\":1,\"subscribeChanges\":1}}\n";

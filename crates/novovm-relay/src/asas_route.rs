@@ -262,10 +262,11 @@ impl RouteDriverV1 {
             }
             let operation = work.request.operation;
             let mut input = work.request.input;
-            // Only the fixed read-only subscription may accompany a carrier proof.
+            let compact = operation == "login_begin"
+                && input.as_object_mut().and_then(|v| v.remove("compactChallenge")) == Some(1.into());
+            // Only the fixed read-only subscription may accompany a device proof.
             // Never take an operation, principal or worker input from this flag.
             let initial = operation == "login_complete"
-                && work.peer.authenticated_udp_source().is_none()
                 && input.get("initialHealth") == Some(&Value::from(1));
             if initial {
                 input.as_object_mut().unwrap().remove("initialHealth");
@@ -286,7 +287,8 @@ impl RouteDriverV1 {
             } else {
                 None
             };
-            let pulse = operation == "capabilities"
+            let pulse = (initial && work.peer.authenticated_udp_source().is_some())
+                || operation == "capabilities"
                 && input
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeIdlePulse"))
@@ -306,6 +308,9 @@ impl RouteDriverV1 {
                     if let Some(mut response) = gate.request(&work.peer, operation, &input).await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
+                        if compact {
+                            response = novovm_network::native_application::compact_login_challenge(response)?;
+                        }
                         if operation == "login_complete" && response["status"] == "authenticated" {
                             // Only after the bound proof and the live session are verified.
                             if work.peer.authenticated_udp_source().is_none() {
