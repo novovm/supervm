@@ -448,6 +448,11 @@ impl NativeHandshake {
     pub fn is_ready(&self) -> bool {
         self.ready
     }
+    pub(super) fn pending_send(&self, now: Instant) -> Option<Instant> {
+        (self.next_send > now && self.next_send < self.deadline && self.continuation.is_some())
+            .then_some(self.next_send)
+    }
+
     pub fn is_expired(&self, now: Instant) -> bool {
         !self.ready && now >= self.deadline
     }

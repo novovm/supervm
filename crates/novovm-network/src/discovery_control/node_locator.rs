@@ -33,6 +33,13 @@ pub const NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE: u64 = 128 * 1024;
 const HEADER: usize = 8 + 3 * 8 + 2;
 type Pins = (u64, [u8; 32], [u8; 32]);
 
+pub(super) fn issuance_wait(bytes: &[u8], now: u64, budget: std::time::Duration) -> Option<std::time::Duration> {
+    // Scheduling only. This never authorizes a locator.
+    let issued = u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?);
+    let wait = std::time::Duration::from_millis(issued.saturating_sub(now));
+    (wait <= budget).then_some(wait)
+}
+
 /// Read the sequence of a locator already validated by the original codec.
 pub(super) fn signed_sequence(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes.get(24..32)?.try_into().ok()?))

@@ -240,6 +240,8 @@ pub struct NativeLinkPoll {
     /// Matching continuation challenge, not an authenticated session.
     pub handshake_challenge_received: bool,
     pub handshakes_sent: usize,
+    /// Earliest future continuation wake, never a request to spin on blocked IO.
+    pub next_handshake_send: Option<Instant>,
     pub handshake_send_failures: usize,
     pub handshake_transport_unavailable: usize,
     pub receive_errors: usize,
@@ -1114,6 +1116,7 @@ impl NativeObjectLink {
             received_datagrams: received.received_datagrams,
             rejected: rejected_datagrams,
             handshakes_sent: received.handshakes_sent,
+            next_handshake_send: received.next_handshake_send,
             handshake_challenge_received: received.handshake_challenge_received,
             rejection_reasons,
             handshake_send_failures,

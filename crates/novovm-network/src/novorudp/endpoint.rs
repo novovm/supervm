@@ -169,10 +169,18 @@ pub struct NativePoll {
     /// Typed local network failures, never authentication or partial-write errors.
     pub handshake_transport_unavailable: usize,
     pub handshakes_sent: usize,
+    /// Earliest future continuation wake, never a request to spin on blocked IO.
+    pub next_handshake_send: Option<Instant>,
     pub session_changes: Vec<NativeSessionChange>,
 }
 
 impl NativePoll {
+    fn observe_send(&mut self, handshake: &NativeHandshake, now: Instant) {
+        if let Some(due) = handshake.pending_send(now) {
+            self.next_handshake_send = Some(self.next_handshake_send.map_or(due, |old| old.min(due)));
+        }
+    }
+
     fn handshake_send_failed(&mut self, error: &anyhow::Error) {
         self.handshake_send_failures += 1;
         if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -1548,6 +1556,7 @@ impl NativeEndpoint {
                     Ok(false) => {}
                     Err(error) => result.handshake_send_failed(&error),
                 }
+                result.observe_send(&pending.handshake, now);
                 if pending.session.is_none() {
                     pending.session = pending.handshake.take_session();
                 }
@@ -1572,6 +1581,7 @@ impl NativeEndpoint {
                 Ok(false) => {}
                 Err(error) => result.handshake_send_failed(&error),
             }
+            result.observe_send(handshake, now);
             if peer.session.is_none() {
                 peer.session = handshake.take_session();
             }

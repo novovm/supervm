@@ -988,18 +988,31 @@ impl NativeLocatorDiscoveryV1 {
                 }
                 reply = client.get_node_locator_v1(key).await.inspect_err(read_error)?;
             }
-            reply
-                .map(|record| {
-                    decode_node_locator_v1(
-                        &record.ciphertext,
-                        key,
-                        self.pins(),
-                        now_ms()?,
-                        identity,
-                    )
-                    .inspect_err(|err| lookup_trace(seed_index, locator_failure(err), opened.elapsed()))
-                })
-                .transpose()?
+            if let Some(record) = reply {
+                let decode = || -> Result<_> {
+                    decode_node_locator_v1(&record.ciphertext, key, self.pins(), now_ms()?, identity)
+                        .inspect_err(|err| lookup_trace(seed_index, locator_failure(err), opened.elapsed()))
+                };
+                let decoded = decode();
+                if recovering.is_some() && decoded.as_ref().is_err_and(|err| matches!(
+                    err.downcast_ref::<crate::product_directory::ProductDirectoryErrorV1>(),
+                    Some(crate::product_directory::ProductDirectoryErrorV1::NotYetValid)
+                )) {
+                    // A freshly signed locator can arrive slightly before local time.
+                    // Stay inside the same deadline and race the other seed. Verify
+                    // the entire record again with actual wall time, never skew it.
+                    if let Some(wait) = node_locator::issuance_wait(&record.ciphertext, now_ms()?, sent.elapsed()) {
+                        tokio::time::sleep(wait).await;
+                        Some(decode()?)
+                    } else {
+                        Some(decoded?)
+                    }
+                } else {
+                    Some(decoded?)
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1431,6 +1444,12 @@ mod tests {
 
     #[test]
     fn locator_failure_keeps_only_the_verified_error_class() {
+        let mut header = [0u8; 16];
+        header[8..16].copy_from_slice(&1250u64.to_be_bytes());
+        let budget = Duration::from_millis(250);
+        assert_eq!(node_locator::issuance_wait(&header, 1000, budget), Some(budget));
+        assert_eq!(node_locator::issuance_wait(&header, 999, budget), None);
+        assert_eq!(node_locator::issuance_wait(&header[..15], 1000, budget), None);
         use crate::product_directory::ProductDirectoryErrorV1 as E;
         for (error, expected) in [(E::Expired, "expired"), (E::NotYetValid, "future"),
             (E::InvalidSignature, "signature"), (E::RelayIdentityMismatch, "identity")] {

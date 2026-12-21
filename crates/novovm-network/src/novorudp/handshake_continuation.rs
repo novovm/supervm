@@ -180,7 +180,9 @@ impl Sender {
         }
         let count = self.commitment.parts() as u32;
         let due = *self.retry_at.get_or_insert(now + retry);
-        now + due.saturating_duration_since(now) / (count * count)
+        // Spread the repair over the existing flight, leaving one slot
+        // before the next Init even if an earlier wake was delayed.
+        now + due.saturating_duration_since(now) / (count + 1 - self.next_part as u32)
     }
 
     /// Only advance after the enclosing IO accepts the complete datagram.

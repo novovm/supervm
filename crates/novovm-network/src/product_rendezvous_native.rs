@@ -1331,7 +1331,10 @@ async fn serve_link_with_application(
                 None => std::future::pending::<()>().await,
             } }, if !held.is_empty() => {}
             readable = readiness.ready(&mut peek) => { readable?; }
-            _ = tokio::time::sleep(maintenance) => {}
+            // Do not sleep through paced fragments when the application is idle.
+            _ = tokio::time::sleep(report.next_handshake_send.map_or(maintenance, |due| {
+                maintenance.min(due.saturating_duration_since(Instant::now()))
+            })) => {}
         }
     }
 }

@@ -431,6 +431,7 @@ fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
         }
         let next = sender.accepted_at(at, retry);
         assert!(next > at);
+        assert!(next.duration_since(at) >= retry / first.len() as u32);
         at = next;
     }
     assert_eq!(at, start + retry);
