@@ -414,8 +414,38 @@ impl CapturedFeeSealedSpends {
             sources.len() <= members,
             "too many confidential source archives"
         );
-        history.check_spend_sources(self.0.input.plan().context(), sources)?;
-        let (domain, resolved) = self.resolve_with_replayed_origins(sources)?;
+        let parent = self.0.input.plan().context();
+        #[cfg(all(test, feature = "isolated-classic-reward"))]
+        let (domain, resolved) = {
+            if !sources.is_empty() {
+                history.check_spend_sources(parent, sources)?;
+            }
+            self.resolve_from_origins(|indices| {
+                // This domain starts with one full ring of certified grants.
+                // Subsequent transfers still require their matched replay.
+                let (issued, paid): (BTreeSet<_>, BTreeSet<_>) =
+                    indices.into_iter().partition(|&i| i < RING_SIZE as u64);
+                ensure!(!issued.is_empty() || !paid.is_empty(), "empty Classic ring");
+                ensure!(
+                    paid.is_empty() == sources.is_empty(),
+                    "unexpected payment archives"
+                );
+                let mut origins = collect_replayed_origins(parent, sources, &paid)?;
+                for index in issued {
+                    let origin = history.enrollment_origin(parent, index)?;
+                    ensure!(
+                        origins.insert(index, origin).is_none(),
+                        "duplicate issuance"
+                    );
+                }
+                Ok(origins)
+            })?
+        };
+        #[cfg(not(all(test, feature = "isolated-classic-reward")))]
+        let (domain, resolved) = {
+            history.check_spend_sources(parent, sources)?;
+            self.resolve_with_replayed_origins(sources)?
+        };
         let requests: Vec<_> = resolved
             .iter()
             .map(|resolved| PublicFeeSealedTransaction {
@@ -463,6 +493,15 @@ impl CapturedFeeSealedSpends {
         &self,
         sources: &[&ReplayedConfidentialArchive<'_>],
     ) -> Result<(&NodeHash, Vec<ResolvedFeeSealedSpendWithOrigins<'_>>)> {
+        self.resolve_from_origins(|indices| {
+            collect_replayed_origins(self.0.input.plan().context(), sources, &indices)
+        })
+    }
+
+    fn resolve_from_origins(
+        &self,
+        collect: impl FnOnce(BTreeSet<u64>) -> Result<BTreeMap<u64, ReplayedConfidentialOutput>>,
+    ) -> Result<(&NodeHash, Vec<ResolvedFeeSealedSpendWithOrigins<'_>>)> {
         let (domain, spends) = self.resolve()?;
         let plan = self.0.input.plan();
         let envelopes = plan
@@ -478,7 +517,7 @@ impl CapturedFeeSealedSpends {
             .flat_map(|ring| &ring.members)
             .map(|member| member.output_index)
             .collect();
-        let origins = collect_replayed_origins(plan.context(), sources, &indices)?;
+        let origins = collect(indices)?;
         let spends = spends
             .into_iter()
             .zip(envelopes.iter().zip(&self.0.hints))

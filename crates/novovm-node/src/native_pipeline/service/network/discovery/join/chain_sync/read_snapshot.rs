@@ -377,6 +377,47 @@ impl ReadSnapshot {
         Ok(())
     }
 
+    // In the isolated enrollment prefix only, one issuance per block starts
+    // at H2. The slot is a lookup hint, never evidence of issuance.
+    #[cfg(all(test, feature = "isolated-classic-reward"))]
+    pub(crate) fn enrollment_origin(
+        &mut self,
+        spend: &crate::native_pipeline::execution::plan::BatchContext,
+        index: u64,
+    ) -> Result<crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput> {
+        use crate::native_pipeline::business::nov_privacy::note_state::private_economy;
+        finalized_header::check_spend_tip(spend, &self.tip)?;
+        let height = index.checked_add(2).context("invalid enrollment slot")?;
+        ensure!(
+            (self.first_height..=self.tip.height).contains(&height),
+            "uncovered issuance"
+        );
+        self.load_verified_header(height, None)
+            .context("missing issuance header")?;
+        let (_, digest, header) = self
+            .cached_header
+            .as_ref()
+            .context("missing indexed header")?;
+        let archive = self.archive.as_ref().context("missing issuance archive")?;
+        let body = finalized_header::indexed_candidate(header, *digest, |id, ctx| {
+            ensure!(
+                ctx.height == height
+                    && ctx.chain_id == spend.chain_id
+                    && ctx.genesis_config_commitment == spend.genesis_config_commitment
+                    && ctx.protocol_commitment == spend.protocol_commitment,
+                "wrong issuance domain"
+            );
+            archive.read_finalized_body(id, ctx)
+        })?;
+        let origin =
+            private_economy::indexed_classic_origin(&self.nodes, self.tip.state_root, &body)?;
+        ensure!(
+            origin.output_index == index,
+            "wrong certified issuance slot"
+        );
+        Ok(origin)
+    }
+
     fn body(&mut self, selector: ArchiveSelector) -> Option<Answer> {
         self.archive.as_ref()?;
         if !(self.first_height..=self.tip.height).contains(&selector.height)

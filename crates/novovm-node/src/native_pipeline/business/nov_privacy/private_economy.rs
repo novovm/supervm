@@ -498,12 +498,23 @@ pub(crate) fn certified_classic_origin(
     verified: &crate::native_pipeline::consensus::statement::finalized_header::VerifiedHeader,
     body: &crate::native_pipeline::persistence::StoredCandidate,
 ) -> Result<crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput> {
-    use crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput;
     verified.check_recovered_candidate(body)?;
+    indexed_classic_origin(reader, root, body)
+}
+
+// Called only after the body is matched to a certified ancestor, either by
+// VerifiedHeader above or by the verified snapshot index during spend review.
+#[cfg(all(test, feature = "isolated-classic-reward"))]
+pub(crate) fn indexed_classic_origin(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    body: &crate::native_pipeline::persistence::StoredCandidate,
+) -> Result<crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput> {
+    use crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput;
     let [raw] = body.raw_transactions() else {
         anyhow::bail!("expected one isolated reward")
     };
-    let ctx = verified.execution_context();
+    let ctx = body.context();
     let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
     let recipient = packet.recipient.as_ref().context("non-Classic issuance")?;
     ensure!(
