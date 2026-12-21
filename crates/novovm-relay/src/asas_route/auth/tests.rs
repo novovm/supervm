@@ -144,7 +144,7 @@ async fn begin(
     b: &TransportIdentity,
     number: Option<&str>,
 ) -> Result<LoginProofV1> {
-    let mut input = json!({"identity":"uca:owner", "public_key":b.public_key()});
+    let mut input = json!({"identity":"uca:owner", "public_key":STANDARD.encode(b.public_key())});
     if let Some(number) = number {
         input["uca_number"] = json!(number);
     }
@@ -213,7 +213,10 @@ async fn exercise(
     assert!(begin(&mut gate, &peer, &b, Some("1010220")).await.is_err());
     let proof = begin(&mut gate, &peer, &b, number).await?;
     let old = serde_json::to_value(&proof)?;
-    assert!(gate.request(&peer, "login_complete", &old).await?.is_some());
+    let compact = json!({"signature64":STANDARD.encode(&proof.signature)});
+    assert!(serde_json::to_vec(&compact)?.len() < serde_json::to_vec(&old)?.len());
+    assert!(gate.request(&peer, "login_complete", &compact).await?.is_some());
+    assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
     assert_eq!(gate.status(&peer)["uca_number"].as_str(), number);
     assert!(gate.request(&peer, "events", &Value::Null).await?.is_none());
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
@@ -253,7 +256,7 @@ async fn exercise(
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
     let fresh = begin(&mut gate, &peer, &b, number).await?;
     assert_ne!(fresh.challenge.nonce, proof.challenge.nonce);
-    assert!(gate.request(&peer, "login_complete", &old).await.is_err());
+    assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
     assert!(gate
         .request(&peer, "login_complete", &serde_json::to_value(fresh)?)
         .await

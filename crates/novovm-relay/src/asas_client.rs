@@ -1575,13 +1575,12 @@ impl<'a> ClientOwnerV1<'a> {
         key: &novovm_network::product_overlay::TransportIdentity,
         mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
     ) -> Result<()> {
-        use novovm_protocol::asas_login::{
-            application_id, LoginChallengeV1, LoginProofV1, CONTEXT,
-        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use novovm_protocol::asas_login::{application_id, LoginChallengeV1, CONTEXT};
         let number = uca.uca_number.as_deref().context("numeric UCA required")?;
         novovm_protocol::uca_number::parse_identity_number(number)?;
         let begin =
-            json!({"identity":uca.identity,"public_key":key.public_key(),"uca_number":number});
+            json!({"identity":uca.identity,"public_key":STANDARD.encode(key.public_key()),"uca_number":number});
         let challenge: LoginChallengeV1 = serde_json::from_value(
             self.request("login_begin", begin)
                 .await
@@ -1602,17 +1601,11 @@ impl<'a> ClientOwnerV1<'a> {
             .signing_bytes()
             .map_err(anyhow::Error::msg)
             .context(ClientFailureStage::ProofSigning)?;
-        let proof = LoginProofV1 {
-            challenge: challenge.clone(),
-            public_key: key.public_key().to_vec(),
-            signature: key
-                .sign(&bytes, CONTEXT)
-                .context(ClientFailureStage::ProofSigning)?,
-        };
+        let signature = key.sign(&bytes, CONTEXT).context(ClientFailureStage::ProofSigning)?;
         let mapping = mapping.and_then(|slot| slot.get())
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
             .map(|(addr, _)| *addr);
-        let mut input = serde_json::to_value(proof)?;
+        let mut input = json!({"signature64":STANDARD.encode(signature)});
         if let Some(addr) = mapping {
             input["privateBinding"] = addr.to_string().into();
         }

@@ -1,5 +1,7 @@
 //! Session admission reads fresh published state through the original node SDK.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use novovm_network::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use novovm_asas_plugin::UcaAuthorityConfigV1;
 use novovm_network::product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity};
 use novovm_protocol::{
@@ -14,6 +16,13 @@ use tokio::{
     process::{Child, Command},
     time::timeout,
 };
+
+fn decode_login_bytes(text: &str, length: usize) -> Result<Vec<u8>> {
+    ensure!(text.len() == length.div_ceil(3) * 4, "login field bound");
+    let bytes = STANDARD.decode(text)?;
+    ensure!(bytes.len() == length, "login field size");
+    Ok(bytes)
+}
 
 pub(crate) fn key_ref(public: &[u8]) -> Result<[u8; 32]> {
     ensure!(public.len() == 1952, "ML-DSA device key required");
@@ -289,6 +298,7 @@ impl Authority {
 }
 type Binding = (String, [u8; 16]);
 struct Pending {
+    public_key: Vec<u8>,
     challenge: LoginChallengeV1,
     number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
@@ -356,7 +366,11 @@ impl LoginGate {
                 public_key: Vec<u8>,
                 uca_number: Option<String>,
             }
-            let begin: Begin = serde_json::from_value(input.clone())?;
+            let mut fields = input.clone();
+            if let Some(text) = fields["public_key"].as_str() {
+                fields["public_key"] = json!(decode_login_bytes(text, MLDSA65_PUBLIC_KEY_BYTES)?);
+            }
+            let begin: Begin = serde_json::from_value(fields)?;
             let number = begin
                 .uca_number
                 .as_deref()
@@ -402,6 +416,7 @@ impl LoginGate {
             self.pending.insert(
                 binding,
                 Pending {
+                    public_key: begin.public_key,
                     challenge: challenge.clone(),
                     number: begin.uca_number,
                     peer: peer.clone(),
@@ -416,7 +431,18 @@ impl LoginGate {
                 .pending
                 .remove(&binding)
                 .context("fresh login challenge required")?;
-            let proof: LoginProofV1 = serde_json::from_value(input.clone())?;
+            // The one-use pending record already owns the exact challenge
+            // and transport-bound key. Only the signature has to cross again.
+            let proof: LoginProofV1 = if let Some(text) = input["signature64"].as_str() {
+                ensure!(input.as_object().is_some_and(|v| v.len() == 1), "mixed login proof");
+                LoginProofV1 {
+                    challenge: pending.challenge.clone(),
+                    public_key: pending.public_key,
+                    signature: decode_login_bytes(text, MLDSA65_SIGNATURE_BYTES)?,
+                }
+            } else {
+                serde_json::from_value(input.clone())?
+            };
             ensure!(
                 proof.challenge == pending.challenge
                     && peer.is_current()

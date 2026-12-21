@@ -518,13 +518,13 @@ impl NativeApplicationClientV1 {
             || binding.peer.authenticated_udp_source().is_none()
             || now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL
             || !link.peer_last_authenticated(self.peer).is_some_and(|last|
-                now.saturating_duration_since(last) >= PULSE_INTERVAL * 2)
+                now.saturating_duration_since(last) >= PULSE_INTERVAL)
         {
             return Ok(());
         }
         let notice = encode(CHANGED, binding.session, binding.reverse_sequence, &[IDLE_PULSE], self.domain)?;
-        binding.last_notice = now;
         if link.try_send_until(self.peer, self.stream, &notice, now, now + PULSE_INTERVAL)? {
+            binding.last_notice = now;
             binding.reverse_sequence = binding.reverse_sequence.checked_add(1)
                 .context("reverse pulse sequence exhausted")?;
         }
