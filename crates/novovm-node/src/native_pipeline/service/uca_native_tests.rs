@@ -83,7 +83,7 @@ fn uca_v2_payment_policy() -> Result<DirectNovFeePolicy> {
     p.amount_fee_v3 = Some(serde_json::from_str(include_str!(
         "../business/direct_nov_fee/uca-v2-amount-fee.json"
     ))?);
-    p.classic_wallet_policy()?;
+    p.validate()?;
     Ok(p)
 }
 
@@ -754,33 +754,13 @@ fn run_native_uca_service_fixture_with_versioned(
         "keygen/library mismatch"
     );
     let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())?;
-    #[cfg(all(windows, feature = "isolated-classic-reward"))]
-    if flow == FixtureFlow::RewardFinality
-        && matches!(
-            std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
-            Ok("ring" | "resume-h1")
-        )
-    {
-        return application::resume_classic(&runtime, &library);
-    }
-    // Continuation is fail-closed even in builds without the transport
-    // fixture. Never fall through to CreateNew for a retained domain.
     ensure!(
         !matches!(
             std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
-            Ok("ring" | "resume-h1")
+            Ok("ring" | "resume-h1" | "retain-h2")
         ),
-        "ring continuation requires isolated Windows custody"
+        "retired enrollment mode"
     );
-    #[cfg(all(windows, feature = "isolated-classic-reward"))]
-    if flow == FixtureFlow::RewardFinality
-        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("retain-h2")
-    {
-        // Before creating a domain or generating a key, check the exact
-        // fee policy that will be signed into its manifest.
-        ensure!(amount_policy.as_ref()==Some(&uca_v2_payment_policy()?),
-        "retained Classic issuance requires actual_proportional_private_reward_finality_reopen_and_replay");
-    }
     // Protected custody requires real Unix ownership/0700. A checkout on WSL
     // DrvFs may not supply that metadata; use the original platform temp owner
     // rather than weakening custody checks or borrowing a service credential.
@@ -1936,15 +1916,17 @@ fn enrollment_fee_policy_matches_private_payment_rules() -> Result<()> {
         controller_depths: [6, 7],
     };
     assert!(profile.payment_rules(&policy()).is_err());
-    assert!(policy().classic_wallet_policy().is_err());
     let selected = uca_v2_payment_policy()?;
     assert_ne!(selected, proportional_fixture_policy());
-    let wallet = selected.classic_wallet_policy()?;
+    let wallet = selected
+        .amount_fee_v3
+        .as_ref()
+        .context("missing amount fee")?;
     assert_eq!(
         (
             wallet.rate_bps,
-            wallet.minimum,
-            wallet.maximum,
+            wallet.minimum_fee_units,
+            wallet.maximum_fee_units,
             wallet.service_share_bps
         ),
         (20, 2_000_000, 50_000_000_000, 9000)

@@ -4,14 +4,9 @@ use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
 use sha2::{Digest, Sha256};
 
-mod destination;
 mod k13;
 mod reward;
 mod wallet;
-pub use destination::{
-    first_reward_destination_message, ClassicDestination, DestinationApproval,
-    FIRST_REWARD_DESTINATION_CONTEXT,
-};
 pub use k13::NovK13WalletApproval;
 pub use reward::NovRewardSession;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};

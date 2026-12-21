@@ -6,7 +6,6 @@ license = "GPL-3.0-or-later"
 autobins = false
 
 [features]
-isolated-classic-reward = ["wallet-inventory-test", "novovm-protocol/isolated-classic-reward"]
 # Test-only dependency on the installed Wallet SDK reader for the existing H2 flow.
 wallet-inventory-test = ["genesis-pair-qualification", "iroh-transport", "novovm-wallet/native-client"]
 consensus-qualification = []

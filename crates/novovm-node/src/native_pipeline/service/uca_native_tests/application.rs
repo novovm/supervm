@@ -1,8 +1,6 @@
 //! Real native input and published queries only; no pool, vote or tree injection.
 use super::*;
 mod activation;
-#[cfg(all(windows, feature = "isolated-classic-reward"))]
-pub(super) use activation::resume_classic;
 #[cfg(feature = "iroh-transport")]
 pub(super) use activation::run_founder;
 use novovm_protocol::{

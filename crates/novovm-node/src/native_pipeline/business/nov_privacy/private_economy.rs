@@ -435,34 +435,6 @@ fn reward_transcript(
     Ok((supply, controller, statement))
 }
 
-#[cfg(all(test, feature = "isolated-classic-reward"))]
-pub(crate) fn reward_cursor_key(
-    ctx: &novovm_protocol::native_economics::reward::RewardContext,
-) -> Vec<u8> {
-    super::super::next_output_key(&super::super::spend_domain(ctx.chain, ctx.genesis))
-}
-
-// H2 predates the reverse index. Slot zero is immutable and checked directly
-// for every append. Later recipients additionally reserve a unique key.
-#[cfg(all(test, feature = "isolated-classic-reward"))]
-pub(crate) fn first_classic_slot(
-    ctx: &novovm_protocol::native_economics::reward::RewardContext,
-) -> Vec<u8> {
-    super::super::output_key(&super::super::spend_domain(ctx.chain, ctx.genesis), 0)
-}
-
-fn issued_destination_key(
-    domain: &NodeHash,
-    recipient: &novovm_protocol::native_economics::reward::packet::ClassicRecipient<'_>,
-) -> Vec<u8> {
-    [
-        b"novovm/native-nov/issued-classic-key/v1\0".as_slice(),
-        domain,
-        &recipient.evidence[192..224],
-    ]
-    .concat()
-}
-
 /// Match the recipient slot of the first paid enrollment to the authenticated
 /// issuance state and original receiving credential. The authenticated packet
 /// digest binds the bytes, but does not reverify proofs or authorize spending.
@@ -488,56 +460,9 @@ pub fn read_first_reward(
     )
 }
 
-/// Project only an authenticated issuance into the existing Classic origin
-/// format. Caller supplies a verified ancestor and the same certified spend
-/// parent for every member. No current spending authority is implied.
-#[cfg(all(test, feature = "isolated-classic-reward"))]
-pub(crate) fn certified_classic_origin(
-    reader: &dyn StateNodeReader,
-    root: NodeHash,
-    verified: &crate::native_pipeline::consensus::statement::finalized_header::VerifiedHeader,
-    body: &crate::native_pipeline::persistence::StoredCandidate,
-) -> Result<crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput> {
-    use crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput;
-    verified.check_recovered_candidate(body)?;
-    let [raw] = body.raw_transactions() else {
-        anyhow::bail!("expected one isolated reward")
-    };
-    let ctx = verified.execution_context();
-    let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
-    let recipient = packet.recipient.as_ref().context("non-Classic issuance")?;
-    ensure!(
-        packet.context.parent == ctx.parent_state_root,
-        "wrong issuer parent"
-    );
-    read_enrollment_reward_at(
-        reader,
-        root,
-        ctx.chain_id,
-        ctx.genesis_config_commitment,
-        &packet.claims[0].account,
-        novovm_protocol::uca_number::UcaOriginV1 {
-            height: ctx.height,
-            index: 0,
-        },
-        raw,
-    )?;
-    let e = recipient.evidence;
-    Ok(ReplayedConfidentialOutput {
-        output_index: recipient.output_index,
-        transaction_hash: Sha256::digest(raw).into(),
-        transaction_public_key: e[..32].try_into()?,
-        output_ordinal: 0,
-        public_key: e[192..224].try_into()?,
-        commitment: e[256..288].try_into()?,
-        encrypted_amount: e[320..328].try_into()?,
-        view_tag: e[328],
-    })
-}
-
 /// Match a consecutive enrollment to its independently selected position.
 /// Only the certified recipient record is evidence of issuance. This does
-/// not establish current spend authority or a complete eligible ring.
+/// not establish current spend authority or a Classic ring position.
 pub(crate) fn read_enrollment_reward_at(
     reader: &dyn StateNodeReader,
     root: NodeHash,
@@ -586,38 +511,8 @@ pub(crate) fn read_enrollment_reward_at(
     };
     let commitment = packet.outputs[0].note_commitment;
     let key = private_note_state_key_v1(chain, &genesis, &commitment)?;
-    if let Some(recipient) = &packet.recipient {
-        let domain = super::super::spend_domain(chain, genesis);
-        let cursor = read_state_value(reader, root, &super::super::next_output_key(&domain))?;
-        let index = recipient.output_index;
-        ensure!(
-            super::super::read_next_output(cursor.as_deref())? > index,
-            "issued Classic output is outside the certified prefix"
-        );
-        ensure!(
-            index == 0
-                || read_state_value(reader, root, &issued_destination_key(&domain, recipient))?
-                    .as_deref()
-                    == Some(index.to_be_bytes().as_slice()),
-            "wrong certified Classic recipient index"
-        );
-        let expected_member = recipient.ring_record();
-        ensure!(
-            read_state_value(reader, root, &super::super::output_key(&domain, index))?.as_deref()
-                == Some(expected_member.as_slice()),
-            "certified Classic ring record differs from the approved recipient"
-        );
-    }
-    let (item, source) = super::issued_recovery::read_reward_source(
-        reader,
-        root,
-        chain,
-        genesis,
-        commitment,
-        packet
-            .recipient
-            .as_ref()
-            .map(|p| (&packet.outputs[0].recovery_ciphertext_digest, p)),
+    let (item, source) = super::issued_recovery::read_issued_recovery_with_source_v1(
+        reader, root, chain, genesis, commitment,
     )?;
     ensure!(
         source == expected.commitment(&key)?
@@ -658,30 +553,6 @@ pub(crate) fn qualified_reward_effects(
     let (supply, controller, statement) = reward_transcript(packet, request, management_key_ref)?;
     let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
     writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
-    // The spend backend consumes this exact (one-time key, commitment)
-    // projection. It is not an additional issuance. The NCR1 receipt cannot
-    // be spent through a legacy 32-byte note path.
-    if let Some(recipient) = &packet.recipient {
-        let spend = super::super::spend_domain(ctx.chain, ctx.genesis);
-        let next = recipient
-            .output_index
-            .checked_add(1)
-            .context("Classic output cursor overflow")?;
-        writes.push(StateChange::Put {
-            key: super::super::output_key(&spend, recipient.output_index),
-            value: recipient.ring_record(),
-        });
-        if recipient.output_index != 0 {
-            writes.push(StateChange::Put {
-                key: issued_destination_key(&spend, recipient),
-                value: recipient.output_index.to_be_bytes().to_vec(),
-            });
-        }
-        writes.push(StateChange::Put {
-            key: super::super::next_output_key(&spend),
-            value: next.to_be_bytes().to_vec(),
-        });
-    }
     for (tag, value) in [(0u8, request), (1, binding)] {
         writes.push(StateChange::Put {
             key: founder::marker(domain, tag, value),
@@ -713,13 +584,7 @@ pub(crate) fn qualified_reward_effects(
         )?;
         writes.push(StateChange::Put {
             key,
-            value: match (i, &packet.recipient) {
-                (0, Some(recipient)) => super::issued_recovery::recipient_value(
-                    &out.recovery_ciphertext_digest,
-                    recipient,
-                ),
-                _ => out.recovery_ciphertext_digest.to_vec(),
-            },
+            value: out.recovery_ciphertext_digest.to_vec(),
         });
     }
     writes.push(StateChange::Put {

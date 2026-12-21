@@ -17,8 +17,6 @@ mod concurrent;
 mod external_registration;
 #[cfg(feature = "iroh-transport")]
 mod first_enrollment;
-#[cfg(all(windows, feature = "isolated-classic-reward"))]
-pub(in super::super) use first_enrollment::resume_classic;
 #[cfg(feature = "iroh-transport")]
 pub(in super::super) use first_enrollment::run_founder;
 mod numbered;

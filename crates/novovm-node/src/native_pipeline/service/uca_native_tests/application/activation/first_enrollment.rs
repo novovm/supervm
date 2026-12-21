@@ -2,8 +2,6 @@
 mod reward_spend;
 #[cfg(all(windows, feature = "genesis-pair-qualification"))]
 mod windows_wallet;
-#[cfg(all(windows,feature="isolated-classic-reward"))]
-pub(in super::super::super) use windows_wallet::resume_classic;
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
@@ -410,16 +408,8 @@ pub(in super::super::super) fn run_founder(
     );
     let consecutive = flow == FixtureFlow::RewardFinality
         && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some();
-    let mut enrollment_snapshot = _offline_dir;
     let mut first_packet = None;
-    let applicants = if cfg!(all(windows, feature = "isolated-classic-reward"))
-        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("retain-h2")
-    {
-        1
-    } else {
-        1 + u64::from(consecutive)
-    };
-    for prior_count in 0..applicants {
+    for prior_count in 0..=u64::from(consecutive) {
         run_paid_enrollment(
             prior_count,
             consecutive,
@@ -430,17 +420,15 @@ pub(in super::super::super) fn run_founder(
             &client_identity,
             &mut nodes,
             &mut clients,
-            &mut enrollment_snapshot,
+            _offline_dir.path(),
             economic_pin,
             &treasury_grant,
+            [notes[0].output, notes[1].output],
             &views[1],
             flow,
-            Some(FounderReview {
-                genesis_outputs: [notes[0].output, notes[1].output],
-                founder: receiving.record.account,
-                founder_key: &keys[0],
-                founder_view: &views[0],
-            }),
+            receiving.record.account,
+            &keys[0],
+            &views[0],
         )?;
     }
     shutdown(nodes)
@@ -460,7 +448,7 @@ fn read_enrollment_device(config: &ResidentConfig, chain_id: u64) -> Result<Mlds
 
 fn check_consecutive_sources(
     state: &dyn crate::native_pipeline::state::tree::StateNodeReader,
-    certified: (u64, [u8; 32]),
+    head: [u8; 32],
     chain: u64,
     genesis: [u8; 32],
     account: novovm_protocol::native_query::AccountId,
@@ -471,8 +459,7 @@ fn check_consecutive_sources(
 {
     use crate::native_pipeline::business::nov_privacy::note_state::private_economy;
     use novovm_protocol::native_query::AccountId;
-    let (target, head) = certified;
-    ensure!(target > 2, "expected subsequent enrollment");
+    let target = 3;
     let position = UcaOriginV1 {
         height: target,
         index: 0,
@@ -527,13 +514,6 @@ fn check_consecutive_sources(
     Ok(authenticated)
 }
 
-struct FounderReview<'a> {
-    genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
-    founder: novovm_protocol::native_query::AccountId,
-    founder_key: &'a (Vec<u8>, zeroize::Zeroizing<Vec<u8>>),
-    founder_view: &'a novovm_wallet::NovNoteViewingKeyV1,
-}
-
 fn run_paid_enrollment(
     prior_count: u64,
     consecutive: bool,
@@ -544,12 +524,15 @@ fn run_paid_enrollment(
     client_identity: &TransportIdentity,
     nodes: &mut Vec<rpc::RpcLifecycle>,
     clients: &mut Vec<client::NativeApplicationClient>,
-    snapshot: &mut tempfile::TempDir,
+    enrollment_state: &std::path::Path,
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
+    genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
     flow: FixtureFlow,
-    review: Option<FounderReview<'_>>,
+    founder: novovm_protocol::native_query::AccountId,
+    founder_key: &(Vec<u8>, zeroize::Zeroizing<Vec<u8>>),
+    founder_view: &novovm_wallet::NovNoteViewingKeyV1,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -559,14 +542,25 @@ fn run_paid_enrollment(
         native_query::AccountId,
     };
     let parent = nodes[0].node.controller.parent();
-    let enrollment_state = snapshot.path();
     let target = prior_count + 2;
     assert_eq!(parent.height, target - 1);
     let context = nodes[0].node.controller.context();
     let enrollment_started = Instant::now();
+    let root = crypto.generate_keypair()?;
     // Use a separate protected transport device for the next ordinary node.
     // It remains bootstrap-only until its own grant is finalized and reopened.
     let enroll_node = consecutive && prior_count == 0;
+    let device = if enroll_node {
+        read_enrollment_device(&configs[2], context.chain_id)?
+    } else {
+        crypto.generate_keypair()?
+    };
+    let wallet_key = crypto.generate_keypair()?;
+    let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
+    let identity = UcaIdentityIdV1::new(
+        &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
+    )
+    .map_err(anyhow::Error::msg)?;
     let treasury = AccountId::Bytes32([2; 32]);
     let operator = std::env::var_os("NOVOVM_UCA_TEST_NODE_ENROLLMENT_CTL");
     ensure!(
@@ -574,6 +568,59 @@ fn run_paid_enrollment(
         "separate operator profile required"
     );
     let used_node_operator = operator.is_some();
+    let signed = if let Some(ctl) = operator {
+        sign_ordinary_node_operator(
+            &ctl,
+            enrollment_state,
+            context.chain_id,
+            crypto,
+            [&root, &device, &wallet_key],
+        )?
+    } else {
+        let intent = UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                identity: identity.clone(),
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: target,
+                valid_until_height: 12,
+            },
+            device_scope: ApplicationGrantSelectorV1::novochat_self_device(
+                context.chain_id,
+                context.genesis_config_commitment,
+                identity,
+                &device.public_key,
+            ),
+            expires_at_height: 0,
+        };
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            root_signature: Vec::new(),
+            device_signature: Vec::new(),
+            root_public_key: root.public_key.clone(),
+            device_public_key: device.public_key.clone(),
+            intent,
+        };
+        let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+        first.device_signature = sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: treasury,
+            receiving_signature: sign(
+                crypto,
+                &wallet_key,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            receiving_public_key: wallet_key.public_key.clone(),
+            founder_asset_account: None,
+            sponsor: None,
+        }
+    };
+    let (first, binding) = signed.check_shape()?;
+    let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
     let wallet_dir = std::env::var_os(windows_wallet::DIR).map(|dir| {
         let path = std::path::PathBuf::from(dir);
@@ -584,395 +631,251 @@ fn run_paid_enrollment(
         }
     });
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
-    if std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some() {
-        ensure!(
-            (prior_count == 0 || cfg!(feature = "isolated-classic-reward"))
-                && wallet_dir.is_some()
-                && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
-            "recipient proof requires a new protected wallet and approved destination"
-        );
+    if let Some(dir) = &wallet_dir {
+        ensure!(flow == FixtureFlow::RewardFinality, "isolated H2 only");
+        windows_wallet::save(
+            dir,
+            context.chain_id,
+            crypto,
+            [&root, &device, &wallet_key],
+            &user_view,
+        )?;
     }
-    let prepare = || -> Result<_> {
-        let root = crypto.generate_keypair()?;
-        let device = if enroll_node {
-            read_enrollment_device(&configs[2], context.chain_id)?
-        } else {
-            crypto.generate_keypair()?
-        };
-        let wallet_key = crypto.generate_keypair()?;
-        let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
-        let identity = UcaIdentityIdV1::new(
-            &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
-        )
-        .map_err(anyhow::Error::msg)?;
-        let signed = if let Some(ctl) = operator {
-            sign_ordinary_node_operator(
-                &ctl,
-                enrollment_state,
-                context.chain_id,
-                crypto,
-                [&root, &device, &wallet_key],
-            )?
-        } else {
-            let intent = UcaFirstEnrollmentIntentV1 {
-                registration: UcaRegistrationIntentV1 {
-                    chain_id: context.chain_id,
-                    genesis: context.genesis_config_commitment,
-                    identity: identity.clone(),
-                    primary_key_ref: key_ref.as_slice().try_into()?,
-                    valid_from_height: target,
-                    valid_until_height: target.checked_add(10).context("grant height overflow")?,
-                },
-                device_scope: ApplicationGrantSelectorV1::novochat_self_device(
-                    context.chain_id,
-                    context.genesis_config_commitment,
-                    identity,
-                    &device.public_key,
-                ),
-                expires_at_height: 0,
-            };
-            let mut first = SignedUcaFirstEnrollmentV1 {
-                root_signature: Vec::new(),
-                device_signature: Vec::new(),
-                root_public_key: root.public_key.clone(),
-                device_public_key: device.public_key.clone(),
-                intent,
-            };
-            let binding =
-                SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
-            let message =
-                SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
-            first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
-            first.device_signature =
-                sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
-            SignedEconomicEnrollmentV1 {
-                first_enrollment: first.encode()?,
-                treasury_account: treasury,
-                receiving_signature: sign(
-                    crypto,
-                    &wallet_key,
-                    &binding.signing_bytes()?,
-                    ENROLLMENT_RECEIVING_CONTEXT,
-                )?,
-                receiving_public_key: wallet_key.public_key.clone(),
-                founder_asset_account: None,
-                sponsor: None,
-            }
-        };
-        let (_, binding) = signed.check_shape()?;
-        let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
-        #[cfg(all(windows, feature = "genesis-pair-qualification"))]
-        if let Some(dir) = &wallet_dir {
-            ensure!(
-                flow == FixtureFlow::RewardFinality,
-                "isolated reward finality only"
-            );
-            windows_wallet::save(
-                dir,
-                context.chain_id,
-                crypto,
-                [&root, &device, &wallet_key],
-                &user_view,
-            )?;
-            #[cfg(feature = "isolated-classic-reward")]
-            if enroll_node {
-                windows_wallet::retain_domain(dir, configs, &parent, economic_pin, treasury_view)?;
-            }
-        }
-        #[cfg(not(feature = "genesis-pair-qualification"))]
-        let (raw, [reward_note, fee_note]): (
-            Vec<u8>,
-            [novovm_wallet::PreparedPrivateNote; 2],
-        ) = Err::<_, anyhow::Error>(anyhow::anyhow!(
+    #[cfg(not(feature = "genesis-pair-qualification"))]
+    let (raw, [reward_note, fee_note]): (Vec<u8>, [novovm_wallet::PreparedPrivateNote; 2]) =
+        Err::<_, anyhow::Error>(anyhow::anyhow!(
             "H{target} requires a pinned reward prover and public encryption proof"
         ))?;
-        #[cfg(feature = "genesis-pair-qualification")]
-        let (raw, [reward_note, fee_note]) = {
-            use novovm_protocol::{
-                native_economics::reward::{packet, RewardContext},
-                private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
-                uca_spend::spend_key_ref_v1,
-            };
-            use novovm_wallet::{
-                enrollment_reward::PreparedEnrollmentReward, ExpectedNovRecipientAuthority,
-                SignedNovViewingKey,
-            };
-            use sha2::{Digest, Sha256};
-            let request = signed.encode()?;
-            let chain = context.chain_id;
-            let genesis = context.genesis_config_commitment;
-            let account = binding.receiving_account()?;
-            let applicant = NovViewingKeyClaimV2 {
+    #[cfg(feature = "genesis-pair-qualification")]
+    let (raw, [reward_note, fee_note]) = {
+        use novovm_protocol::{
+            native_economics::reward::{packet, RewardContext},
+            private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
+            uca_spend::spend_key_ref_v1,
+        };
+        use novovm_wallet::{
+            enrollment_reward::PreparedEnrollmentReward, ExpectedNovRecipientAuthority,
+            SignedNovViewingKey,
+        };
+        use sha2::{Digest, Sha256};
+        let request = signed.encode()?;
+        let chain = context.chain_id;
+        let genesis = context.genesis_config_commitment;
+        let account = binding.receiving_account()?;
+        let applicant = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: user_view.public_key(),
+            nullifier_key_commitment: user_view
+                .nullifier_key_commitment(chain, &genesis, &account)?,
+        };
+        let vault = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis,
+            account: treasury,
+            authorization_epoch: 1,
+            viewing_public_key: treasury_grant.viewing_public,
+            nullifier_key_commitment: treasury_grant.nullifier_commitment,
+        };
+        let signature = sign(
+            crypto,
+            &wallet_key,
+            &applicant.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?;
+        let claims = [&applicant, &vault];
+        let keys = [
+            wallet_key.public_key.as_slice(),
+            treasury_grant.controller.as_slice(),
+        ];
+        let signatures = [signature.as_slice(), treasury_grant.signature.as_slice()];
+        let authorities = [
+            ExpectedNovRecipientAuthority {
                 chain_id: chain,
-                genesis,
-                account,
+                genesis: &genesis,
+                account: &account,
+                active: true,
                 authorization_epoch: 1,
-                viewing_public_key: user_view.public_key(),
-                nullifier_key_commitment: user_view
-                    .nullifier_key_commitment(chain, &genesis, &account)?,
-            };
-            let vault = NovViewingKeyClaimV2 {
+                management_key_ref: binding.receiving_key_ref,
+            },
+            ExpectedNovRecipientAuthority {
                 chain_id: chain,
-                genesis,
-                account: treasury,
+                genesis: &genesis,
+                account: &treasury,
+                active: true,
                 authorization_epoch: 1,
-                viewing_public_key: treasury_grant.viewing_public,
-                nullifier_key_commitment: treasury_grant.nullifier_commitment,
-            };
-            let signature = sign(
+                management_key_ref: spend_key_ref_v1(keys[1])?,
+            },
+        ];
+        let certs: [_; 2] = std::array::from_fn(|i| SignedNovViewingKey {
+            claim: claims[i],
+            controller_public_key: keys[i],
+            signature: signatures[i],
+        });
+        let pins = RewardContext {
+            chain,
+            genesis,
+            parent: parent.state_root,
+            position: UcaOriginV1 {
+                height: target,
+                index: 0,
+            },
+            prior_count,
+            treasury,
+        };
+        let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
+        // The unprotected fixture remains available for tests without a Windows
+        // wallet. Never run its prover when the protected SDK is selected.
+        let fixture = |certs: [SignedNovViewingKey<'_>; 2]| -> Result<Vec<u8>> {
+            let (prepared, proofs) = PreparedEnrollmentReward::prepare_with_recovery(
                 crypto,
-                &wallet_key,
-                &applicant.signing_bytes()?,
-                NOV_VIEWING_KEY_CONTEXT_V2,
+                &pins,
+                &request,
+                [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
+                |public, witness| {
+                    let start = Instant::now();
+                    let proof = recovery.prove_checked(public, witness)?;
+                    println!(
+                        "H{target} serial HPKE prove_checked_us={}",
+                        start.elapsed().as_micros()
+                    );
+                    Ok(proof)
+                },
             )?;
-            let claims = [&applicant, &vault];
-            let keys = [
-                wallet_key.public_key.as_slice(),
-                treasury_grant.controller.as_slice(),
-            ];
-            let signatures = [signature.as_slice(), treasury_grant.signature.as_slice()];
-            let authorities = [
-                ExpectedNovRecipientAuthority {
-                    chain_id: chain,
-                    genesis: &genesis,
-                    account: &account,
-                    active: true,
-                    authorization_epoch: 1,
-                    management_key_ref: binding.receiving_key_ref,
-                },
-                ExpectedNovRecipientAuthority {
-                    chain_id: chain,
-                    genesis: &genesis,
-                    account: &treasury,
-                    active: true,
-                    authorization_epoch: 1,
-                    management_key_ref: spend_key_ref_v1(keys[1])?,
-                },
-            ];
-            let certs: [_; 2] = std::array::from_fn(|i| SignedNovViewingKey {
+            let prover = aoem_bindings::genesis_pair::Qualification::load()?;
+            let pair_start = Instant::now();
+            let frame = prepared.with_local_witness(|public, epoch, witness| {
+                let mut proof = [0; 27968];
+                ensure!(
+                    prover.prove_reward(public, epoch, witness, &mut proof)?,
+                    "reward proof generation failed"
+                );
+                let mut frame = public.to_vec();
+                frame.extend(Sha256::digest(b"NOV-H2-pair-v1/qualification/k13"));
+                frame.extend((proof.len() as u32).to_be_bytes());
+                frame.extend(proof);
+                Ok(frame)
+            })?;
+            println!(
+                "H{target} pair_prove_frame_us={}",
+                pair_start.elapsed().as_micros()
+            );
+            let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
+                request: &request,
+                recipients: certs,
+                frame: &frame,
+                recovery_proofs: [&proofs[0], &proofs[1]],
+            };
+            input.assemble(
+                owner,
+                &pins,
+                economic_pin,
+                [&authorities[0], &authorities[1]],
+                |public, epoch, proof| prover.verify_reward(public, epoch, proof),
+                |instance, proof| recovery.verify(instance, proof),
+            )
+        };
+        #[cfg(not(windows))]
+        let raw = fixture(certs)?;
+        #[cfg(windows)]
+        let raw = if let Some(dir) = &wallet_dir {
+            use novovm_wallet::enrollment_reward::{
+                reopen_windows_enrollment, EnrollmentRewardRequest,
+            };
+            let path = dir.join("enrollment.sealed");
+            let make = |recipients| EnrollmentRewardRequest {
+                request: &request,
+                context: &pins,
+                economic_pin,
+                authorities: [&authorities[0], &authorities[1]],
+                recipients,
+            };
+            let wrong = novovm_wallet::NovNoteViewingKeyV1::generate()?;
+            let wrong_certs = std::array::from_fn(|i| SignedNovViewingKey {
                 claim: claims[i],
                 controller_public_key: keys[i],
                 signature: signatures[i],
             });
-            let pins = RewardContext {
-                chain,
-                genesis,
-                parent: parent.state_root,
-                position: UcaOriginV1 {
-                    height: target,
-                    index: 0,
-                },
-                prior_count,
-                treasury,
-            };
-            let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
-            // The unprotected fixture remains available for tests without a Windows
-            // wallet. Never run its prover when the protected SDK is selected.
-            let fixture = |certs: [SignedNovViewingKey<'_>; 2]| -> Result<Vec<u8>> {
-                let (prepared, proofs) = PreparedEnrollmentReward::prepare_with_recovery(
-                    crypto,
-                    &pins,
+            ensure!(
+                make(wrong_certs)
+                    .prove_and_store_windows(owner, &wrong, &path)
+                    .is_err()
+                    && !path.try_exists()?,
+                "wrong key published the enrollment"
+            );
+            let start = Instant::now();
+            let raw = make(certs).prove_and_store_windows(owner, &user_view, &path)?;
+            println!(
+                "H{target} SDK prove_store_us={}",
+                start.elapsed().as_micros()
+            );
+            let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
+            ensure!(
+                *reopened == raw,
+                "SDK packet differs from protected readback"
+            );
+            if let Some(ctl) =
+                std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").filter(|_| prior_count == 0)
+            {
+                windows_wallet::check_installed_reward(
+                    &ctl,
+                    enrollment_state,
+                    dir,
                     &request,
-                    [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
-                    |public, witness| {
-                        let start = Instant::now();
-                        let proof = recovery.prove_checked(public, witness)?;
-                        println!(
-                            "H{target} serial HPKE prove_checked_us={}",
-                            start.elapsed().as_micros()
-                        );
-                        Ok(proof)
-                    },
+                    &raw,
+                    pins.parent,
                 )?;
-                let prover = aoem_bindings::genesis_pair::Qualification::load()?;
-                let pair_start = Instant::now();
-                let frame = prepared.with_local_witness(|public, epoch, witness| {
-                    let mut proof = [0; 27968];
-                    ensure!(
-                        prover.prove_reward(public, epoch, witness, &mut proof)?,
-                        "reward proof generation failed"
-                    );
-                    let mut frame = public.to_vec();
-                    frame.extend(Sha256::digest(b"NOV-H2-pair-v1/qualification/k13"));
-                    frame.extend((proof.len() as u32).to_be_bytes());
-                    frame.extend(proof);
-                    Ok(frame)
-                })?;
-                println!(
-                    "H{target} pair_prove_frame_us={}",
-                    pair_start.elapsed().as_micros()
-                );
-                let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
-                    request: &request,
-                    recipients: certs,
-                    frame: &frame,
-                    recovery_proofs: [&proofs[0], &proofs[1]],
-                };
-                input.assemble(
-                    owner,
-                    &pins,
-                    economic_pin,
-                    [&authorities[0], &authorities[1]],
-                    |public, epoch, proof| prover.verify_reward(public, epoch, proof),
-                    |instance, proof| recovery.verify(instance, proof),
-                )
-            };
-            #[cfg(not(windows))]
-            let raw = fixture(certs)?;
-            #[cfg(windows)]
-            let raw = if let Some(dir) = &wallet_dir {
-                use novovm_wallet::enrollment_reward::{
-                    reopen_windows_enrollment, EnrollmentRewardRequest,
-                };
-                let path = dir.join("enrollment.sealed");
-                let make = |recipients| EnrollmentRewardRequest {
-                    request: &request,
-                    context: &pins,
-                    economic_pin,
-                    authorities: [&authorities[0], &authorities[1]],
-                    recipients,
-                };
-                let wrong = novovm_wallet::NovNoteViewingKeyV1::generate()?;
-                let wrong_certs = std::array::from_fn(|i| SignedNovViewingKey {
-                    claim: claims[i],
-                    controller_public_key: keys[i],
-                    signature: signatures[i],
-                });
-                ensure!(
-                    make(wrong_certs)
-                        .prove_and_store_windows(owner, &wrong, &path)
-                        .is_err()
-                        && !path.try_exists()?,
-                    "wrong key published the enrollment"
-                );
-                let start = Instant::now();
-                let classic = (prior_count == 0 || cfg!(feature = "isolated-classic-reward"))
-                    && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some();
-                let raw = if classic {
-                    windows_wallet::check_first_destination(
-                        make(certs),
-                        owner,
-                        crypto,
-                        &user_view,
-                        dir,
-                        enrollment_state,
-                    )?
-                } else {
-                    make(certs).prove_and_store_windows(owner, &user_view, &path)?
-                };
-                if classic {
-                    println!("H{target} isolated enrollment with custody, verification and rejection checks total_us={} packet_bytes={}", start.elapsed().as_micros(), raw.len());
-                } else {
-                    println!(
-                        "H{target} SDK prove_store_us={}",
-                        start.elapsed().as_micros()
-                    );
-                }
-                let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
-                ensure!(
-                    reopened.as_slice()
-                        == packet::decode(&raw)?
-                            .recipient
-                            .as_ref()
-                            .map_or(raw.as_slice(), |r| r.inner),
-                    "SDK packet differs from protected readback"
-                );
-                if let Some(ctl) =
-                    std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").filter(|_| prior_count == 0)
-                {
-                    windows_wallet::check_installed_reward(
-                        &ctl,
-                        enrollment_state,
-                        dir,
-                        &request,
-                        &reopened,
-                        pins.parent,
-                    )?;
-                }
-                raw
-            } else {
-                ensure!(
-                    std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").is_none(),
-                    "protected wallet directory required"
-                );
-                fixture(certs)?
-            };
-            let decoded = packet::decode(&raw)?;
-            let instances = decoded.recovery_instances(pins.prior_count)?;
-            let pair = decoded.recovery_proofs.context("missing proof pair")?;
-            println!(
-                "H{target} enrollment_prepare_us={}",
-                enrollment_started.elapsed().as_micros()
-            );
-            for i in 0..2 {
-                let start = Instant::now();
-                ensure!(
-                    recovery.verify(&instances[i], pair[i])?,
-                    "proof failed round trip"
-                );
-                println!(
-                    "H{target} resident_verify_us={}",
-                    start.elapsed().as_micros()
-                );
-                ensure!(
-                    !recovery.verify(&instances[i], pair[1 - i])?,
-                    "accepted swapped proof"
-                );
-                let mut bad = pair[i].to_vec();
-                bad[0] ^= 1;
-                ensure!(
-                    !recovery.verify(&instances[i], &bad)?,
-                    "accepted corrupt proof"
-                );
             }
-            println!(
-                "H{target} signed enrollment with NVRWD001, two outputs and grants: {} bytes",
-                raw.len()
+            raw
+        } else {
+            ensure!(
+                std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").is_none(),
+                "protected wallet directory required"
             );
-            let outputs: [_; 2] = std::array::from_fn(|i| {
-                crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput {
+            fixture(certs)?
+        };
+        let decoded = packet::decode(&raw)?;
+        let instances = decoded.recovery_instances(pins.prior_count)?;
+        let pair = decoded.recovery_proofs.context("missing proof pair")?;
+        println!(
+            "H{target} enrollment_prepare_us={}",
+            enrollment_started.elapsed().as_micros()
+        );
+        for i in 0..2 {
+            let start = Instant::now();
+            ensure!(
+                recovery.verify(&instances[i], pair[i])?,
+                "proof failed round trip"
+            );
+            println!(
+                "H{target} resident_verify_us={}",
+                start.elapsed().as_micros()
+            );
+            ensure!(
+                !recovery.verify(&instances[i], pair[1 - i])?,
+                "accepted swapped proof"
+            );
+            let mut bad = pair[i].to_vec();
+            bad[0] ^= 1;
+            ensure!(
+                !recovery.verify(&instances[i], &bad)?,
+                "accepted corrupt proof"
+            );
+        }
+        println!(
+            "H{target} signed enrollment with NVRWD001, two outputs and grants: {} bytes",
+            raw.len()
+        );
+        let outputs: [_; 2] = std::array::from_fn(|i| {
+            crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput {
                 output: decoded.outputs[i],
                 recovery_ciphertext: decoded.ciphertexts[i].to_vec(),
             }
-            });
-            (raw, outputs)
-        };
-        Ok((
-            root,
-            device,
-            wallet_key,
-            signed,
-            user_view,
-            raw,
-            reward_note,
-            fee_note,
-        ))
+        });
+        (raw, outputs)
     };
-    #[cfg(all(windows, feature = "isolated-classic-reward"))]
-    let prepared = if std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("resume-h1")
-    {
-        ensure!(
-            enroll_node && target == 2,
-            "only the retained first applicant may resume"
-        );
-        windows_wallet::resume_approved(
-            owner,
-            crypto,
-            wallet_dir.as_deref().context("missing original wallet")?,
-            enrollment_state,
-            &configs[2],
-            context.chain_id,
-            parent.state_root,
-            economic_pin,
-        )?
-    } else {
-        prepare()?
-    };
-    #[cfg(not(all(windows, feature = "isolated-classic-reward")))]
-    let prepared = prepare()?;
-    let (root, device, wallet_key, signed, user_view, raw, reward_note, fee_note) = prepared;
-    let (first, binding) = signed.check_shape()?;
-    let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
     let mut corrupted = signed.clone();
     corrupted.receiving_signature[0] ^= 1;
     let replacement = crypto.generate_keypair()?;
@@ -1204,7 +1107,7 @@ fn run_paid_enrollment(
         assert_eq!(record.account, account);
         let authenticated = check_consecutive_sources(
             &state,
-            (target, head),
+            head,
             context.chain_id,
             context.genesis_config_commitment,
             account,
@@ -1215,14 +1118,6 @@ fn run_paid_enrollment(
             &raw,
         )?;
         assert_eq!(authenticated.output, reward_note.output);
-        #[cfg(all(windows, feature = "isolated-classic-reward"))]
-        windows_wallet::open_certified_recipient(
-            owner,
-            wallet_dir.as_deref().context("missing applicant custody")?,
-            &raw,
-            context.chain_id,
-            context.genesis_config_commitment,
-        )?;
         assert_eq!(
             record.enrollment_hash,
             <[u8; 32]>::from(Sha256::digest(&raw))
@@ -1231,12 +1126,9 @@ fn run_paid_enrollment(
         assert_eq!(
             private_economy::verified_supply(economic_pin, read)?,
             (
-                prior_count + 1,
-                2 * GENESIS_ALLOCATION_ATOMS
-                    + novovm_protocol::native_economics::enrollment_issuance_atoms(
-                        prior_count + 1
-                    )?,
-                u128::from(prior_count + 1) * NOV_ATOMS_PER_NOV,
+                2,
+                2 * GENESIS_ALLOCATION_ATOMS + 100 * NOV_ATOMS_PER_NOV,
+                2 * NOV_ATOMS_PER_NOV,
                 0
             )
         );
@@ -1245,11 +1137,7 @@ fn run_paid_enrollment(
                 &reward_note,
                 account,
                 &user_view,
-                novovm_protocol::native_economics::enrollment_amounts(
-                    prior_count,
-                    novovm_protocol::native_economics::EnrollmentFeeSource::Reward,
-                )?
-                .recipient_atoms,
+                49 * NOV_ATOMS_PER_NOV,
                 treasury,
             ),
             (
@@ -1285,22 +1173,7 @@ fn run_paid_enrollment(
             assert_eq!(open(&recipient)?.amount, amount);
             assert!(open(&wrong).is_err());
         }
-        println!("H{target} cold certified supply count={}, same packet credited once; reward, treasury, credential and wrong-owner rejection checked",prior_count+1);
-        #[cfg(all(windows, feature = "isolated-classic-reward"))]
-        if std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
-            && prior_count + 1 < novovm_exec::resident::classic_privacy::RING_SIZE as u64
-        {
-            let header = header_at(nodes, &mut clients[0], target)?;
-            *snapshot = offline_authorities(
-                &configs[0],
-                nodes[0].node.validators.hash(),
-                parent,
-                target,
-                &header,
-                &state,
-            )?
-            .0;
-        }
+        println!("H{target} cold certified supply count=2, same packet credited once, second reward=49 treasury=1, credential and wrong-owner rejection checked");
         return Ok(());
     }
     let header = header_at(nodes, &mut clients[0], 2)?;
@@ -1446,49 +1319,20 @@ fn run_paid_enrollment(
             output: reward_note.output,
             ciphertext: &reward_note.recovery_ciphertext,
         };
-        if let Some(recipient) = &envelope.recipient {
-            let certified = resolver.read_account(&wallet.account)?;
-            ensure!(
-                certified.state_root == ledger.state_root
-                    && certified.height == 2
-                    && certified.active,
-                "wrong installed issuance head"
-            );
-            let item = resolver.read_local_first_reward(&certified, &raw)?;
-            ensure!(
-                item.output == reward_note.output
-                    && item.recovery_ciphertext == reward_note.recovery_ciphertext,
-                "installed recipient differs"
-            );
-            ensure!(
-                resolver
-                    .read_local_first_reward(&certified, recipient.inner)
-                    .is_err(),
-                "installed reader accepted stripped reward"
-            );
-        }
         let mut inventory = |v: &ExistingAccountView<'_>, rows: &[LocalRecoveryBody<'_>]| {
             view_existing_inventory(&mut resolver, crypto, v, rows)
         };
-        if envelope.recipient.is_some() {
-            for row in [reward()?, detached()] {
-                ensure!(
-                    inventory(&local, &[row]).is_err(),
-                    "Classic issuance entered legacy inventory"
-                );
-            }
-        } else {
-            for row in [reward()?, detached()] {
-                let seen = inventory(&local, &[row])?;
-                assert_eq!(seen.certified_height, 2);
-                assert_eq!(seen.state_root, ledger.state_root);
-                assert_eq!(seen.note_count, 1);
-                assert_eq!(seen.verified_atoms, 49 * NOV_ATOMS_PER_NOV);
-            }
-            for rows in [[reward()?, detached()], [detached(), reward()?]] {
-                assert!(inventory(&local, &rows)
-                    .is_err_and(|e| e.to_string() == "repeated local output"));
-            }
+        for row in [reward()?, detached()] {
+            let seen = inventory(&local, &[row])?;
+            assert_eq!(seen.certified_height, 2);
+            assert_eq!(seen.state_root, ledger.state_root);
+            assert_eq!(seen.note_count, 1);
+            assert_eq!(seen.verified_atoms, 49 * NOV_ATOMS_PER_NOV);
+        }
+        for rows in [[reward()?, detached()], [detached(), reward()?]] {
+            assert!(
+                inventory(&local, &rows).is_err_and(|e| e.to_string() == "repeated local output")
+            );
         }
         let mut swapped = reward()?;
         swapped.output = fee_note.output;
@@ -1498,11 +1342,7 @@ fn run_paid_enrollment(
         local.viewing = &user_view;
         local.state_root = &parent.state_root;
         assert!(inventory(&local, &[reward()?]).is_err());
-        if envelope.recipient.is_some() {
-            println!("H2 certified Classic issuance checked, legacy inventory rejected");
-        } else {
-            println!("H2 Wallet SDK verified 49 NOV at finality, duplicate sources in either order, relabel, wrong view and stale root rejected");
-        }
+        println!("H2 Wallet SDK verified 49 NOV at finality, duplicate sources in either order, relabel, wrong view and stale root rejected");
     }
     let reward_at = |account: &AccountId, domain| {
         crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward(
@@ -1511,41 +1351,6 @@ fn run_paid_enrollment(
     };
     let recovered = reward_at(&wallet.account, context.genesis_config_commitment)?;
     assert_eq!(recovered.output, reward_note.output);
-    #[cfg(all(windows, feature = "isolated-classic-reward"))]
-    windows_wallet::open_certified_recipient(
-        owner,
-        wallet_dir.as_deref().context("missing applicant custody")?,
-        &raw,
-        context.chain_id,
-        context.genesis_config_commitment,
-    )?;
-    if let Some(r) = novovm_protocol::native_economics::reward::packet::decode(&raw)?.recipient {
-        use crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward;
-        let read = |body: &[u8]| {
-            read_first_reward(
-                &state,
-                ledger.state_root,
-                context.chain_id,
-                context.genesis_config_commitment,
-                &wallet.account,
-                body,
-            )
-        };
-        ensure!(read(r.inner).is_err(), "stripped recipient accepted");
-        let mut changed = raw.clone();
-        changed[6] ^= 1;
-        ensure!(
-            read(&changed).is_err(),
-            "altered recipient consent accepted"
-        );
-        let slot = raw.len() - r.inner.len() - r.evidence.len() + 256;
-        changed[6] ^= 1;
-        changed[slot] ^= 1;
-        ensure!(
-            read(&changed).is_err(),
-            "substituted amount commitment accepted"
-        );
-    }
     assert!(reward_at(&treasury, context.genesis_config_commitment).is_err());
     let mut foreign = context.genesis_config_commitment;
     foreign[0] ^= 1;
@@ -1559,22 +1364,10 @@ fn run_paid_enrollment(
         ),
         (&fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
     ] {
-        let by_commitment = || {
-            crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
+        let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
             &state, ledger.state_root, context.chain_id, context.genesis_config_commitment,
             note.output.note_commitment,
-        )
-        };
-        let packet = novovm_protocol::native_economics::reward::packet::decode(&raw)?;
-        let issued = if account == wallet.account && packet.recipient.is_some() {
-            ensure!(
-                by_commitment().is_err(),
-                "Classic output accepted as a legacy note"
-            );
-            reward_at(&account, context.genesis_config_commitment)?
-        } else {
-            by_commitment()?
-        };
+        )?;
         assert_eq!(issued.output, note.output);
         let restored = novovm_wallet::recover_private_note(
             context.chain_id,
@@ -1596,34 +1389,12 @@ fn run_paid_enrollment(
                 commitment: issued.output.note_commitment,
                 digest: issued.output.recovery_ciphertext_digest,
                 ciphertext: issued.recovery_ciphertext,
-                destination_packet: std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").map(
-                    |_| {
-                        Sha256::digest(
-                            packet
-                                .recipient
-                                .as_ref()
-                                .map_or(raw.as_slice(), |r| r.inner),
-                        )
-                        .into()
-                    },
-                ),
-                certified_recipient: packet
-                    .recipient
-                    .as_ref()
-                    .map(|_| Sha256::digest(&raw).into()),
-                destination_keys: packet.recipient.as_ref().map(|r| {
-                    [
-                        r.evidence[64..96].try_into().unwrap(),
-                        r.evidence[128..160].try_into().unwrap(),
-                    ]
-                }),
             }
             .reopen(dir)?;
         }
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
     if enroll_node {
-        *snapshot = _offline_dir;
         *first_packet = Some(raw.clone());
         ensure!(
             nodes[2].node.bootstrap_limited(),
@@ -1657,12 +1428,6 @@ fn run_paid_enrollment(
     }
     #[cfg(feature = "genesis-pair-qualification")]
     if flow == FixtureFlow::RewardSpendReview {
-        let FounderReview {
-            genesis_outputs,
-            founder,
-            founder_key,
-            founder_view,
-        } = review.context("missing founder review materials")?;
         let result = reward_spend::review(
             crypto,
             &configs[0].genesis.policy,

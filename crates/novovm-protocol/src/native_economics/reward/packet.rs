@@ -17,74 +17,7 @@ const FRAME: usize = HEADER + 2 * SLOT + 32 + 4 + PROOF;
 const CLAIM: usize = 8 + 32 + 32 + MLDSA65_SIGNATURE_BYTES;
 const PREFIX: usize = FRAME + 2 * CLAIM + MLDSA65_PUBLIC_KEY_BYTES + 32;
 const MAX_V7: usize = TAG.len() + PREFIX + super::super::MAX_ECONOMIC_ENROLLMENT_BYTES;
-const MAX_V8: usize = MAX_V7 + RECOVERY_PAIR;
-const CLASSIC_TAG: &[u8; 6] = b"NUIR\x09\x41";
-// Subsequent registrations declare the next slot for bounded capture.
-// It is a hint, and must equal the cursor authenticated under the signed parent.
-const APPEND_TAG: &[u8; 6] = b"NUIR\x09\x42";
-const EVIDENCE: usize = 329 + 31_392;
-const OUTER: usize = CLASSIC_TAG.len() + MLDSA65_SIGNATURE_BYTES + EVIDENCE;
-const ISOLATED: bool = cfg!(feature = "isolated-classic-reward");
-pub const MAX_PACKET: usize = MAX_V8 + if ISOLATED { OUTER + 8 } else { 0 };
-
-impl RewardContext {
-    /// One ordinary applicant at ordinal zero per certified isolation height.
-    pub fn classic_applicant_position(&self) -> bool {
-        self.position.index == 0
-            && self.prior_count.checked_add(2) == Some(self.position.height)
-            && (ISOLATED || self.prior_count == 0)
-    }
-}
-
-/// Unverified fixed-width AOEM recipient and applicant consent. The approval
-/// signs the exact inner packet. Only the complete outer wire identifies issuance.
-pub struct ClassicRecipient<'a> {
-    pub output_index: u64,
-    pub inner: &'a [u8],
-    pub signature: &'a [u8],
-    pub evidence: &'a [u8; EVIDENCE],
-}
-
-impl ClassicRecipient<'_> {
-    pub fn ring_record(&self) -> Vec<u8> {
-        [&self.evidence[192..224], &self.evidence[256..288]].concat()
-    }
-}
-
-#[cfg(feature = "isolated-classic-reward")]
-pub fn attach_recipient(inner: &[u8], signature: &[u8], evidence: &[u8]) -> Result<Vec<u8>, Error> {
-    attach_recipient_at(inner, signature, evidence, 0)
-}
-
-#[cfg(feature = "isolated-classic-reward")]
-pub fn attach_recipient_at(
-    inner: &[u8],
-    signature: &[u8],
-    evidence: &[u8],
-    output_index: u64,
-) -> Result<Vec<u8>, Error> {
-    if !inner.starts_with(RECOVERY_TAG)
-        || !bounded_wire(inner)
-        || signature.len() != MLDSA65_SIGNATURE_BYTES
-        || evidence.len() != EVIDENCE
-    {
-        return Err(Error);
-    }
-    let wire = if output_index == 0 {
-        [CLASSIC_TAG.as_slice(), signature, evidence, inner].concat()
-    } else {
-        [
-            APPEND_TAG.as_slice(),
-            signature,
-            evidence,
-            &output_index.to_be_bytes(),
-            inner,
-        ]
-        .concat()
-    };
-    decode(&wire)?;
-    Ok(wire)
-}
+pub const MAX_PACKET: usize = MAX_V7 + RECOVERY_PAIR;
 
 /// Existing NVRWD001 frame identifier. This does not activate the suite.
 pub fn pair_suite() -> [u8; 32] {
@@ -92,27 +25,15 @@ pub fn pair_suite() -> [u8; 32] {
 }
 
 pub fn is_packet(raw: &[u8]) -> bool {
-    raw.starts_with(TAG)
-        || raw.starts_with(RECOVERY_TAG)
-        || (ISOLATED && (raw.starts_with(CLASSIC_TAG) || raw.starts_with(APPEND_TAG)))
+    raw.starts_with(TAG) || raw.starts_with(RECOVERY_TAG)
 }
 
 pub fn is_economic_wire(raw: &[u8]) -> bool {
     super::super::is_economic_enrollment(raw) || is_packet(raw)
 }
 pub fn bounded_wire(raw: &[u8]) -> bool {
-    if ISOLATED && (raw.starts_with(CLASSIC_TAG) || raw.starts_with(APPEND_TAG)) {
-        let start = if raw.starts_with(APPEND_TAG) {
-            OUTER + 8
-        } else {
-            OUTER
-        };
-        return raw
-            .get(start..)
-            .is_some_and(|inner| inner.starts_with(RECOVERY_TAG) && bounded_wire(inner));
-    }
     if raw.starts_with(RECOVERY_TAG) {
-        raw.len() > RECOVERY_TAG.len() + PREFIX + RECOVERY_PAIR && raw.len() <= MAX_V8
+        raw.len() > RECOVERY_TAG.len() + PREFIX + RECOVERY_PAIR && raw.len() <= MAX_PACKET
     } else if raw.starts_with(TAG) {
         raw.len() > TAG.len() + PREFIX && raw.len() <= MAX_V7
     } else {
@@ -124,7 +45,6 @@ pub fn bounded_wire(raw: &[u8]) -> bool {
 /// Untrusted data. Parent, position, supply, authority, signatures and both
 /// proof relations require independent verification before any state effect.
 pub struct Packet<'a> {
-    pub recipient: Option<ClassicRecipient<'a>>,
     /// Lookup hint only. Recompute from authenticated H1.
     pub economic_pin: [u8; 32],
     pub request: &'a [u8],
@@ -199,31 +119,6 @@ pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
     if !is_packet(raw) || !bounded_wire(raw) {
         return Err(Error);
     }
-    let (recipient, raw) = if raw.starts_with(CLASSIC_TAG) || raw.starts_with(APPEND_TAG) {
-        let (proof, tail) = raw.split_at(OUTER);
-        let (output_index, inner) = if raw.starts_with(APPEND_TAG) {
-            let (cursor, inner) = tail.split_at(8);
-            let index = u64::from_be_bytes(cursor.try_into().map_err(|_| Error)?);
-            if index == 0 || index == u64::MAX {
-                return Err(Error);
-            }
-            (index, inner)
-        } else {
-            (0, tail)
-        };
-        let (signature, evidence) = proof[CLASSIC_TAG.len()..].split_at(MLDSA65_SIGNATURE_BYTES);
-        (
-            Some(ClassicRecipient {
-                output_index,
-                inner,
-                signature,
-                evidence: evidence.try_into().map_err(|_| Error)?,
-            }),
-            inner,
-        )
-    } else {
-        (None, raw)
-    };
     // The checked version fixes all offsets. Never search for a signed
     // request within malformed proof bytes or retry another version.
     let (prefix, tail) = raw[TAG.len()..].split_at(PREFIX);
@@ -291,15 +186,7 @@ pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
     if economic_pin == [0; 32] {
         return Err(Error);
     }
-    if recipient.as_ref().is_some_and(|r| {
-        !context.classic_applicant_position()
-            || r.output_index < context.prior_count
-            || (r.output_index == 0) != (context.prior_count == 0)
-    }) {
-        return Err(Error);
-    }
     Ok(Packet {
-        recipient,
         economic_pin,
         request,
         frame,
@@ -474,28 +361,7 @@ mod tests {
         retag.truncate(MAX_V7);
         assert!(!bounded_wire(&retag));
         retag[4] = 9;
-        assert_eq!(is_packet(&retag), ISOLATED);
-        assert!(decode(&retag).is_err());
-        if ISOLATED {
-            retag.resize(MAX_V8 + OUTER, 0);
-            assert!(!bounded_wire(&retag));
-            retag[OUTER..OUTER + 6].copy_from_slice(RECOVERY_TAG);
-            assert!(bounded_wire(&retag));
-            retag.push(0);
-            assert!(!bounded_wire(&retag));
-            retag.pop();
-            retag[..6].copy_from_slice(APPEND_TAG);
-            assert!(!bounded_wire(&retag));
-            retag.resize(MAX_PACKET, 0);
-            retag[OUTER + 8..OUTER + 14].copy_from_slice(RECOVERY_TAG);
-            assert!(bounded_wire(&retag));
-            retag.push(0);
-            assert!(!bounded_wire(&retag));
-            retag[..6].copy_from_slice(CLASSIC_TAG);
-            retag.truncate(MAX_V8 + OUTER);
-            retag[OUTER..OUTER + 6].copy_from_slice(CLASSIC_TAG);
-            assert!(!bounded_wire(&retag));
-        }
+        assert!(!is_packet(&retag));
         assert!(!bounded_wire(&retag));
     }
 }
