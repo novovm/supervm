@@ -1173,9 +1173,14 @@ impl Node {
                                         }
                                     }
                                 }
+                                    let paired = request.as_slice() == crate::product_service_lease::PAIRED_V8;
                                     let (kind, selected, clock) = tokio::time::timeout_at(selector_deadline, crate::product_service_lease::dispatch_self_owned_node_frame(&mut stream, request, || {
                                         let current = generation.lock().map_err(|_| anyhow::anyhow!("generation unavailable"))?;
-                                        let offer = host.offer_until(now_ms()?, current.expires_ms)?;
+                                        let offer = if paired {
+                                            host.current_paired_offer(now_ms()?, current.expires_ms)?
+                                        } else {
+                                            host.offer_until(now_ms()?, current.expires_ms)?
+                                        };
                                         let until = offer.lease.as_ref().map_or(0, |lease| lease.expires_at_ms);
                                         Ok((offer, (current.store.clone(), until)))
                                     }, || host.check_continuous_peer_v4(transport, now_ms()?),

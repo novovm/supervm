@@ -995,6 +995,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     // A signed locator is only a short-lived route hint. Never cache
     // login, device grants or transport state. Consume before use so a failed
     // connection returns to discovery. Only a successful login may restore it.
+    // Service identity is separate from the short-lived route cache. A proof
+    // is scoped by local UCA/device, domain and pinned service key.
+    let proof = hint.as_ref().map(|path| path.with_extension("pairing"));
+    let mut paired = None;
+    if config.uca.is_some() && config.carrier_fallback {
+        use std::io::Read;
+        if let Some(path) = &proof {
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut bytes = Vec::new();
+                file.take(MAX_WIRE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+                paired = discovery.paired_transport_key_v1(&bytes, &config.server_key, &identity).ok();
+            }
+        }
+    }
     let prior = hint.as_ref().and_then(|path| {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -1002,6 +1016,12 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         file.take(MAX_WIRE_BYTES as u64)
             .read_to_end(&mut bytes)
             .ok()?;
+        if paired.is_none() && config.uca.is_some() && config.carrier_fallback {
+            if let Ok(key) = discovery.paired_transport_key_v1(&bytes, &config.server_key, &identity) {
+                paired = Some(key);
+                if let Some(path) = &proof { save_hint(path.clone(), &bytes); }
+            }
+        }
         std::fs::remove_file(path).ok()?;
         let record = decode_node_locator_v1(
             &bytes,
@@ -1087,21 +1107,6 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         }
         .context(ClientFailureStage::Discovery)?
     };
-    // Pairing provides a fresh signed invitation alongside the device profile.
-    // Never treat it as a directory entry or infer UDP reachability from it.
-    let invitation = if config.carrier_fallback && config.uca.is_some() && prior.is_none() {
-        use novovm_network::product_service_lease::{verified_carrier_invitation_v1, MAX_SERVICE_LEASE_BYTES};
-        use std::io::Read;
-        (|| {
-            let path = hint.as_ref()?.with_extension("invitation");
-            let file = std::fs::File::open(path).ok()?;
-            let mut bytes = Vec::new();
-            file.take(MAX_SERVICE_LEASE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
-            verified_carrier_invitation_v1(
-                &bytes, &config.server_key, &discovery.relays, wall_ms().ok()?, &identity,
-            ).ok()
-        })()
-    } else { None };
     let discovery = discovery.clone();
     let config = config.clone();
     let result = endpoint
@@ -1110,23 +1115,29 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             move |scope| {
                 Box::pin(async move {
                     let mut consumed = None;
-                    let invited = invitation.is_some();
-                    let record = if let Some(record) = invitation {
-                        eprintln!("route-ms paired-invitation={}", started.elapsed().as_millis());
-                        record
-                    } else if let Some((record, bytes)) = prior {
+                    let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none());
+                    let invited = contact.is_some();
+                    let mut selected = None;
+                    let record = if let Some((record, bytes)) = prior {
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
                         let lookup = async {
+                            if let Some(key) = contact {
+                                let (fresh, lane, observer, pending) = tokio::time::timeout(DEADLINE,
+                                    discovery.request_paired_invitation_v1(scope, Instant::now() + DEADLINE, key, &config.server_key, &identity)
+                                ).await.context("paired offer deadline")??;
+                                eprintln!("route-ms live-invitation={}", started.elapsed().as_millis());
+                                return Ok((fresh, Some((lane, observer, pending))));
+                            }
                             eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
                             // A cold relay-only session has no direct alternative.
                             // Give it the same bounded recovery as a stale dial hint.
                             discovery.lookup_service(scope, &identity, &config.server_key,
-                                cached.is_some() || scope.is_relay_only()).await
+                                cached.is_some() || scope.is_relay_only()).await.map(|r| (r, None))
                         };
-                        let record = if cached.is_some() {
+                        let (record, stream) = if cached.is_some() {
                             // The owner may resume on its last address before a fresh
                             // locator propagates. Race only transport work, never login
                             // or application IPC.
@@ -1162,8 +1173,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         } else {
                             lookup.await
                         }.context(ClientFailureStage::Discovery)?;
-                        if let Some(path) = hint {
-                            save_locator(path, &record, discovery.pins());
+                        selected = stream;
+                        if !invited {
+                            if let Some(path) = hint {
+                                save_locator(path, &record, discovery.pins());
+                            }
                         }
                         record
                     };
@@ -1207,14 +1221,19 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        let stream = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                        let (mut stream, path, pending) = match selected {
+                            Some((stream, path, pending)) => (stream, path, Some(pending)),
+                            None => {
+                                let lane = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                                let path = lane.path_observer();
+                                (lane.into(), path, None)
+                            }
+                        };
                         let mut binding = None;
-                        let path = stream.path_observer();
-                        let mut stream: CarrierStreamV1<'_> = stream.into();
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                         let mut moved = None;
                         let mut client =
-                            ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
+                            ClientOwnerV1::connect_carrier(&config, &identity, &mut stream, pending).await?;
                         eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                         let mut stdin = BufReader::new(tokio::io::stdin());
                         let mut startup = Startup::default();
@@ -1630,8 +1649,14 @@ impl<'a> ClientOwnerV1<'a> {
         config: &ClientConfigV1,
         identity: &novovm_network::product_overlay::TransportIdentity,
         stream: &'a mut CarrierStreamV1<'_>,
+        pending: Option<novovm_network::bound_session::peer_time::PendingPeerTimeV8>,
     ) -> Result<Self> {
-        let (channel, _) = authenticate_mailbox_native_v8(
+        let (channel, _) = if let Some(selection) = pending {
+            novovm_network::bound_session::peer_time::finish_mailbox_native_v8(
+                stream, identity, config.server_key.clone(), selection,
+                &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
+            ).await
+        } else { authenticate_mailbox_native_v8(
             stream,
             identity,
             config.server_key.clone(),
@@ -1639,7 +1664,7 @@ impl<'a> ClientOwnerV1<'a> {
             &mut HandshakeReplayCacheV1::new(8),
             &mut |_, _| Ok(()),
         )
-        .await
+        .await }
         .context(ClientFailureStage::Transport)?;
         let (endpoint, pump) =
             NativeCarrierPump::attach_continuous_v7(stream, channel, vec![STREAM])?;
@@ -2973,6 +2998,19 @@ mod tests {
             )?;
             save_locator(path.clone(), &signed, pins);
             let bytes = std::fs::read(&path)?;
+            let mut discovery = NativeLocatorDiscoveryV1 {
+                chain_id: pins.0, genesis: pins.1, protocol: pins.2,
+                nameserver: "127.0.0.1".parse()?, secondary_nameserver: None,
+                https_nameservers: vec![], relays: allowed.clone(), seeds: vec![],
+            };
+            let paired = discovery.paired_transport_key_v1(&bytes, key.public_key(), &key);
+            if record.sequence == 2 {
+                assert!(paired.is_err(), "a UDP-only record cannot create a paired relay");
+            } else {
+                assert_eq!(paired?, carrier.iroh.address.endpoint_key);
+            }
+            discovery.chain_id += 1;
+            assert!(discovery.paired_transport_key_v1(&bytes, key.public_key(), &key).is_err());
             if let Some(old) = previous.take() {
                 write_hint(path.clone(), &old, false);
                 assert_eq!(std::fs::read(&path)?, bytes, "withdrawal must win");

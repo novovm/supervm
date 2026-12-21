@@ -57,6 +57,30 @@ where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
     let pending = request_mailbox_native_v8(stream, original_deadline).await?;
+    finish_mailbox_native_v8(stream, identity, expected_peer, pending, replay, observer).await
+}
+
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn paired_selection(deadline: Instant) -> anyhow::Result<PendingPeerTimeV8> {
+    Ok(PendingPeerTimeV8 {
+        clock: ClockAnchorV1::capture().ok(),
+        deadline: SessionClockDeadlineV2::new(deadline)?,
+    })
+}
+
+/// Continue a selected V8 exchange with its original deadline and clock.
+pub async fn finish_mailbox_native_v8<O>(
+    stream: &mut CarrierStreamV1<'_>,
+    identity: &TransportIdentity,
+    expected_peer: Vec<u8>,
+    pending: PendingPeerTimeV8,
+    replay: &mut HandshakeReplayCacheV1,
+    observer: &mut O,
+) -> Result<(BoundSecureChannelV1, AuthenticatedPeerTimeV1), BoundSessionError>
+where
+    O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
+{
+    check_live(stream, pending.deadline)?;
     let mut channel = super::session_clock::authenticate_structured_bound_session_v2_observed(
         stream,
         identity,

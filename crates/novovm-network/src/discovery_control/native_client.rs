@@ -1460,6 +1460,56 @@ impl NativeLocatorDiscoveryV1 {
         }
         Ok(())
     }
+    /// Recover only the transport identity of an already paired service. A
+    /// historical signature never supplies a dial address or application grant.
+    pub fn paired_transport_key_v1(
+        &self,
+        wire: &[u8],
+        pin: &[u8],
+        verifier: &dyn crate::product_overlay::TransportVerifier,
+    ) -> Result<[u8; 32]> {
+        let issued = u64::from_be_bytes(wire.get(8..16).context("short pairing proof")?.try_into()?);
+        ensure!(issued <= now_ms()?, "future pairing proof");
+        // As in new_self_owned_bootstrap, validate the original signature and
+        // domain at issuance. Do not return the record to a live route consumer.
+        let original = decode_node_locator_v1(wire, pin, self.pins(), issued, verifier)?;
+        let binding = NativeCarrierMailboxEndpointV8::from_record(&original)?
+            .context("no paired transport")?;
+        Ok(binding.iroh.address.endpoint_key)
+    }
+
+    /// Contact the paired public key via the current approved relay set. V2
+    /// returns a fresh signed offer. No cached address or directory is queried.
+    pub async fn request_paired_invitation_v1<'s>(
+        &self,
+        scope: &'s IrohScopeV1,
+        deadline: std::time::Instant,
+        key: [u8; 32],
+        pin: &[u8],
+        verifier: &dyn crate::product_overlay::TransportVerifier,
+    ) -> Result<(PeerSignedRelayRecordV1, crate::carrier_stream::CarrierStreamV1<'s>,
+        crate::iroh_transport::IrohPathObserverV1, crate::bound_session::peer_time::PendingPeerTimeV8)> {
+        use crate::product_service_lease::{request_paired_offer, verified_carrier_invitation_v1};
+        scope.check_authority()?;
+        ensure!(scope.is_relay_only(), "paired lookup requires relay scope");
+        let peer = IrohAddressV1 { endpoint_key: key, direct: Vec::new(), relays: self.relays.clone() };
+        IrohServiceEndpointV1::validate_address(&peer)?;
+        let lane = scope.connect(&peer).await?;
+        let observer = lane.path_observer();
+        let mut stream = lane.into();
+        let pending = crate::bound_session::peer_time::paired_selection(deadline)?;
+        let offer = request_paired_offer(&mut stream).await?;
+        scope.check_authority()?;
+        ensure!(offer.sources.is_empty(), "unexpected paired endorsements");
+        let lease = offer.lease.context("paired service unavailable")?;
+        let record = verified_carrier_invitation_v1(
+            &serde_json::to_vec(&lease)?, pin, &self.relays, now_ms()?, verifier,
+        )?;
+        let current = IrohServiceEndpointV1::from_record(&record)?;
+        ensure!(current.address.endpoint_key == key, "paired transport changed");
+        Ok((record, stream, observer, pending))
+    }
+
     pub fn validate_service_routes(&self, record: &PeerSignedRelayRecordV1) -> Result<()> {
         let native = NativeMailboxEndpointV7::from_record(record)?;
         if let Some(route) = &native {

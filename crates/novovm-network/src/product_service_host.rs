@@ -28,6 +28,7 @@ impl CarrierBulk {
     }
 }
 
+pub(crate) const PAIRED_V8: &[u8; 8] = b"NVPAIR08";
 const REQUEST_V2: &[u8; 8] = b"NVLSRQ02";
 const MAILBOX_REQUEST_V1: &[u8; 8] = b"NVMBOX01";
 const MAILBOX_REQUEST_V2: &[u8; 8] = b"NVMBOX02";
@@ -353,6 +354,23 @@ impl ServiceLeaseHostV1 {
             .lock()
             .map_err(|_| anyhow::anyhow!("host unavailable"))?
             .replace_sources(sources, now)
+    }
+
+    /// Reuse the live published lease. Never remint a future-dated invitation
+    /// on the critical path and never send one beyond this store generation.
+    pub(crate) fn current_paired_offer(&self, now: u64, until: u64) -> Result<ServiceLeaseOfferV2> {
+        let mut book = self.book.lock().map_err(|_| anyhow::anyhow!("host unavailable"))?;
+        book.observe(now)?;
+        ensure!(book.is_self_owned(), "paired owner required");
+        let entry = book.entries.get(self.key.public_key()).context("service revoked")?;
+        let record = &entry.current;
+        ensure!(
+            record.issued_at_ms <= now && now < record.expires_at_ms
+                && record.expires_at_ms <= until.min(entry.expires)
+                && NativeCarrierMailboxEndpointV8::from_record(record)?.is_some(),
+            "no live paired offer"
+        );
+        Ok(ServiceLeaseOfferV2 { version: 2, sources: Vec::new(), lease: Some(record.clone()) })
     }
 
     pub fn offer(&self, now: u64) -> Result<ServiceLeaseOfferV2> {
@@ -852,6 +870,12 @@ pub async fn request_mailbox_offer_v3(
 ) -> Result<ServiceLeaseOfferV2> {
     request_offer(stream, MAILBOX_REQUEST_V3).await
 }
+pub(crate) async fn request_paired_offer(
+    stream: &mut CarrierStreamV1<'_>,
+) -> Result<ServiceLeaseOfferV2> {
+    request_offer(stream, PAIRED_V8).await
+}
+
 async fn request_offer(
     stream: &mut CarrierStreamV1<'_>,
     request: &[u8; 8],
@@ -1082,7 +1106,7 @@ pub async fn serve_self_owned_node_selected_v8<T>(
 }
 
 fn self_owned_node_service(request: &[u8], allow_v8: bool) -> Result<NodeServiceV1> {
-    Ok(if request == MAILBOX_REQUEST_V8 && allow_v8 {
+    Ok(if (request == MAILBOX_REQUEST_V8 || request == PAIRED_V8) && allow_v8 {
         NodeServiceV1::MailboxNativeV8
     } else if request == MAILBOX_REQUEST_V7 {
         NodeServiceV1::MailboxNative
@@ -1129,7 +1153,7 @@ pub(crate) async fn dispatch_self_owned_node_frame<T>(
     Option<T>,
     Option<crate::network_time::ClockAnchorV1>,
 )> {
-    let anchor = if request.as_slice() == MAILBOX_REQUEST_V8 && allow_v8 {
+    let anchor = if (request.as_slice() == MAILBOX_REQUEST_V8 || request.as_slice() == PAIRED_V8) && allow_v8 {
         crate::network_time::ClockAnchorV1::capture().ok()
     } else {
         None
@@ -1148,7 +1172,15 @@ pub(crate) async fn dispatch_self_owned_node_frame<T>(
     match kind {
         NodeServiceV1::MailboxNativeV8 => {
             native_v8()?;
-            stream.write_frame(MAILBOX_REQUEST_V8).await?;
+            if request == PAIRED_V8 {
+                // Send the existing signed V2 offer instead of a bare selector echo.
+                // Keep the original stream and V8 authentication deadline.
+                let (offer, _) = select()?;
+                ensure!(offer.sources.is_empty() && offer.lease.is_some(), "paired service unavailable");
+                write_control_message(stream, RESPONSE_CHUNK_V3, &encode(&offer)?, MAX_OFFER_BYTES).await?;
+            } else {
+                stream.write_frame(MAILBOX_REQUEST_V8).await?;
+            }
             Ok((kind, None, anchor))
         }
         NodeServiceV1::MailboxNative => {
@@ -1238,6 +1270,9 @@ mod v8_selector_tests {
     fn selector_v8_is_explicit_and_legacy_entrypoints_reject_it() -> Result<()> {
         assert!(self_owned_node_service(MAILBOX_REQUEST_V8, false).is_err());
         assert!(legacy_node_service(MAILBOX_REQUEST_V8).is_err());
+        assert!(legacy_node_service(PAIRED_V8).is_err());
+        assert!(self_owned_node_service(PAIRED_V8, false).is_err());
+        assert!(matches!(self_owned_node_service(PAIRED_V8, true)?, NodeServiceV1::MailboxNativeV8));
         assert!(matches!(
             self_owned_node_service(MAILBOX_REQUEST_V8, true)?,
             NodeServiceV1::MailboxNativeV8
