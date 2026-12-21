@@ -380,6 +380,13 @@ fn pulse_deadline(period: Option<u64>) -> Duration {
     }
 }
 
+#[derive(Default)]
+struct RecoveryFlight {
+    changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Duplicated handle only. The current handshake owns the only reader.
+    ipv4: Option<UdpSocket>,
+}
+
 #[derive(Clone, Copy)]
 struct NativeRecovery<'a> {
     config: &'a ClientConfigV1,
@@ -920,38 +927,16 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let path = stream.path_observer();
                     let mut stream: CarrierStreamV1<'_> = stream.into();
                     eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
-                    let carrier_started = Instant::now();
+                    let mut moved = None;
                     let mut client =
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                     if let Some(uca) = &config.uca {
                         client.login(&config, uca, &identity).await?;
                         restore_hint();
-                        // No application IPC has started. Only a transport miss
-                        // may retain this already authenticated carrier.
                         eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
-                        if let Some(addr) = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?)) {
-                            match ClientOwnerV1::connect_native_transport(
-                                &config, identity.clone(), addr,
-                                carrier_started.elapsed().clamp(Duration::from_secs(2), Duration::from_secs(10)),
-                            ).await {
-                                Ok(mut direct) => {
-                                    eprintln!("route-ms direct-handshake={}", started.elapsed().as_millis());
-                                    direct.login(&config, uca, &identity).await?;
-                                    eprintln!("route-ms direct-login={}", started.elapsed().as_millis());
-                                    remember_direct(&config, identity.public_key(), addr);
-                                    if cached.is_some_and(|old| old.ip() != addr.ip()) {
-                                        eprintln!("ASAS B transport selected: native-udp (authenticated address refresh)");
-                                    } else {
-                                        eprintln!("ASAS B transport selected: native-udp (authenticated port refresh)");
-                                    }
-                                    drop(client);
-                                    drop(stream);
-                                    return direct.serve_stdio().await;
-                                }
-                                Err(e) if e.is::<NativePathUnavailable>() => {}
-                                Err(e) => return Err(e.context(ClientFailureStage::Transport)),
-                            }
-                        }
+                        // A port update is a probe hint, never a reason to hold up
+                        // capabilities on an already authenticated connection.
+                        moved = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?));
                     }
                     eprintln!("ASAS B transport selected: authorized-carrier-fallback");
                     use novovm_network::iroh_transport::IrohSelectedPathV1;
@@ -980,7 +965,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 config: &config,
                                 identity: &identity,
                                 scope,
-                                address: native.as_ref().map(|n| n.address).or(cached),
+                                address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                 expires: native.as_ref().map(|_| record.expires_at_ms),
                                 sequence: record.sequence,
                             }),
@@ -1073,7 +1058,7 @@ impl ClientOwnerV1<'static> {
         key: novovm_network::product_overlay::TransportIdentity,
         address: SocketAddr,
         budget: Duration,
-        discovered: Option<&std::sync::atomic::AtomicBool>,
+        mut recovery: Option<&mut RecoveryFlight>,
         temporary_first: bool,
         retry: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<Self> {
@@ -1147,6 +1132,21 @@ impl ClientOwnerV1<'static> {
                 Err(error)
             });
             primary.or_else(|_| UdpSocket::bind(bind))
+        } else if let Some(flight) = recovery
+            .as_deref_mut()
+            .filter(|_| bind.is_ipv4() && bind.port() == 0)
+        {
+            // A fresh port per offer would invalidate a return path while
+            // the authenticated carrier is waiting for a new signed locator.
+            if flight.ipv4.is_none() {
+                flight.ipv4 =
+                    Some(UdpSocket::bind(bind).map_err(|error| native_io_error(error.into()))?);
+            }
+            flight
+                .ipv4
+                .as_ref()
+                .context("missing recovery socket")?
+                .try_clone()
         } else {
             UdpSocket::bind(bind)
         }
@@ -1205,12 +1205,15 @@ impl ClientOwnerV1<'static> {
                         let _ = tx.send(());
                     }
                 }
-                let superseded = discovered.is_some_and(|found| found.load(std::sync::atomic::Ordering::Acquire));
+                let superseded = recovery.as_ref().is_some_and(|flight| flight.changed.load(std::sync::atomic::Ordering::Acquire));
                 if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
                 if report.handshake_send_failures > 0 {
                     if report.handshake_transport_unavailable == report.handshake_send_failures {
+                        if let Some(flight) = recovery.as_deref_mut() {
+                            flight.ipv4 = None;
+                        }
                         return Err(anyhow::Error::new(NativePathUnavailable));
                     }
                     anyhow::bail!("native send failed without a network-unavailable classification; no carrier downgrade");
@@ -1459,6 +1462,8 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut pending = None;
                     let mut refresh_at = started;
                     let mut immediate = false;
+                    let mut flight = RecoveryFlight::default();
+                    let changed = flight.changed.clone();
                     loop {
                         if !immediate {
                             let sleep = match route.expires {
@@ -1510,14 +1515,14 @@ impl<'a> ClientOwnerV1<'a> {
                             refresh_at = Instant::now() + pulse;
                         }
                         let Some(addr) = route.address else { continue };
-                        let changed = std::sync::atomic::AtomicBool::new(false);
+                        changed.store(false, std::sync::atomic::Ordering::Release);
                         let mut no_retry = None;
                         let attempt = ClientOwnerV1::probe_native_transport(
                             cfg,
                             key.clone(),
                             addr,
                             pulse,
-                            Some(&changed),
+                            Some(&mut flight),
                             false,
                             &mut no_retry,
                         );
@@ -2183,7 +2188,7 @@ mod tests {
         }))?;
         let result = ClientOwnerV1::connect_native_transport(
             &config,
-            key,
+            key.clone(),
             silent.local_addr()?,
             Duration::from_millis(60),
         )
@@ -2193,6 +2198,26 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.is::<NativePathUnavailable>(), "{error:#}");
+        let mut flight = RecoveryFlight::default();
+        let mut source = None;
+        for _ in 0..2 {
+            let target = UdpSocket::bind("127.0.0.1:0")?;
+            target.set_nonblocking(true)?;
+            let result = ClientOwnerV1::probe_native_transport(
+                &config,
+                key.clone(),
+                target.local_addr()?,
+                Duration::from_millis(60),
+                Some(&mut flight),
+                false,
+                &mut None,
+            )
+            .await;
+            assert!(matches!(result, Err(ref err) if err.is::<NativePathUnavailable>()));
+            let (_, local) = target.recv_from(&mut [0; 4096])?;
+            assert_eq!(flight.ipv4.as_ref().unwrap().local_addr()?, local);
+            assert_eq!(*source.get_or_insert(local), local);
+        }
         for kind in [
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::InvalidData,
