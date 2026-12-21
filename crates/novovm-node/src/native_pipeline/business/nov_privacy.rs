@@ -662,11 +662,27 @@ impl CapturedSpends {
     }
 }
 
-struct StagedLedgerEffects {
+/// One unpublished tree update. Cannot authorize publication or voting.
+pub struct StagedLedgerEffects {
     effects: UnpublishedBatchEffects,
     receipts: Vec<SpendReceipt>,
     receipt_batch_commitment: NodeHash,
     statement_commitment: NodeHash,
+}
+
+impl StagedLedgerEffects {
+    pub fn effects(&self) -> &UnpublishedBatchEffects {
+        &self.effects
+    }
+    pub fn receipts(&self) -> &[SpendReceipt] {
+        &self.receipts
+    }
+    pub fn receipt_batch_commitment(&self) -> NodeHash {
+        self.receipt_batch_commitment
+    }
+    pub fn staged_statement_commitment(&self) -> NodeHash {
+        self.statement_commitment
+    }
 }
 
 pub struct VerifiedSpends<'r> {

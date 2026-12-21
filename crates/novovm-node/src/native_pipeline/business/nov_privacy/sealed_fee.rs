@@ -156,7 +156,7 @@ fn parse(envelope: &[u8]) -> Result<FeeSealedSpend<'_>> {
 }
 
 /// Resolve an inspected fee-sealed batch against an authenticated parent. This
-/// type has no path to stage writes or emit a voting candidate.
+/// plan cannot emit a voting candidate. Staging requires joint authorization.
 pub struct FeeSealedSpendPlan(SpendPlan);
 
 impl FeeSealedSpendPlan {
@@ -372,20 +372,21 @@ impl CapturedFeeSealedSpends {
 
     /// Independent post-signature check. Rebuild the transcript from the
     /// captured parent, never from wallet-provided transaction or origin hashes.
-    /// A valid signature does not certify ownership or permit a state write.
+    /// Consume the capture only after all signatures and joint proofs verify.
+    /// The staged update is unpublished. It is not a vote or a fee delivery receipt.
     #[cfg(feature = "iroh-transport")]
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_with_replayed_origins(
-        &self,
-        verifier: &mut ClassicFeeSealedVerifier<'_>,
+        self,
+        owner: &AoemExecFacade,
         policy: &DirectNovFeePolicy,
         history: &mut crate::native_pipeline::service::network::ReadSnapshot,
         sources: &[&ReplayedConfidentialArchive<'_>],
         mldsa: &novovm_exec::pq_signature::OwnedMldsaVerifier,
         signatures: &[super::ClassicOneTimeSignature<'_>],
-        runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
         controller_depths: [u16; 2],
         proofs: &[&[u8]],
-    ) -> Result<()> {
+    ) -> Result<super::StagedLedgerEffects> {
         ensure!(
             !signatures.is_empty() && signatures.len() == self.0.hints.len(),
             "invalid Classic signature count"
@@ -394,9 +395,18 @@ impl CapturedFeeSealedSpends {
             proofs.len() == signatures.len() && proofs.iter().all(|p| !p.is_empty()),
             "missing joint authorization"
         );
-        let batch = self.review_with_replayed_origins(verifier, policy, history, sources)?;
+        let mut verifier = owner.classic_fee_sealed_verifier()?;
+        let batch = self.review_with_replayed_origins(&mut verifier, policy, history, sources)?;
         batch.verify_one_time_signatures(mldsa, signatures)?;
-        batch.verify_grant_authorizations(runtime, controller_depths, signatures, proofs)
+        let mut runtime = novovm_exec::nov_payment_proof::NovRewardSession::new(owner)?;
+        batch.verify_grant_authorizations(&mut runtime, controller_depths, signatures, proofs)?;
+        let verified: Vec<_> = batch.spends.into_iter().map(|s| s.verified).collect();
+        self.0.stage_verified_records(
+            Some(owner),
+            verified
+                .iter()
+                .map(|tx| (tx.transaction_hash(), tx.key_images(), tx.outputs())),
+        )
     }
 
     /// Pre-signing review only. This does not check the second signature.
