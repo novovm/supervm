@@ -872,6 +872,36 @@ impl NativeLifecycle {
                     .saturating_sub(self.control_reserve_bytes)
                     .saturating_sub(auxiliary_bytes)
     }
+    // A fallback owns the pull before we release the old queue entry.
+    // A transport handle, archive obligation or typed successor must drain
+    // independently. Only a still-local ordinary request can be withdrawn.
+    fn own_body_pull(&mut self, peer: usize, id: Hash, fragment: Hash) {
+        self.requested.insert(
+            (self.peers[peer], id),
+            body_pull::Request::Awaiting(fragment),
+        );
+        for (other, queue) in self.deliveries.iter_mut().enumerate() {
+            if other == peer || self.requested.contains_key(&(self.peers[other], id)) {
+                continue;
+            }
+            if let Some(index) = queue.iter().position(|d| {
+                !d.admitted
+                    && !d.retiring
+                    && !d.archive
+                    && d.realtime
+                    && d.prepared.height().is_none()
+                    && d.prepared.fragment_id() == fragment
+            }) {
+                let old = queue.remove(index).expect("queued body request");
+                self.bytes[other] -= old.prepared.byte_len();
+                self.retired_sends += 1;
+                crate::native_pipeline::profile::delivery_event(
+                    "retired", 0, self.peers[other], fragment, 0,
+                );
+            }
+        }
+    }
+
     fn enqueue(&mut self, peer: usize, prepared: PreparedMessage) -> bool {
         self.enqueue_kind(peer, prepared, false)
     }
@@ -1319,17 +1349,11 @@ impl NativeLifecycle {
                     }) {
                         // Already owned by this exact transport queue. Keep
                         // the repair cursor without accounting a new send.
-                        self.requested.insert(
-                            (source, id),
-                            body_pull::Request::Awaiting(request.fragment_id()),
-                        );
+                        self.own_body_pull(peer, id, request.fragment_id());
                         break;
                     }
                     if self.enqueue(peer, request.clone()) {
-                        self.requested.insert(
-                            (source, id),
-                            body_pull::Request::Awaiting(request.fragment_id()),
-                        );
+                        self.own_body_pull(peer, id, request.fragment_id());
                         self.requested_bodies += 1;
                         break;
                     }

@@ -19,6 +19,28 @@ fn request(node: &NativeLifecycle, index: u64) -> Result<PreparedMessage> {
 }
 
 #[test]
+#[ignore = "real AOEM/native queues; rotate only unsent ordinary body requests"]
+fn native_archive_rotated_pull_releases_only_unsent_ordinary_request() -> Result<()> {
+    with_delivery_lifecycle_for_test(|node, _| {
+        let id = [0x91; 32];
+        let pull = prepared(node, &Message::RequestBody { body_id: id })?;
+        let other = request(node, 12)?;
+        let future = pull.clone().retain_body_request_until(node.height + 1);
+        ensure!(node.enqueue(0, other.clone()));
+        let before = node.bytes[0];
+        ensure!(node.enqueue(0, pull.clone()));
+        ensure!(node.enqueue(2, future));
+        ensure!(node.enqueue(1, pull.clone()));
+        node.own_body_pull(1, id, pull.fragment_id());
+        ensure!(node.bytes[0] == before && node.deliveries[0].len() == 1);
+        ensure!(node.deliveries[0][0].prepared.fragment_id() == other.fragment_id());
+        ensure!(node.deliveries[1].len() == 1 && node.deliveries[2].len() == 1);
+        ensure!(node.requested.contains_key(&(node.peers[1], id)));
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "real AOEM/native sender; new send admission refreshes idle hint once"]
 fn native_delivery_admission_refreshes_idle_hint_once() -> Result<()> {
     use crate::native_pipeline::service::rpc::IdleBackoff;
