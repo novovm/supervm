@@ -437,3 +437,31 @@ fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
     assert_eq!(at, start + retry);
     Ok(())
 }
+
+#[test]
+fn paced_first_flight_repairs_missing_tail_first() -> Result<()> {
+    let now = Instant::now();
+    let retry = Duration::from_millis(500);
+    let source = "127.0.0.1:1000".parse()?;
+    let bytes = vec![9; MAX_TRANSCRIPT_BYTES];
+    let mut receiver = Receiver::new(now);
+    let mut sender = Sender::new(&bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let mut at = now;
+    let count = sender.commitment.parts();
+    for _ in 0..count {
+        let packet = sender.datagram(&bytes)?;
+        if usize::from(packet[HEADER]) != count - 1 {
+            assert!(matches!(receiver.receive(source, &packet, at)?, Received::Pending));
+        }
+        let next = sender.accepted_at(at, retry);
+        assert!(next > at);
+        at = next;
+    }
+    assert_eq!(at, now + retry);
+    challenge(&mut receiver, source, &mut sender, &bytes, at)?;
+    let repair = sender.datagram(&bytes)?;
+    assert_eq!(usize::from(repair[HEADER]), count - 1);
+    assert!(matches!(receiver.receive(source, &repair, at)?, Received::Complete(actual) if actual == bytes));
+    Ok(())
+}

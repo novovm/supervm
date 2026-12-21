@@ -162,7 +162,15 @@ impl Sender {
             return Ok(self.commitment.header(INIT, 0, &[0; 32]));
         };
         let mut out = self.commitment.header(PART, expiry, &cookie);
-        let index = (self.first_part + self.next_part) % self.commitment.parts();
+        // Interleave the short tail immediately after the head. Rotating one
+        // slot then leads the first repair with the tail, not another full part.
+        let count = self.commitment.parts();
+        let slot = (self.first_part + self.next_part) % count;
+        let index = match slot {
+            0 => 0,
+            1 => count - 1,
+            _ => slot - 1,
+        };
         out.push(index as u8);
         let start = index * CHUNK;
         out.extend_from_slice(&transcript[start..transcript.len().min(start + CHUNK)]);
@@ -175,11 +183,14 @@ impl Sender {
         if self.sent() {
             return self.retry_at.take().unwrap_or(now + retry).max(now);
         }
-        if !repair {
-            return now;
-        }
         let count = self.commitment.parts() as u32;
         let due = *self.retry_at.get_or_insert(now + retry);
+        if !repair {
+            // Pace the initial burst within one repair slot. Retain the
+            // original retry instant even when an IO wake runs late.
+            let gap = retry / count / count;
+            return (now + gap).min(due).max(now);
+        }
         // Spread the repair over the existing flight, leaving one slot
         // before the next Init even if an earlier wake was delayed.
         now + due.saturating_duration_since(now) / (count + 1 - self.next_part as u32)

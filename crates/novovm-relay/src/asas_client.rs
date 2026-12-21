@@ -1040,7 +1040,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     } else {
                         let lookup = async {
                             eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
-                            discovery.lookup_service(scope, &identity, &config.server_key, cached.is_some()).await
+                            // A cold relay-only session has no direct alternative.
+                            // Give it the same bounded recovery as a stale dial hint.
+                            discovery.lookup_service(scope, &identity, &config.server_key,
+                                cached.is_some() || scope.is_relay_only()).await
                         };
                         let record = if cached.is_some() {
                             // The owner may resume on its last address before a fresh

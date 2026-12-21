@@ -70,6 +70,10 @@ async fn connect(local: &mut TcpStream, host: &str, auth: &str) -> Result<TcpStr
             Ok(s)
         })?;
         if let Ok(upstream) = sock.connect(peer).await {
+            // TLS and relay control frames alternate on both halves of CONNECT.
+            // Do not hold small writes behind outstanding TCP acknowledgements.
+            upstream.set_nodelay(true)?;
+            local.set_nodelay(true)?;
             local
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;

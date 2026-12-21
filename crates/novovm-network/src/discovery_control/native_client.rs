@@ -1130,10 +1130,17 @@ impl NativeLocatorDiscoveryV1 {
                 let start = tokio::time::Instant::now();
                 // Spend the existing second attempt per seed. A failed open
                 // must not wait for a slow sibling to finish its entire round.
-                let attempt = || tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None),
-                );
+                // A relay-only endpoint can be bound before its home relay
+                // is usable. Share its online event before opening seed streams,
+                // inside the existing attempt deadline, including cold start.
+                let attempt = || tokio::time::timeout(Duration::from_secs(8), async {
+                    if recovering && scope.is_relay_only()
+                        && scope.connected_relay_address()?.relays.is_empty()
+                    {
+                        scope.online().await?;
+                    }
+                    self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None).await
+                });
                 let mut reply = attempt().await;
                 if recovering && !matches!(reply, Ok(Ok(Some(_)))) {
                     let event = match &reply {
@@ -1143,17 +1150,7 @@ impl NativeLocatorDiscoveryV1 {
                         _ => unreachable!(),
                     };
                     lookup_trace(index + 1, event, start.elapsed());
-                    // A relay-only dial can fail before the home relay comes
-                    // online. Do not burn the final attempt in the same outage.
-                    // Share its existing budget with the online notification.
-                    reply = tokio::time::timeout(Duration::from_secs(8), async {
-                        if scope.is_relay_only() && matches!(&reply, Ok(Err(_)))
-                            && scope.connected_relay_address()?.relays.is_empty()
-                        {
-                            scope.online().await?;
-                        }
-                        self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None).await
-                    }).await;
+                    reply = attempt().await;
                 }
                 (index + 1, start.elapsed(), reply)
             })
