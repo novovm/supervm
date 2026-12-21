@@ -85,9 +85,18 @@ struct ObserverConfig {
     /// The advertised address still comes exclusively from verified observations.
     bind_port_range: Option<[u16; 2]>,
     probe_ip: Option<IpAddr>,
+    peer_contact: Option<ObserverContact>,
+    #[serde(skip)]
     peer_directory: Option<NativeLocatorDiscoveryV1>,
     uca: String,
     witnesses: [Witness; 2],
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObserverContact {
+    dynamic_probe: ObserverProbeV1,
+    contact: IrohAddressV1,
 }
 
 #[derive(Clone, Deserialize)]
@@ -102,6 +111,20 @@ fn position(number: &str) -> Result<ProofPositionV2> {
     Ok(ProofPositionV2::identity(
         parse_identity_number(number).map_err(|_| anyhow::anyhow!("invalid observer UCA"))?,
     ))
+}
+
+impl Witness {
+    fn key(&self) -> Result<Vec<u8>> {
+        let hex = &self.public_key_hex;
+        ensure!(
+            hex.len() == 2 * MLDSA65_PUBLIC_KEY_BYTES && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid witness key"
+        );
+        Ok((0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?)
+    }
 }
 
 impl ObserverConfig {
@@ -147,15 +170,7 @@ impl ObserverConfig {
                 "distinct public witnesses required"
             );
             positions.push(id);
-            let hex = &w.public_key_hex;
-            ensure!(
-                hex.len() == 2 * MLDSA65_PUBLIC_KEY_BYTES && hex.is_ascii(),
-                "invalid witness key"
-            );
-            let key = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-                .collect::<Result<Vec<_>, _>>()?;
+            let key = w.key()?;
             let mut ip = w.address.map(|a| a.ip());
             if let Some(directory) = &self.peer_directory {
                 ensure!(
@@ -528,28 +543,52 @@ fn publication_address(observed: &IrohAddressV1, advertised: Option<SocketAddr>)
     address
 }
 
-pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
+fn read_bootstrap_config(path: &Path, sha256: &str) -> Result<Config> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(16_385).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= 16_384 && format!("{:x}", Sha256::digest(&bytes)) == sha256,
         "bootstrap configuration size or SHA-256 mismatch"
     );
-    let config: Config = serde_json::from_slice(&bytes)?;
+    let mut config: Config = serde_json::from_slice(&bytes)?;
     ensure!(
         config.chain_id > 0 && config.genesis != [0; 32] && config.protocol != [0; 32],
         "explicit native chain domain required"
     );
-    if let Some(directory) = config
-        .native_observer
-        .as_ref()
-        .and_then(|o| o.peer_directory.as_ref())
-    {
-        ensure!(
-            directory.relays.iter().all(|r| config.relays.contains(r)),
-            "unapproved witness relay"
-        );
+    // One source of truth for domain, approved relays and the witness key.
+    // Only the contact and signed probe scope belong in local observer config.
+    if let Some(observer) = &mut config.native_observer {
+        if let Some(peer) = observer.peer_contact.take() {
+            let id = position(&peer.dynamic_probe.uca)?;
+            let witness = observer
+                .witnesses
+                .iter()
+                .find(|w| position(&w.uca).ok() == Some(id))
+                .context("probe UCA has no pinned witness")?;
+            let directory = NativeLocatorDiscoveryV1 {
+                chain_id: config.chain_id,
+                genesis: config.genesis,
+                protocol: config.protocol,
+                nameserver: config.nameserver,
+                secondary_nameserver: None,
+                https_nameservers: config.https_nameservers.clone(),
+                relays: config.relays.clone(),
+                seeds: vec![novovm_network::discovery_control::NativeLocatorSeedV1 {
+                    dynamic_probe: Some(peer.dynamic_probe),
+                    observer_probe: None,
+                    transport_key: witness.key()?,
+                    contact: peer.contact,
+                }],
+            };
+            directory.validate()?;
+            observer.peer_directory = Some(directory);
+        }
     }
+    Ok(config)
+}
+
+pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
+    let config = read_bootstrap_config(path, sha256)?;
     let advertised = config.advertised_direct;
     let bind = bootstrap_bind(config.bind, advertised, !config.relays.is_empty())?;
     ensure!(
@@ -873,6 +912,7 @@ mod tests {
             bind: "0.0.0.0:51000".parse()?,
             bind_port_range: None,
             probe_ip: None,
+            peer_contact: None,
             peer_directory: None,
             uca: "101230".into(),
             witnesses: [
