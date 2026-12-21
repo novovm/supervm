@@ -1130,18 +1130,18 @@ impl NativeLocatorDiscoveryV1 {
                 let start = tokio::time::Instant::now();
                 // Spend the existing second attempt per seed. A failed open
                 // must not wait for a slow sibling to finish its entire round.
-                // A relay-only endpoint can be bound before its home relay
-                // is usable. Share its online event before opening seed streams,
-                // inside the existing attempt deadline, including cold start.
-                let attempt = || tokio::time::timeout(Duration::from_secs(8), async {
-                    if recovering && scope.is_relay_only()
+                // Overlap one pinned QUIC dial with home-relay setup. Keep a
+                // protected first attempt on every other seed (and a sole seed).
+                // Never spend the recovery attempt before relay readiness.
+                let attempt = |wait_online: bool| tokio::time::timeout(Duration::from_secs(8), async move {
+                    if wait_online && scope.is_relay_only()
                         && scope.connected_relay_address()?.relays.is_empty()
                     {
                         scope.online().await?;
                     }
                     self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None).await
                 });
-                let mut reply = attempt().await;
+                let mut reply = attempt(recovering && (index != 0 || self.seeds.len() == 1)).await;
                 if recovering && !matches!(reply, Ok(Ok(Some(_)))) {
                     let event = match &reply {
                         Ok(Ok(None)) => "missing",
@@ -1150,7 +1150,7 @@ impl NativeLocatorDiscoveryV1 {
                         _ => unreachable!(),
                     };
                     lookup_trace(index + 1, event, start.elapsed());
-                    reply = attempt().await;
+                    reply = attempt(true).await;
                 }
                 (index + 1, start.elapsed(), reply)
             })

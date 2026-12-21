@@ -30,6 +30,9 @@ const MAX_ASSEMBLIES: usize = 32;
 const MAX_COMPLETIONS: usize = 256;
 const MAX_PINNED_COMPLETIONS: usize = 16;
 const LIFETIME: Duration = Duration::from_secs(10);
+// Opaque to legacy senders. The receiver MACs all 64 bits; only the
+// low 56 are elapsed milliseconds. Progress never moves the deadline.
+const TIME_MASK: u64 = u64::MAX >> 8;
 const COOKIE_DOMAIN: &[u8] = b"NOVORUDP/handshake-continuation/cookie/v1";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -165,12 +168,23 @@ impl Sender {
         // Interleave the short tail immediately after the head. Rotating one
         // slot then leads the first repair with the tail, not another full part.
         let count = self.commitment.parts();
-        let slot = (self.first_part + self.next_part) % count;
-        let index = match slot {
+        let rotated = (0..count).map(|n| match (self.first_part + n) % count {
             0 => 0,
             1 => count - 1,
-            _ => slot - 1,
-        };
+            slot => slot - 1,
+        });
+        // A challenge is only a scheduling hint. On alternate repairs spend
+        // the existing slots on holes, interleaved across the retry window.
+        // Always retain full sweeps, including after stale/absent feedback.
+        let seen = expiry.to_be_bytes()[0];
+        let holes = rotated.clone().filter(|&i| seen & (1 << i) == 0);
+        let index = if self.first_part % 2 == 1 && seen != 0 {
+            holes.cycle().take(count).nth(self.next_part)
+        } else {
+            None
+        }
+        .or_else(|| rotated.into_iter().nth(self.next_part))
+        .context("invalid handshake send slot")?;
         out.push(index as u8);
         let start = index * CHUNK;
         out.extend_from_slice(&transcript[start..transcript.len().min(start + CHUNK)]);
@@ -314,7 +328,7 @@ impl Receiver {
                         old.commitment == packet.commitment,
                         crate::novorudp::diagnostics::HandshakeFailure::FlightConflict
                     );
-                    old.expiry
+                    old.expiry | (u64::from(old.seen) << 56)
                 } else {
                     let source_pending = self
                         .pending
@@ -332,6 +346,7 @@ impl Receiver {
                     );
                     ticks
                         .checked_add(LIFETIME.as_millis() as u64)
+                        .filter(|deadline| *deadline <= TIME_MASK)
                         .context("cookie deadline overflow")?
                 };
                 let cookie = self
@@ -347,8 +362,9 @@ impl Receiver {
             }
             CHALLENGE => Ok(Received::Challenge),
             PART => {
+                let deadline_ticks = packet.expiry & TIME_MASK;
                 ensure!(
-                    ticks < packet.expiry && packet.expiry - ticks <= LIFETIME.as_millis() as u64,
+                    ticks < deadline_ticks && deadline_ticks - ticks <= LIFETIME.as_millis() as u64,
                     crate::novorudp::diagnostics::HandshakeFailure::ExpiredCookie
                 );
                 self.mac(source, &packet.commitment, packet.expiry)
@@ -359,13 +375,13 @@ impl Receiver {
                 if self.completed.iter().any(|(address, commitment, expiry)| {
                     *address == source
                         && *commitment == packet.commitment
-                        && *expiry == packet.expiry
+                        && *expiry == deadline_ticks
                 }) {
                     return Ok(Received::Pending);
                 }
                 if let Some(old) = self.pending.get(&flight) {
                     ensure!(
-                        old.commitment == packet.commitment && old.expiry == packet.expiry,
+                        old.commitment == packet.commitment && old.expiry == deadline_ticks,
                         crate::novorudp::diagnostics::HandshakeFailure::FlightConflict
                     );
                 } else {
@@ -417,14 +433,14 @@ impl Receiver {
                         );
                     }
                     let deadline = now
-                        .checked_add(Duration::from_millis(packet.expiry - ticks))
+                        .checked_add(Duration::from_millis(deadline_ticks - ticks))
                         .context("assembly deadline overflow")?;
                     self.pending.insert(
                         flight,
                         Assembly {
                             bytes: vec![0; usize::from(packet.commitment.length)],
                             commitment: packet.commitment.clone(),
-                            expiry: packet.expiry,
+                            expiry: deadline_ticks,
                             deadline,
                             seen: 0,
                         },

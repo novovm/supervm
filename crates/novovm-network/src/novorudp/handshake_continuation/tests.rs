@@ -257,10 +257,15 @@ fn missing_conflicting_and_tampered_parts_do_not_authenticate_or_extend_deadline
     assert!(receiver.receive(source, &conflict, now).is_err());
     let later = now + Duration::from_secs(5);
     let retry_reply = challenge(&mut receiver, source, &mut sender, &bytes, later)?;
-    assert_eq!(
-        retry_reply, reply,
-        "retry changed cookie/deadline for partial flight"
-    );
+    let original = Packet::parse(&reply)?;
+    let progress = Packet::parse(&retry_reply)?;
+    assert_eq!(progress.expiry & TIME_MASK, original.expiry);
+    assert_eq!(progress.expiry >> 56, 1);
+    assert_ne!(progress.cookie, original.cookie);
+    assert!(receiver
+        .mac(source, &progress.commitment, progress.expiry)
+        .verify_slice(&progress.cookie)
+        .is_ok());
     assert_eq!(
         receiver.pending[&(source, sender.commitment.transfer)].deadline,
         deadline
@@ -411,14 +416,17 @@ fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
     let bytes = vec![8; MAX_TRANSCRIPT_BYTES];
     let mut receiver = Receiver::new(now);
     let mut sender = Sender::new(&bytes)?;
-    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let original = challenge(&mut receiver, source, &mut sender, &bytes, now)?;
     let first = parts(&mut sender, &bytes)?;
     for part in &first[1..] {
         receiver.receive(source, part, now)?;
     }
     let retry = Duration::from_millis(120);
     let start = now + retry;
-    challenge(&mut receiver, source, &mut sender, &bytes, start)?;
+    // Delayed original challenge without feedback: still a full rotating sweep.
+    assert_eq!(sender.datagram(&bytes)?.len(), HEADER);
+    assert!(sender.sent());
+    assert!(sender.challenge(&original)?);
     let mut at = start;
     for n in 0..first.len() {
         let packet = sender.datagram(&bytes)?;
@@ -435,6 +443,40 @@ fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
         at = next;
     }
     assert_eq!(at, start + retry);
+    Ok(())
+}
+
+#[test]
+fn selective_repair_preserves_late_parts_deadline_and_completion() -> Result<()> {
+    let now = Instant::now();
+    let source = "127.0.0.1:1000".parse()?;
+    let bytes = vec![8; MAX_TRANSCRIPT_BYTES];
+    let mut receiver = Receiver::new(now);
+    let mut sender = Sender::new(&bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let first = parts(&mut sender, &bytes)?;
+    for part in &first {
+        if !matches!(part[HEADER], 2 | 3) {
+            receiver.receive(source, part, now)?;
+        }
+    }
+    let later = now + Duration::from_secs(1);
+    challenge(&mut receiver, source, &mut sender, &bytes, later)?;
+    let retry = parts(&mut sender, &bytes)?;
+    assert_eq!(retry.len(), first.len());
+    assert!(retry.iter().all(|p| matches!(p[HEADER], 2 | 3)));
+    assert_ne!(retry[0][HEADER], retry[1][HEADER]);
+    let mut forged = retry[0].clone();
+    forged[59] ^= 1;
+    assert!(receiver.receive(source, &forged, later).is_err());
+    assert!(matches!(receiver.receive(source, &retry[0], later)?, Received::Pending));
+    let delayed = first.iter().find(|p| p[HEADER] == retry[1][HEADER]).unwrap();
+    assert!(matches!(receiver.receive(source, delayed, later)?, Received::Complete(data) if data == bytes));
+    for part in retry.iter().chain(&first) {
+        assert!(matches!(receiver.receive(source, part, later)?, Received::Pending));
+        assert!(receiver.receive(source, part, now + LIFETIME).is_err());
+    }
+    assert!(receiver.pending.is_empty());
     Ok(())
 }
 
