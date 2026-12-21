@@ -31,7 +31,12 @@ fn accepts(head: &str, host: &str, auth: &str) -> bool {
         let Some((key, value)) = row.split_once(": ") else {
             return false;
         };
-        if key.eq_ignore_ascii_case("host") && !target && value == host {
+        // iroh-relay sends the bare host. hyper-util's CONNECT tunnel
+        // repeats the authority with its port. Both must match our pin.
+        if key.eq_ignore_ascii_case("host")
+            && !target
+            && (value == host || value.strip_suffix(":443") == Some(host))
+        {
             target = true;
         } else if key.eq_ignore_ascii_case("proxy-authorization") && !token && value == auth {
             token = true;
@@ -118,6 +123,9 @@ fn only_configured_relay_connect() {
     let head="CONNECT relay.example:443 HTTP/1.1\r\nhost: relay.example\r\nproxy-authorization: Basic test\r\n\r\n";
     let valid = |s: &str| accepts(s, "relay.example", "Basic test");
     assert!(valid(head));
+    assert!(valid(&head.replace("host: relay.example", "Host: relay.example:443")));
+    assert!(!valid(&head.replace("host: relay.example", "Host: relay.example:8443")));
+    assert!(!valid(&head.replace("host: relay.example", "Host: other.example:443")));
     for invalid in [
         head.replace("443", "80"),
         head.replace("CONNECT", "GET"),
