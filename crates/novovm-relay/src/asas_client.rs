@@ -459,6 +459,21 @@ fn promotion_fresh(
     current_route && matches!((timeout, pulse_age), (Some(limit), Some(age)) if age < limit)
 }
 
+// Only replace a private probe hint with a fresh, independently observed
+// identical endpoint. Never renew a directory record or reuse the old timer.
+fn renewed_private_expiry(
+    original: SocketAddr,
+    refreshed: Option<SocketAddr>,
+    age: Duration,
+    now: u64,
+) -> Option<u64> {
+    if refreshed != Some(original) {
+        return None;
+    }
+    let left = Duration::from_secs(15).checked_sub(age)?.as_millis() as u64;
+    (left > 0).then(|| now.saturating_add(left))
+}
+
 impl NativeRecovery<'_> {
     // Only called with a verified service lookup. Keep the existing signed
     // locator current while the carrier is active, including UDP withdrawals.
@@ -1738,6 +1753,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
                     let mut private_retry = false;
+                    let mut private_hint = None;
                     // Re-measure on the exact socket that just lost its pulse.
                     // One authenticated exchange, no stale private mapping.
                     if let Some(socket) = reuse {
@@ -1765,6 +1781,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 Some(wall_ms()?.saturating_add(remaining.as_millis() as u64));
                             flight.ipv4 = Some(socket);
                             flight.handoff = Some(handoff);
+                            private_hint = Some((addr, route.sequence, at));
                             private_retry = true;
                             immediate = true;
                             refresh_at = started + pulse;
@@ -1887,6 +1904,7 @@ impl<'a> ClientOwnerV1<'a> {
                                                     if left.as_millis() > 0 && next.is_ipv4() && next.ip() != own.ip()
                                                         && next.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(next) {
                                                         route.address = Some(next);
+                                                        private_hint = Some((next, route.sequence, at));
                                                         route.expires = Some(wall_ms()?.saturating_add(left.as_millis() as u64));
                                                         refresh_at = Instant::now() + pulse;
                                                         immediate = true;
@@ -1933,6 +1951,20 @@ impl<'a> ClientOwnerV1<'a> {
                                 if !route.current()? {
                                     continue;
                                 }
+                                // Slow challenged handshakes may consume most of the
+                                // private mapping lifetime. Measure on this same link
+                                // while authenticating, never with a competing reader.
+                                let measurement = private_hint.take().and_then(|(target, sequence, at)| {
+                                    if target != addr || sequence != route.sequence
+                                        || at.elapsed() < Duration::from_secs(15) / 2 {
+                                        return None;
+                                    }
+                                    let observed = novovm_network::novorudp::stun::Mapping::default();
+                                    direct.link.enable_binding_hints(observed.clone()).ok()?;
+                                    let start = Instant::now();
+                                    observed.request();
+                                    Some((observed, start))
+                                });
                                 direct.login(cfg, uca, key).await?;
                                 ensure!(
                                     direct
@@ -1941,6 +1973,15 @@ impl<'a> ClientOwnerV1<'a> {
                                         .is_some_and(|new| same_authenticated_binding(login, new)),
                                     ClientFailureStage::CompletionBinding
                                 );
+                                let renewal = measurement.and_then(|(observed, start)| {
+                                    let own = observed.candidate()?;
+                                    if own.ip() == addr.ip() || !own.is_ipv4() || own.port() < 1024 {
+                                        return None;
+                                    }
+                                    let (reply, answer) = tokio::sync::oneshot::channel();
+                                    refresh_tx.try_send((own, start, reply)).ok()?;
+                                    Some((answer, start))
+                                });
                                 let health = direct
                                     .request(
                                         "capabilities",
@@ -1955,6 +1996,22 @@ impl<'a> ClientOwnerV1<'a> {
                                         && direct.pulse_timeout.is_some(),
                                     "native subscription not confirmed"
                                 );
+                                if let Some((answer, start)) = renewal {
+                                    // An absent refresh cannot invalidate a still-fresh
+                                    // route. A changed mapping must never promote it.
+                                    let response = tokio::time::timeout(
+                                        pulse, answer
+                                    ).await;
+                                    if let Ok(Ok(Some(next))) = response {
+                                        if next != addr {
+                                            route.address = None;
+                                            continue;
+                                        }
+                                        route.expires = Some(renewed_private_expiry(
+                                            addr, Some(next), start.elapsed(), wall_ms()?
+                                        ).unwrap_or(0));
+                                    }
+                                }
                                 if !route.current()? {
                                     continue;
                                 }
@@ -2216,6 +2273,17 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_handoff_requires_a_new_matching_observation() {
+        let addr = SocketAddr::from(([192, 0, 2, 7], 3000));
+        let other = SocketAddr::from(([192, 0, 2, 7], 3001));
+        let age = Duration::from_secs(7);
+        assert_eq!(renewed_private_expiry(addr, Some(addr), age, 100), Some(8100));
+        assert_eq!(renewed_private_expiry(addr, None, age, 100), None);
+        assert_eq!(renewed_private_expiry(addr, Some(other), age, 100), None);
+        assert_eq!(renewed_private_expiry(addr, Some(addr), Duration::from_secs(15), 100), None);
+    }
+
     #[tokio::test]
     async fn locator_wake_coalesces_and_preserves_legacy_timer() {
         let (signal_tx, mut wake) = tokio::sync::watch::channel(());
