@@ -1262,6 +1262,13 @@ async fn serve<'a>(
     let mut refresh = Instant::now();
     let mut publish_at = refresh;
     let mut native_address = None;
+    // A reflector has no publication authority. Only use its short-lived
+    // result to break a tie among independently qualified public addresses.
+    let startup_hint = query_address.as_ref().and_then(|p| {
+        (!p.bound.ip().is_loopback())
+            .then(|| p.observations.request_binding_hint())
+            .flatten()
+    });
     let mut native_interfaces = Vec::new();
     let mut native_scan = None;
     let mut native_scan_at = refresh;
@@ -1306,7 +1313,7 @@ async fn serve<'a>(
             let qualified = query_address.as_ref().and_then(|publication| {
                 select_native_publication_address(
                     publication.bound,
-                    native_address,
+                    native_address.or_else(|| startup_hint.as_ref()?.candidate()),
                     &native_interfaces,
                     publication.observations.current(wall),
                     wall,

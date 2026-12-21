@@ -76,11 +76,12 @@ struct State {
 }
 /// One handle per UDP owner. Only its receiver can populate a mapping.
 #[derive(Default, Clone)]
-pub struct Mapping(Arc<Mutex<State>>);
+pub struct Mapping(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
 impl Mapping {
     pub fn request(&self) {
         if let Ok(mut s) = self.0.lock() {
             s.requested = true;
+            self.1.store(true, std::sync::atomic::Ordering::Release);
         }
     }
     pub fn candidate(&self) -> Option<SocketAddr> {
@@ -104,6 +105,7 @@ impl Mapping {
         }
         s.punch = Some(addr);
         s.last = Some(Instant::now());
+        self.1.store(true, std::sync::atomic::Ordering::Release);
         Some(own)
     }
 }
@@ -137,6 +139,7 @@ pub(crate) struct Bindings {
     active: bool,
     ipv4: bool,
     wake: Arc<tokio::sync::Notify>,
+    pub(crate) runtime: Option<tokio::runtime::Handle>,
 }
 impl Bindings {
     pub(crate) fn new(handle: Mapping, ipv4: bool) -> Self {
@@ -170,6 +173,7 @@ impl Bindings {
             active: false,
             ipv4,
             wake: Arc::default(),
+            runtime: None,
         }
     }
     fn record(&mut self, i: usize, now: Instant, rtt: Option<Duration>) {
@@ -206,6 +210,16 @@ impl Bindings {
         Some(due)
     }
     pub(crate) fn poll(&mut self, now: Instant, mut send: impl FnMut(SocketAddr, &[u8]) -> bool) {
+        // An idle native endpoint need not lock shared state on each pump.
+        if !self.active
+            && (!self.handle.1.load(std::sync::atomic::Ordering::Acquire)
+                || !self
+                    .handle
+                    .1
+                    .swap(false, std::sync::atomic::Ordering::AcqRel))
+        {
+            return;
+        }
         let punch = {
             let Ok(mut s) = self.handle.0.lock() else {
                 return;
@@ -262,7 +276,11 @@ impl Bindings {
             self.active = !self.flights.is_empty();
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             self.active = false;
             return;
         };

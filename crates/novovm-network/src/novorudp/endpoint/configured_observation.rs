@@ -17,6 +17,8 @@ pub struct ObservedUdpAddressV1 {
 
 #[derive(Clone, Default)]
 pub struct ConfiguredUdpObservationsV1 {
+    #[cfg(feature = "iroh-transport")]
+    binding: Arc<std::sync::OnceLock<(crate::novorudp::stun::Mapping, tokio::runtime::Handle)>>,
     samples: Arc<Mutex<Vec<ObservedUdpAddressV1>>>,
     selected: Arc<Mutex<Option<Arc<observer_refresh::Witnesses>>>>,
     generation: Arc<AtomicU64>,
@@ -24,6 +26,15 @@ pub struct ConfiguredUdpObservationsV1 {
 }
 
 impl ConfiguredUdpObservationsV1 {
+    /// Only the async product owner opts in. Polling may live on a non-Tokio
+    /// thread, so borrow the caller's DNS executor, never start a new runtime.
+    #[cfg(feature = "iroh-transport")]
+    pub fn request_binding_hint(&self) -> Option<crate::novorudp::stun::Mapping> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let (hint, _) = self.binding.get_or_init(|| (Default::default(), runtime));
+        hint.request();
+        Some(hint.clone())
+    }
     fn replace(&self, witnesses: Option<observer_refresh::Witnesses>) -> Result<()> {
         let mut selected = self
             .selected
@@ -229,6 +240,17 @@ impl ProbeState {
         wall_ms: u64,
         now: Instant,
     ) {
+        #[cfg(feature = "iroh-transport")]
+        if endpoint.stun.is_none() {
+            if let Some((handle, runtime)) = self.shared.binding.get() {
+                if let Ok(local) = endpoint.local_addr() {
+                    let mut binding =
+                        crate::novorudp::stun::Bindings::new(handle.clone(), local.is_ipv4());
+                    binding.runtime = Some(runtime.clone());
+                    endpoint.stun = Some(binding);
+                }
+            }
+        }
         // A single cheap generation check on the hot path. The endpoint
         // owner alone removes the old temporary peer. Do not touch a listener
         // refresh or any established configured business session.

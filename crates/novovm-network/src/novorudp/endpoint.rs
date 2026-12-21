@@ -1380,6 +1380,9 @@ impl NativeEndpoint {
             #[cfg(feature = "iroh-transport")]
             if let (Some(stun), NativeRoute::Udp(src)) = (&mut self.stun, source) {
                 if stun.receive(src, bytes, now) {
+                    if let Some(refresh) = &mut self.observer_refresh {
+                        refresh.binding_ready(wall_ms, now);
+                    }
                     continue;
                 }
             }

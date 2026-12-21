@@ -240,6 +240,17 @@ fn eligible_sources(
 }
 
 impl Refresh {
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn binding_ready(&mut self, wall_ms: u64, now: Instant) {
+        // Re-evaluate available signed peers only. Keep any challenged flight,
+        // failure backoff, and the full renewal cadence for healthy mappings.
+        if self.round.is_none()
+            && self.retry.is_none()
+            && self.state.current(wall_ms, now).is_none()
+        {
+            self.next = now;
+        }
+    }
     pub(super) fn is_configured(&self) -> bool {
         matches!(self.source, Sources::Configured(_))
     }
