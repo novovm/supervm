@@ -733,7 +733,7 @@ impl NativeLocatorDiscoveryV1 {
         publication: Option<&PeerSignedRelayRecordV1>,
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
-        on_ack: Option<&(dyn Fn() + Sync)>,
+        on_progress: Option<&(dyn Fn() + Sync)>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
         let seed_index = self
             .seeds
@@ -784,7 +784,7 @@ impl NativeLocatorDiscoveryV1 {
                     )
                     .await?;
             }
-            if let Some(ack) = on_ack {
+            if let Some(ack) = on_progress {
                 ack();
             }
             crate::native_application::timing::record(
@@ -973,6 +973,9 @@ impl NativeLocatorDiscoveryV1 {
             return Ok(None);
         }
         let found = if let Some((key, recovering)) = target {
+            if let Some(authenticated) = on_progress {
+                authenticated();
+            }
             lookup_trace(seed_index, "opened", opened.elapsed());
             let sent = tokio::time::Instant::now();
             let read_error = |_: &anyhow::Error| lookup_trace(seed_index, "read", opened.elapsed());
@@ -1133,16 +1136,23 @@ impl NativeLocatorDiscoveryV1 {
                 // Overlap one pinned QUIC dial with home-relay setup. Keep a
                 // protected first attempt on every other seed (and a sole seed).
                 // Never spend the recovery attempt before relay readiness.
-                let attempt = |wait_online: bool| tokio::time::timeout(Duration::from_secs(8), async move {
-                    if wait_online && scope.is_relay_only()
-                        && scope.connected_relay_address()?.relays.is_empty()
-                    {
-                        scope.online().await?;
-                    }
-                    self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None).await
-                });
+                let slot = Duration::from_secs(8);
+                let end = start + if recovering { slot * 2 } else { slot };
+                let attempt = |wait_online: bool| async move {
+                    let opened = std::sync::OnceLock::new();
+                    let mark = || { let _ = opened.set(tokio::time::Instant::now()); };
+                    let exchange = async {
+                        if wait_online && scope.is_relay_only()
+                            && scope.connected_relay_address()?.relays.is_empty()
+                        {
+                            scope.online().await?;
+                        }
+                        self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, Some(&mark)).await
+                    };
+                    read_within_budget(exchange, &opened, slot, end).await
+                };
                 let mut reply = attempt(recovering && (index != 0 || self.seeds.len() == 1)).await;
-                if recovering && !matches!(reply, Ok(Ok(Some(_)))) {
+                if recovering && tokio::time::Instant::now() < end && !matches!(reply, Ok(Ok(Some(_)))) {
                     let event = match &reply {
                         Ok(Ok(None)) => "missing",
                         Ok(Err(_)) => "failed",
@@ -1433,6 +1443,28 @@ impl NativeLocatorDiscoveryV1 {
         );
         Ok(())
     }
+}
+
+// A slow but authenticated open must not discard the in-flight GET at the
+// slot boundary. Borrow only from this seed's remaining retry budget.
+async fn read_within_budget<F: std::future::Future>(
+    exchange: F,
+    opened: &std::sync::OnceLock<tokio::time::Instant>,
+    slot: Duration,
+    end: tokio::time::Instant,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::pin!(exchange);
+    let cutoff = end.min(tokio::time::Instant::now() + slot);
+    let first = tokio::time::timeout_at(cutoff, &mut exchange).await;
+    if first.is_err() {
+        if let Some(at) = opened.get() {
+            let limit = end.min(*at + slot);
+            if limit > tokio::time::Instant::now() {
+                return tokio::time::timeout_at(limit, exchange).await;
+            }
+        }
+    }
+    first
 }
 
 // The signed record is complete before the directory's closing handshake.
@@ -2063,6 +2095,22 @@ mod tests {
         let (discovery, application) = tokio::join!(discovery, application);
         application?;
         discovery
+    }
+
+    #[tokio::test]
+    async fn authenticated_lookup_keeps_one_read_within_two_slots() {
+        use tokio::time::{sleep, Instant};
+        let slot = Duration::from_millis(400);
+        let opened = std::sync::OnceLock::new();
+        let end = Instant::now() + slot * 2;
+        let read = async {
+            sleep(slot / 2).await;
+            opened.set(Instant::now()).unwrap();
+            sleep(slot * 3 / 4).await;
+            1
+        };
+        assert_eq!(read_within_budget(read, &opened, slot, end).await.unwrap(), 1);
+        assert!(read_within_budget(std::future::pending::<()>(), &opened, slot, end).await.is_err());
     }
 
     #[tokio::test]
