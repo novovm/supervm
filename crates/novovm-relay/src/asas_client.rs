@@ -440,6 +440,7 @@ struct NativeRecovery<'a> {
     address: Option<SocketAddr>,
     expires: Option<u64>,
     sequence: u64,
+    paired_lane: bool,
     published_native: bool,
 }
 
@@ -1310,6 +1311,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: if invited { 0 } else { record.sequence },
+                                    paired_lane: invited || (paired.is_some() && scope.is_relay_only() && native.is_none()),
                                     published_native: native.is_some(),
                                 }),binding, startup,
                             ) => result.context(ClientFailureStage::Stdio),
@@ -1926,6 +1928,8 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut refresh_at = started;
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
+                    let mut paired_wake = reuse.is_none();
+                    let mut last_exchange = None;
                     let mut private_retry = false;
                     let mut private_hint = None;
                     // Re-measure on the exact socket that just lost its pulse.
@@ -1933,17 +1937,12 @@ impl<'a> ClientOwnerV1<'a> {
                     if let Some(socket) = reuse {
                         route.address = None;
                         route.expires = None;
-                        if let Some((own, handoff)) = novovm_network::novorudp::stun::before_handshake_with_handoff(&socket).await {
-                            let at = Instant::now();
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            if refresh_tx.try_send((own, at, tx)).is_ok() {
-                                if let Ok(Ok(Some(addr))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
-                                    if addr.is_ipv4() && addr.ip() != own.ip() && addr.port() >= 1024
-                                        && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr) {
-                                        *private.lock().expect("private candidate") = Some((socket, addr, at, handoff));
-                                    }
-                                }
-                            }
+                        if let Some((addr, at, handoff)) =
+                            novovm_network::novorudp::stun::refresh_paired_path(&socket, &refresh_tx).await
+                        {
+                            *private.lock().expect("private candidate") = Some((socket, addr, at, handoff));
+                        } else {
+                            flight.ipv4 = Some(socket);
                         }
                     }
                     if let Some((socket, addr, at, handoff)) = private.lock().ok().and_then(|mut v| v.take())
@@ -1956,6 +1955,7 @@ impl<'a> ClientOwnerV1<'a> {
                             flight.ipv4 = Some(socket);
                             flight.handoff = Some(handoff);
                             private_hint = Some((addr, route.sequence, at));
+                            paired_wake = false;
                             private_retry = true;
                             immediate = true;
                             refresh_at = started + pulse;
@@ -1995,6 +1995,7 @@ impl<'a> ClientOwnerV1<'a> {
                                     }
                                 }
                             } else if locator_woke(&mut wake, delay.as_mut()).await {
+                                paired_wake = route.paired_lane;
                                 // Only refresh the signed record. Never dial a hint or replay an operation.
                                 refresh_at = Instant::now();
                             }
@@ -2002,6 +2003,40 @@ impl<'a> ClientOwnerV1<'a> {
                         immediate = false;
                         if route.address.is_none() || !route.current()? {
                             route.address = None;
+                            if route.paired_lane {
+                                // One exchange on expiry. Further attempts require an
+                                // authenticated locator event, not a directory timer.
+                                let signalled = std::mem::take(&mut paired_wake);
+                                if private_hint.take().is_none() && !signalled {
+                                    wake.changed().await.context("paired carrier closed")?;
+                                }
+                                if let Some(last) = last_exchange {
+                                    tokio::time::sleep(Duration::from_secs(2).saturating_sub(
+                                        Instant::now().saturating_duration_since(last)
+                                    )).await;
+                                }
+                                last_exchange = Some(Instant::now());
+                                if flight.ipv4.is_none() {
+                                    let bind = cfg.bind_address;
+                                    if bind.port() != 0 || (bind.is_ipv6() && !bind.ip().is_unspecified()) {
+                                        break;
+                                    }
+                                    let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) })?;
+                                    socket.set_nonblocking(true)?;
+                                    flight.ipv4 = Some(socket);
+                                }
+                                let Some(socket) = flight.ipv4.as_ref() else { break };
+                                if let Some((next, at, handoff)) =
+                                    novovm_network::novorudp::stun::refresh_paired_path(socket, &refresh_tx).await
+                                {
+                                    flight.handoff = Some(handoff);
+                                    let ttl = Duration::from_secs(15).saturating_sub(at.elapsed());
+                                    route.address = Some(next);
+                                    route.expires = Some(wall_ms()?.saturating_add(ttl.as_millis() as u64));
+                                    immediate = true;
+                                }
+                                continue;
+                            }
                             if let Ok(record) = pending.take().unwrap_or_else(lookup).await {
                                 route.refresh(&record)?;
                             }
@@ -2026,7 +2061,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 &mut no_retry,
                             );
                             tokio::pin!(attempt);
-                            if pending.is_some() || Instant::now() >= refresh_at {
+                            if !route.paired_lane && (pending.is_some() || Instant::now() >= refresh_at) {
                                 let read = pending.get_or_insert_with(lookup);
                                 tokio::select! {
                                     result = &mut attempt => result,
@@ -2116,6 +2151,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 continue;
                             }
                             Err(_) => {
+                                if route.paired_lane { break; }
                                 // Retire this flight completely. Never retry a rejected
                                 // handshake on a timer, or treat a wake as authority.
                                 // A newer signed route can start a separate handshake.

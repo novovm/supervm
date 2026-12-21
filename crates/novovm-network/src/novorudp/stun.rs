@@ -375,6 +375,23 @@ impl Bindings {
     }
 }
 
+/// Exchange a fresh private tuple on an already authenticated stream.
+/// Neither a directory lookup nor an old mapping can satisfy this handoff.
+pub async fn refresh_paired_path(
+    socket: &std::net::UdpSocket,
+    control: &tokio::sync::mpsc::Sender<(SocketAddr, Instant, oneshot::Sender<Option<SocketAddr>>)>,
+) -> Option<(SocketAddr, Instant, Handoff)> {
+    let (own, handoff) = before_handshake_with_handoff(socket).await?;
+    let at = Instant::now();
+    let (tx, rx) = oneshot::channel();
+    control.try_send((own, at, tx)).ok()?;
+    let ttl = Duration::from_secs(15);
+    let addr = tokio::time::timeout(ttl, rx).await.ok()?.ok()??;
+    (at.elapsed() < ttl && addr.is_ipv4() && addr.ip() != own.ip()
+        && addr.port() >= 1024 && public(addr)).then_some((addr, at, handoff))
+}
+
+
 /// Opaque remainder of a single binding race. No further requests are scheduled.
 pub struct Handoff(pub(crate) SocketAddr, pub(crate) Bindings);
 
