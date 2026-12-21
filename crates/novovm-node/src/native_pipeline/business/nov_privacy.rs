@@ -20,10 +20,6 @@ use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(feature = "iroh-transport")]
-mod custody;
-#[cfg(feature = "iroh-transport")]
-pub use custody::{ClassicOneTimeSignature, LocalSpendReview};
 pub(crate) mod income_checkpoint;
 pub mod note_state;
 mod sealed_fee;
@@ -662,27 +658,11 @@ impl CapturedSpends {
     }
 }
 
-/// One unpublished tree update. Cannot authorize publication or voting.
-pub struct StagedLedgerEffects {
+struct StagedLedgerEffects {
     effects: UnpublishedBatchEffects,
     receipts: Vec<SpendReceipt>,
     receipt_batch_commitment: NodeHash,
     statement_commitment: NodeHash,
-}
-
-impl StagedLedgerEffects {
-    pub fn effects(&self) -> &UnpublishedBatchEffects {
-        &self.effects
-    }
-    pub fn receipts(&self) -> &[SpendReceipt] {
-        &self.receipts
-    }
-    pub fn receipt_batch_commitment(&self) -> NodeHash {
-        self.receipt_batch_commitment
-    }
-    pub fn staged_statement_commitment(&self) -> NodeHash {
-        self.statement_commitment
-    }
 }
 
 pub struct VerifiedSpends<'r> {

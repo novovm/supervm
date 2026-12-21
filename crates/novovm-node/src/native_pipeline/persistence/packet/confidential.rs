@@ -117,10 +117,6 @@ pub struct ReplayedConfidentialArchive<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReplayedConfidentialOutput {
-    /// Only the independently authenticated grant body can supply this
-    /// account. Never infer it from a transaction destination or wallet hint.
-    /// Local proof input only; not part of a submitted transaction.
-    pub(crate) issuance_account: Option<NodeHash>,
     pub output_index: u64,
     pub transaction_hash: NodeHash,
     pub transaction_public_key: [u8; 32],
@@ -230,7 +226,6 @@ fn project_output_origin(
         .get(usize::from(output_ordinal))
         .context("verified confidential output is absent")?;
     Ok(ReplayedConfidentialOutput {
-        issuance_account: None,
         output_index,
         transaction_hash,
         transaction_public_key: transaction.transaction_public_key()?,

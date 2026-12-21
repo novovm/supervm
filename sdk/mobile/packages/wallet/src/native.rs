@@ -16,10 +16,6 @@ use std::num::NonZeroUsize;
 use zeroize::Zeroizing;
 
 pub use crate::PrivateNovPaymentApproval;
-/// Local custody only. These types never authorize broadcast or ledger writes.
-pub use novovm_node::native_pipeline::business::nov_privacy::{
-    LocalSpendReview, VerifiedFeeSealedOriginBatch,
-};
 pub use novovm_wallet_cold::ApprovedPayment;
 
 pub use novovm_node::native_pipeline::consensus::statement::{
@@ -417,7 +413,6 @@ pub fn verify_head_income(
 }
 
 pub mod certified_k13;
-pub mod classic;
 pub mod funding;
 pub mod income_directory;
 pub mod linked_transport;
