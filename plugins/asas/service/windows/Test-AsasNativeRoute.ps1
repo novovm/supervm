@@ -111,10 +111,14 @@ throw 'Finished route observation'
         }
     }
     function Read-TestRoute {
+        param([switch]$Dynamic)
         function Get-Process {
             param($Id)
             if ($Id -eq 1) { return [pscustomobject]@{Path=$probe} }
             [pscustomobject]@{Path='other.exe'}
+        }
+        if ($Dynamic) {
+            return (& "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -InspectOnly)
         }
         & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345 -InspectOnly
     }
@@ -132,6 +136,7 @@ throw 'Finished route observation'
     Copy-Item -LiteralPath "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Destination $installed -Force
     if ((Read-TestRoute).rootLauncherMatches -ne $true) { throw 'Identical launcher mismatch' }
     if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Address without listener' }
+    if ((Read-TestRoute -Dynamic).endpoint -ne '192.168.1.8:12346') { throw 'Dynamic listener missing' }
     $socketOwner = 2
     if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Wrong UDP owner' }
     $socketOwner = 1

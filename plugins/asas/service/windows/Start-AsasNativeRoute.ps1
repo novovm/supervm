@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][guid]$AdapterId,
-    [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Port,
+    [ValidateRange(0,65535)][int]$Port = 0,
     [switch]$InspectOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -80,34 +80,43 @@ if ($InspectOnly) {
         }
         return $false
     }
+    # A previous run's status.json survives power loss. Inspect the current
+    # socket owner instead of treating a selected address as a live listener.
+    $endpoint = Get-RouteEndpoint
+    $matchedPort = $null
+    $listening = $false
+    if ($endpoint) {
+        try {
+            foreach ($socket in Get-NetUDPEndpoint -ErrorAction Stop) {
+                if ($Port -and $socket.LocalPort -ne $Port) { continue }
+                $ip = [ipaddress]$socket.LocalAddress
+                $actual = if ($ip.AddressFamily -eq 'InterNetworkV6') { "[$ip]:$Port" } else { "$($ip):$Port" }
+                if ($actual -ne $endpoint) { continue }
+                $ownerPath = (Get-Process -Id $socket.OwningProcess -ErrorAction Stop).Path
+                if (!$ownerPath) { $listening = $null; continue }
+                if ($ownerPath -eq $exe) {
+                    if ($matchedPort) { $matchedPort = $null; $listening = $null; break }
+                    $matchedPort = $socket.LocalPort
+                    $listening = $true
+                }
+            }
+        } catch { $listening = $null }
+    }
+    if ($matchedPort -and $listening) {
+        $Port = $matchedPort
+        $endpoint = $endpoint -replace ':\d+$', ":$Port"
+    }
     # Report candidate rules, not effective reachability. Profiles, addresses
     # and interface scopes still need checking. Never change firewall policy.
     $blocks = $null
-    try {
+    if ($Port) { try {
         $blocks = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $exe -ErrorAction Stop |
             Get-NetFirewallRule -ErrorAction Stop |
             Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } |
             Get-NetFirewallPortFilter -ErrorAction Stop |
             Where-Object { $_.Protocol -in 'UDP','17','Any' -and
                 (Test-LocalPortCoverage $_.LocalPort) }).Count
-    } catch { $blocks = $null }
-    # A previous run's status.json survives power loss. Inspect the current
-    # socket owner instead of treating a selected address as a live listener.
-    $endpoint = Get-RouteEndpoint
-    $listening = $false
-    if ($endpoint) {
-        try {
-            foreach ($socket in Get-NetUDPEndpoint -ErrorAction Stop) {
-                if ($socket.LocalPort -ne $Port) { continue }
-                $ip = [ipaddress]$socket.LocalAddress
-                $actual = if ($ip.AddressFamily -eq 'InterNetworkV6') { "[$ip]:$Port" } else { "$($ip):$Port" }
-                if ($actual -ne $endpoint) { continue }
-                $ownerPath = (Get-Process -Id $socket.OwningProcess -ErrorAction Stop).Path
-                if (!$ownerPath) { $listening = $null; continue }
-                if ($ownerPath -eq $exe) { $listening = $true; break }
-            }
-        } catch { $listening = $null }
-    }
+    } catch { $blocks = $null } }
     # A staged preflight may select IPv4 even though the task still calls an
     # older launcher under Root. Compare files only, not running process state.
     $installed = Join-Path $Root 'Start-AsasNativeRoute.ps1'
