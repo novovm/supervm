@@ -693,9 +693,43 @@ impl NativeLocatorDiscoveryV1 {
                 );
             }
         };
+        // Only emit bounded facts. Do not expose peer addresses, errors or credentials.
+        let started = tokio::time::Instant::now();
+        let failure = |step: &str, error: &anyhow::Error| {
+            use crate::iroh_transport::{IrohConnectRefusedV1, IrohConnectUnavailableV1, IrohConnectionCapacityV1};
+            if sequence.is_some() || std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() != Some(std::ffi::OsStr::new("1")) {
+                return;
+            }
+            let cause = if error.is::<IrohConnectRefusedV1>() {
+                "refused"
+            } else if error.is::<IrohConnectUnavailableV1>() {
+                "unavailable"
+            } else if error.is::<IrohConnectionCapacityV1>() {
+                "capacity"
+            } else if error.is::<NativeLocatorSelectionMismatch>() {
+                "domain-mismatch"
+            } else {
+                observer_cause(error)
+            };
+            eprintln!("ASAS directory-open {index} {step} {cause} {}", started.elapsed().as_millis());
+        };
+        let dial = std::sync::Mutex::new("dial");
         phase("dial");
         let mut stream: CarrierStreamV1<'_> = scope
             .connect_observed(&seed.contact, |progress| {
+                use crate::iroh_transport::IrohConnectProgressV1::*;
+                if sequence.is_none() {
+                    let step = match progress {
+                        DialStarted => "address",
+                        AddressReady => "quic",
+                        QuicReady => "stream",
+                        _ => return,
+                    };
+                    if let Ok(mut current) = dial.lock() {
+                        *current = step;
+                    }
+                    return;
+                }
                 if let Some(sequence) = sequence {
                     crate::native_application::timing::record(
                         "locator",
@@ -703,10 +737,12 @@ impl NativeLocatorDiscoveryV1 {
                     );
                 }
             })
-            .await?
+            .await.inspect_err(|error| {
+                failure(dial.lock().map(|step| *step).unwrap_or("dial"), error);
+            })?
             .into();
         phase("connected");
-        stream.write_frame(NATIVE_DISCOVERY_ENTRY).await?;
+        stream.write_frame(NATIVE_DISCOVERY_ENTRY).await.inspect_err(|e| failure("entry", e))?;
         phase("authenticating");
         let mut channel = authenticate_structured_bound_session_observed(
             &mut stream,
@@ -716,10 +752,18 @@ impl NativeLocatorDiscoveryV1 {
             &mut HandshakeReplayCacheV1::new(8),
             &mut |_, _| Ok(()),
         )
-        .await?;
+        .await.inspect_err(|e| {
+            use crate::bound_session::BoundSessionError::*;
+            match e {
+                Transport(source) => failure("auth-io", source),
+                Authentication(source) => failure("auth-proof", source),
+                Local(source) => failure("auth-local", source),
+            }
+        })?;
         phase("domain");
         let instance =
-            select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None).await?;
+            select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None)
+                .await.inspect_err(|e| failure("domain", e))?;
         Ok((stream, channel, instance))
     }
 
