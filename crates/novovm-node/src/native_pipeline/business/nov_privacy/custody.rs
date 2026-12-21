@@ -38,15 +38,15 @@ pub struct ClassicOneTimeSignature<'a> {
     pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
-fn bind_policy(h: &mut Sha256, p: WalletFeePolicy) {
-    h.update(p.rate_bps.to_be_bytes());
-    h.update([u8::from(p.rounding == WalletFeeRounding::Ceil)]);
-    h.update(p.minimum.to_be_bytes());
-    h.update(p.maximum.to_be_bytes());
-    h.update(p.service_share_bps.to_be_bytes());
-    h.update([u8::from(
-        p.split_remainder == WalletFeeSplitRemainder::Network,
-    )]);
+fn policy_bytes(p: WalletFeePolicy) -> [u8; 38] {
+    let mut bytes = [0; 38];
+    bytes[..2].copy_from_slice(&p.rate_bps.to_be_bytes());
+    bytes[2] = u8::from(p.rounding == WalletFeeRounding::Ceil);
+    bytes[3..19].copy_from_slice(&p.minimum.to_be_bytes());
+    bytes[19..35].copy_from_slice(&p.maximum.to_be_bytes());
+    bytes[35..37].copy_from_slice(&p.service_share_bps.to_be_bytes());
+    bytes[37] = u8::from(p.split_remainder == WalletFeeSplitRemainder::Network);
+    bytes
 }
 
 fn one_time_request(
@@ -60,7 +60,7 @@ fn one_time_request(
     h.update(ONCE);
     h.update(origin);
     h.update(transaction);
-    bind_policy(&mut h, policy);
+    h.update(policy_bytes(policy));
     h.update(spend_key_ref_v1(key)?);
     h.update(approval);
     Ok(h.finalize().into())
@@ -109,6 +109,57 @@ fn verify_rows(
 }
 
 impl VerifiedFeeSealedOriginBatch<'_> {
+    /// Rebuild from the verified transaction and certified sources, never a wallet selector.
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn verify_grant_authorizations(
+        &self,
+        runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
+        depths: [u16; 2],
+        signatures: &[ClassicOneTimeSignature<'_>],
+        proofs: &[&[u8]],
+    ) -> Result<()> {
+        ensure!(
+            !proofs.is_empty()
+                && proofs.len() == self.spends().len()
+                && signatures.len() == proofs.len(),
+            "Classic grant authorization count mismatch"
+        );
+        let parent = self.parent();
+        for ((spend, sig), proof) in self.spends().iter().zip(signatures).zip(proofs) {
+            let [ring] = spend.resolved().ring_origins() else {
+                anyhow::bail!("expected one certified grant input")
+            };
+            let [image] = spend.verified().key_images() else {
+                anyhow::bail!("expected one signed key image")
+            };
+            let mut frame = Vec::with_capacity(2478);
+            frame.extend(parent.chain_id.to_be_bytes());
+            frame.extend(parent.genesis_config_commitment);
+            frame.extend(parent.parent_state_root);
+            frame.extend(spend.resolved().origin_statement().commitment());
+            frame.extend(spend.signed_transaction_sha256());
+            frame.extend(spend_key_ref_v1(sig.public_key)?);
+            frame.extend(policy_bytes(self.fee_policy()));
+            frame.extend_from_slice(image);
+            for source in ring {
+                let owner = source
+                    .issuance_account
+                    .context("missing authenticated grant owner")?;
+                ensure!(source.output_ordinal == 0, "wrong grant ordinal");
+                frame.extend(source.transaction_public_key);
+                frame.push(source.output_ordinal);
+                frame.extend(source.public_key);
+                frame.extend(source.commitment);
+                frame.extend(source.encrypted_amount);
+                frame.push(source.view_tag);
+                frame.extend(owner);
+            }
+            frame.extend(sig.approval_digest);
+            runtime.verify_grant_authorization(depths, frame.as_slice().try_into()?, proof)?;
+        }
+        Ok(())
+    }
+
     /// Reconstruct each second signing request from independently replayed
     /// history and verified transaction bytes. No controller or openings cross
     /// the wire. Success is signature validity only, never a voting permit.
@@ -152,7 +203,7 @@ impl LocalSpendReview<'_> {
         h.update(self.epoch.to_be_bytes());
         h.update(spend_key_ref_v1(self.controller)?);
         h.update(spend_key_ref_v1(self.one_time)?);
-        bind_policy(&mut h, self.policy);
+        h.update(policy_bytes(self.policy));
         Ok(h.finalize().into())
     }
 

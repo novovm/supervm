@@ -382,13 +382,21 @@ impl CapturedFeeSealedSpends {
         sources: &[&ReplayedConfidentialArchive<'_>],
         mldsa: &novovm_exec::pq_signature::OwnedMldsaVerifier,
         signatures: &[super::ClassicOneTimeSignature<'_>],
+        runtime: &mut novovm_exec::nov_payment_proof::NovRewardSession,
+        controller_depths: [u16; 2],
+        proofs: &[&[u8]],
     ) -> Result<()> {
         ensure!(
             !signatures.is_empty() && signatures.len() == self.0.hints.len(),
             "invalid Classic signature count"
         );
-        self.review_with_replayed_origins(verifier, policy, history, sources)?
-            .verify_one_time_signatures(mldsa, signatures)
+        ensure!(
+            proofs.len() == signatures.len() && proofs.iter().all(|p| !p.is_empty()),
+            "missing joint authorization"
+        );
+        let batch = self.review_with_replayed_origins(verifier, policy, history, sources)?;
+        batch.verify_one_time_signatures(mldsa, signatures)?;
+        batch.verify_grant_authorizations(runtime, controller_depths, signatures, proofs)
     }
 
     /// Pre-signing review only. This does not check the second signature.

@@ -133,6 +133,32 @@ impl NovRewardSession {
         }
     }
 
+    /// Isolated Classic issuance authorization. Geometry belongs to the
+    /// verifier profile. The proof cannot select a verification key.
+    pub fn verify_grant_authorization(
+        &mut self,
+        depths: [u16; 2],
+        statement: &[u8; 2478],
+        proof: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            depths.iter().all(|d| (1..=256).contains(d))
+                && (1..=super::MAX_TRANSCRIPT).contains(&proof.len()),
+            "invalid Classic grant proof profile or length"
+        );
+        self.call(
+            b"AOAV0001",
+            &[
+                &depths[0].to_be_bytes(),
+                &depths[1].to_be_bytes(),
+                statement,
+                proof,
+            ],
+            None,
+        )?;
+        Ok(())
+    }
+
     pub fn prove_first_recipient(
         owner: &AoemExecFacade,
         raw: &[u8],
