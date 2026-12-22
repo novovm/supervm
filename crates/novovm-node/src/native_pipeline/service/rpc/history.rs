@@ -165,6 +165,20 @@ fn completed_receipt(locator: Locator, block: Option<ArchiveBlock>) -> Result<Va
         "historical receipt archive returned another height"
     );
     for index in 0..block.stored().receipt_bytes().len() {
+        if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+            block.stored().context(),
+        ) {
+            let receipt = block.stored().receipt_bytes()[index].as_slice();
+            ensure!(receipt.len() == 32, "invalid private receipt size");
+            if receipt == locator.hash {
+                return Ok(
+                    json!({"receipt_digest":hex(&locator.hash),"state":"finalized",
+                    "block_height":locator.height,"block_hash":hex(&block.point().block_hash),
+                    "lookup_complete":true,"query_scope":"block","executed":true,"finalized":true}),
+                );
+            }
+            continue;
+        }
         if block.stored().is_registration() {
             continue;
         }

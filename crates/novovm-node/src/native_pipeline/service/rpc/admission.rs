@@ -1094,6 +1094,58 @@ impl RpcLifecycle {
         Ok(())
     }
 
+    fn b2_active(&self) -> bool {
+        cfg!(feature = "iroh-transport")
+            && crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                &self
+                    .node
+                    .business_context(self.node.controller.context().height),
+            )
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    fn offer_b2(&mut self, rows: &[Vec<u8>]) -> Result<[u8; 32]> {
+        let parent = self.node.controller.parent();
+        let position = Position {
+            height: self.node.controller.context().height,
+            parent,
+            round: self.node.controller.round(),
+            source: None,
+        };
+        anyhow::ensure!(
+            self.b2_active()
+                && !self.node.bootstrap_limited()
+                && self.projection_error.is_none()
+                && !self.node.controller.is_recovering()
+                && self.indexed_height == parent.height,
+            "B2 admission unavailable"
+        );
+        anyhow::ensure!(
+            self.node.controller.is_local_leader()? && self.offered != Some(position),
+            "B2 requires current available proposer"
+        );
+        anyhow::ensure!(rows.len() <= self.batch_size, "B2 batch exceeds capacity");
+        let context = self
+            .proposal_context(position)?
+            .context("B2 proposal parent not ready")?;
+        let digest = crate::native_pipeline::consensus::native::check_b2_input(
+            rows,
+            context.chain_id,
+            &context.genesis_config_commitment,
+            Some((parent.height, parent.block_hash, parent.state_root)),
+        )?;
+        // Candidate execution performs independent authorization. No nonce pool or
+        // successful receipt is created for an unverified submission.
+        anyhow::ensure!(
+            self.node.controller.offer(&Arc::new(Message::Body {
+                context,
+                raw_transactions: rows.to_vec()
+            }))?,
+            "B2 candidate not queued"
+        );
+        Ok(digest)
+    }
+
     fn prepare_http_admission(&mut self) -> Result<Option<Work>> {
         let mut tokens: Vec<_> = self.admission.http.keys().copied().collect();
         tokens.sort_by_key(|token| (*token <= self.admission.last_http, *token));
@@ -1134,7 +1186,10 @@ impl RpcLifecycle {
                     );
                     one_hex_param(
                         &request,
-                        if self.supports_application() {
+                        if self.b2_active() {
+                            crate::native_pipeline::persistence::PacketBudget::default()
+                                .max_transaction_bytes
+                        } else if self.supports_application() {
                             8192
                         } else {
                             1024
@@ -1161,6 +1216,16 @@ impl RpcLifecycle {
                             break;
                         }
                         bytes += raw.len();
+                        #[cfg(feature="iroh-transport")]
+                        if self.b2_active() || novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(&raw) {
+                            let reply=match self.offer_b2(std::slice::from_ref(&raw)){
+                                Ok(digest) => json!({"jsonrpc":"2.0","id":id,"result":{"status":"queued_for_verification","receipt_digest":hex(&digest)}}),
+                                Err(err)=>error(id,&err.to_string()),
+                            };
+                            slots.push(ResponseSlot::Ready(reply));
+                            count+=1;
+                            continue;
+                        }
                         let input = application::raw_input(self.supports_application(), raw);
                         let application = matches!(input, AdmissionInput::Application(_));
                         if inputs.first().is_some_and(|first| {
@@ -1247,11 +1312,15 @@ impl RpcLifecycle {
             raw_transactions, ..
         } = message.as_ref()
         {
-            // A peer cannot route proof-bearing input through legacy signature
-            // admission while the private payment program has no proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
                 novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(raw)
             }) {
+                #[cfg(feature = "iroh-transport")]
+                if index == 0 && self.offer_b2(raw_transactions).is_ok() {
+                    self.admission.incoming_origin = None;
+                    self.admission.made_progress = true;
+                    return Ok(None);
+                }
                 self.gossip_rejected = self
                     .gossip_rejected
                     .saturating_add(raw_transactions.len() as u64);

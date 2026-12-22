@@ -1307,6 +1307,9 @@ impl RpcLifecycle {
         // Registration and asset packets can share NUAP's activation profile.
         // Keep their original reader when the typed application view is absent.
         let warm = packet.is_some()
+            && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                &self.node.business_context(head.height),
+            )
             && !application::is_application_context(&self.node.business_context(head.height));
         if !warm && self.archive.is_none() {
             self.archive = Some(ArchiveRead::new(
@@ -1325,6 +1328,16 @@ impl RpcLifecycle {
             Some(block.context("decided block missing during RPC projection")?)
         };
         let point = block.as_ref().map_or(head, |block| block.point());
+        // Private receipt digests live in the verified archive. They carry no
+        // public account nonce and cannot be decoded as public transfers.
+        if block.as_ref().is_some_and(|b| {
+            crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                b.stored().context(),
+            )
+        }) {
+            self.finish_projection(point, false);
+            return Ok(());
+        }
         if let Some(block) = block
             .as_ref()
             .filter(|block| block.stored().is_registration())

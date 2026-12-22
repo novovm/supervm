@@ -77,6 +77,38 @@ pub struct CandidateBodies {
     pub integer_plans: u64,
     pub apfl_rows: u64,
 }
+impl RoundProgress {
+    // The body owner and journal replay both check the exact parent and the
+    // approved boundary before creating a private execution request.
+    pub(super) fn scheduled_request(
+        &self,
+        message: &Message,
+        policy: &DirectNovFeePolicy,
+    ) -> Result<BatchRequest> {
+        #[cfg(feature = "iroh-transport")]
+        if let Message::Body {
+            context,
+            raw_transactions,
+        } = message
+        {
+            if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                context,
+            ) {
+                let schedule = self
+                    .business_schedule
+                    .as_ref()
+                    .context("missing signed B2 schedule")?;
+                ensure!(
+                    schedule.matches(context, self.context(), self.parent()),
+                    "B2 body schedule mismatch"
+                );
+                return schedule.b2_request(context, raw_transactions, policy);
+            }
+        }
+        transport::candidate_request(message, policy)
+    }
+}
+
 impl CandidateBodies {
     pub fn new(
         pipeline: &CandidatePipeline,
@@ -386,7 +418,7 @@ impl CandidateBodies {
         }
         let request = match message.as_ref() {
             Message::Body { .. } => {
-                let mut request = transport::candidate_request(message, &self.policy)?;
+                let mut request = progress.scheduled_request(message, &self.policy)?;
                 if let Some((pipeline, rows)) = admitted {
                     charge = charge
                         .checked_add(request.attach_application_admission(pipeline, rows)?)

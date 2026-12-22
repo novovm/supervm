@@ -42,6 +42,59 @@ use query::{QueryDelivery, QueryInbox};
 
 // Shape-only admission to the client lane. The resident signature/state owners
 // still establish authorization; a client cannot inject body or vote traffic.
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn check_b2_input(
+    rows: &[Vec<u8>],
+    chain: u64,
+    genesis: &[u8; 32],
+    parent: Option<(u64, [u8; 32], [u8; 32])>,
+) -> anyhow::Result<[u8; 32]> {
+    use novovm_protocol::{private_nov::PrivateNovTransactionV1, private_nov_b2 as b2};
+    let Some(first) = rows.first() else {
+        anyhow::bail!("empty B2 body")
+    };
+    let grants = b2::NoteGrant::tagged(first);
+    let mut first_receipt = None;
+    for row in rows {
+        if grants {
+            let grant = b2::NoteGrant::decode(row, chain, genesis).map_err(anyhow::Error::msg)?;
+            if first_receipt.is_none() {
+                first_receipt = Some(
+                    grant
+                        .issuer_message(chain, genesis)
+                        .map_err(anyhow::Error::msg)?,
+                );
+            }
+        } else {
+            let tx = PrivateNovTransactionV1::decode(
+                row,
+                crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes,
+            )?;
+            let payment = &tx.public;
+            anyhow::ensure!(
+                payment.chain_id == chain
+                    && &payment.genesis == genesis
+                    && parent.is_none_or(|anchor| anchor
+                        == (
+                            payment.anchor_height,
+                            payment.anchor_block_hash,
+                            payment.anchor_state_root
+                        )),
+                "B2 domain or parent mismatch"
+            );
+            if first_receipt.is_none() {
+                first_receipt = Some(payment.digest()?);
+            }
+            let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                auth.receipt.len() == b2::PROOF_BYTES,
+                "invalid B2 proof size"
+            );
+        }
+    }
+    first_receipt.ok_or_else(|| anyhow::anyhow!("missing B2 receipt digest"))
+}
+
 fn application_input(message: &transport::Message) -> bool {
     match message {
         transport::Message::ApflTransactions { .. }
@@ -49,11 +102,14 @@ fn application_input(message: &transport::Message) -> bool {
         transport::Message::Transactions {
             raw_transactions, ..
         } => {
-            // The live application owner does not admit private spends until
-            // the certified private payment rules are connected to proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
                 novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(raw)
             }) {
+                #[cfg(feature = "iroh-transport")]
+                if let transport::Message::Transactions { scope, .. } = message {
+                    return check_b2_input(raw_transactions, scope.chain_id, &scope.genesis, None)
+                        .is_ok();
+                }
                 return false;
             }
             if raw_transactions

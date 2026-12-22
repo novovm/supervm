@@ -126,7 +126,7 @@ impl RoundProgress {
                 // rechecks them and re-executes before any signing is resumed.
                 let body = transport::stored_body(&stored, limits)?;
                 let body_id = transport::candidate_body_id(&body, limits)?;
-                let request = transport::candidate_request(&body, policy)?;
+                let request = self.scheduled_request(&body, policy)?;
                 self.recovery_work = Some(Work::Execute {
                     locator,
                     body_id,
