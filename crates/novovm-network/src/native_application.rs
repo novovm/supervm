@@ -97,6 +97,12 @@ pub struct PairedPathRetry {
     delay: Duration,
 }
 impl PairedPathRetry {
+    /// Only a completed, pinned native handshake proves that a path was
+    /// reachable. Neither a STUN response nor a relay pulse resets backoff.
+    pub fn authenticated(&mut self) {
+        self.delay = Duration::ZERO;
+    }
+
     pub fn attempted(&mut self, now: Instant) {
         self.last = Some(now);
         self.delay = self.delay.saturating_mul(2)
@@ -170,6 +176,36 @@ fn carrier_watch_requires_proven_pulse_and_fresh_input_resets_silence() {
 const HEADER: usize = 32;
 const REQUEST: &[u8; 8] = b"NVAPP01Q";
 const CHANGED: &[u8; 8] = b"NVAPP01N";
+// Negotiated UDP-only control. An expiring idle notice must not consume
+// the sequence of a reliable change notification (or a business reply).
+const PULSE: &[u8; 8] = b"NVAPP01P";
+fn accept_idle_sequence(next: &mut u64, arrived: u64) -> bool {
+    if !(*next..u64::MAX).contains(&arrived) {
+        return false;
+    }
+    *next = arrived + 1;
+    true
+}
+
+#[test]
+fn expired_idle_is_skippable_without_replaying_changes_or_resetting_dial_budget() {
+    let mut next = 0;
+    assert!(accept_idle_sequence(&mut next, 0));
+    assert!(accept_idle_sequence(&mut next, 2));
+    assert!(!accept_idle_sequence(&mut next, 1));
+    assert!(!accept_idle_sequence(&mut next, 2));
+    assert!(!accept_idle_sequence(&mut next, u64::MAX));
+    assert_eq!(next, 3);
+    let mut retry = PairedPathRetry::default();
+    let now = Instant::now();
+    for _ in 0..5 { retry.attempted(now); }
+    assert!(!retry.permits(now, now + PULSE_INTERVAL));
+    retry.authenticated();
+    assert!(!retry.permits(now, now));
+    assert!(retry.permits(now, now + PULSE_INTERVAL));
+    retry.attempted(now);
+    assert!(!retry.permits(now, now + PULSE_INTERVAL));
+}
 const RESPONSE: &[u8; 8] = b"NVAPP01S";
 const REJECTED: &[u8; 8] = b"NVAPP01E";
 
@@ -180,6 +216,7 @@ pub struct AuthenticatedApplicationPeerV1 {
     channel_binding: [u8; 32],
     pulse: Arc<std::sync::atomic::AtomicBool>,
     reverse_dial: Arc<std::sync::atomic::AtomicBool>,
+    separate_pulses: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
     recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
 
@@ -268,6 +305,11 @@ impl AuthenticatedApplicationPeerV1 {
     /// Opt in only after the authenticated subscription negotiated reverse dialing.
     pub fn enable_reverse_dial(&self) {
         self.reverse_dial.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn enable_separate_udp_pulses(&self) {
+        if self.source.is_some() {
+            self.separate_pulses.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     pub fn enable_idle_pulse(&self) {
         self.pulse.store(true, std::sync::atomic::Ordering::Release);
@@ -390,6 +432,7 @@ struct Binding {
     session: [u8; 16],
     last_notice: Instant,
     reverse_sequence: u64,
+    pulse_sequence: u64,
     last_reverse: Option<Instant>,
     reverse_attempted: bool,
     change_sequence: u64,
@@ -426,6 +469,7 @@ impl Binding {
                 channel_binding: binding.finalize().into(),
                 pulse: Arc::default(),
                 reverse_dial: Arc::default(),
+                separate_pulses: Arc::default(),
                 changes: Arc::default(),
                 recovery: Arc::default(),
                 source: match link.peer_route(peer)? {
@@ -437,6 +481,7 @@ impl Binding {
             session,
             last_notice: Instant::now(),
             reverse_sequence: 0,
+            pulse_sequence: 0,
             last_reverse: None,
             reverse_attempted: false,
             change_sequence: 0,
@@ -602,21 +647,20 @@ impl NativeApplicationDispatcherV1 {
             if bits == 0 {
                 continue;
             }
-            let notice = encode(
-                CHANGED,
-                binding.session,
-                binding.change_sequence,
-                &[bits],
-                self.route.domain,
-            )?;
-            if link.try_send_until(index, self.route.stream, &notice, now, now + DEADLINE)? {
+            let idle = pulse_enabled && bits == IDLE_PULSE
+                && binding.peer.separate_pulses.load(std::sync::atomic::Ordering::Acquire);
+            let (kind, sequence, ttl) = if idle {
+                (PULSE, &mut binding.pulse_sequence, PULSE_INTERVAL)
+            } else {
+                (CHANGED, &mut binding.change_sequence, DEADLINE)
+            };
+            let notice = encode(kind, binding.session, *sequence, &[bits], self.route.domain)?;
+            if link.try_send_until(index, self.route.stream, &notice, now, now + ttl)? {
                 binding.last_notice = now;
-                binding.change_sequence = binding
-                    .change_sequence
-                    .checked_add(1)
+                *sequence = sequence.checked_add(1)
                     .context("change sequence exhausted")?;
                 progress = true;
-            } else {
+            } else if !idle {
                 binding.peer.notify_change(bits);
             }
         }
@@ -664,11 +708,10 @@ impl NativeApplicationDispatcherV1 {
             let sequence = u64::from_le_bytes(sequence);
             if binding.peer.authenticated_udp_source().is_some()
                 && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
-                && (binding.reverse_sequence..u64::MAX).contains(&sequence)
                 && decode(body, binding.session, sequence)
                     .is_ok_and(|(kind, data)| &kind == CHANGED && data == [IDLE_PULSE])
+                && accept_idle_sequence(&mut binding.reverse_sequence, sequence)
             {
-                binding.reverse_sequence = sequence + 1;
                 binding.last_reverse = Some(now);
                 binding.reverse_attempted = false;
                 if now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
@@ -823,7 +866,7 @@ impl NativeApplicationClientV1 {
             "native trial requires an idle negotiated subscription");
         Ok(NativePulseTrial {
             session: self.binding.session,
-            notice: self.binding.change_sequence,
+            notice: self.binding.change_sequence.saturating_add(self.binding.pulse_sequence),
             pending: None,
             acknowledged: false,
             previous: None,
@@ -837,7 +880,8 @@ impl NativeApplicationClientV1 {
         report: &NativeLinkPoll, now: Instant) -> Result<bool> {
         ensure!(self.pending.is_none() && self.authenticated_peer()?.session_id() == trial.session
             && link.application_session_id(self.peer) == Some(trial.session), "native trial retired");
-        if trial.observe(report, self.binding.change_sequence, now) {
+        let notices = self.binding.change_sequence.saturating_add(self.binding.pulse_sequence);
+        if trial.observe(report, notices, now) {
             return Ok(true);
         }
         if trial.pending.is_none() {
@@ -942,6 +986,23 @@ impl NativeApplicationClientV1 {
         let Some(body) = link.poll_complete(self.stream, now, 32)? else {
             return Ok(None);
         };
+        if self.binding.peer.separate_pulses.load(std::sync::atomic::Ordering::Acquire)
+            && body.chunks.iter().flatten().take(8).copied().eq(PULSE.iter().copied()) {
+            ensure!(body.peer == self.binding.peer.id
+                && link.application_session_id(self.peer) == Some(self.binding.session),
+                "pulse peer mismatch");
+            let mut seq = [0; 8];
+            for (byte, value) in seq.iter_mut().zip(body.chunks.iter().flatten().skip(24)) {
+                *byte = *value;
+            }
+            let seq = u64::from_le_bytes(seq);
+            let (kind, payload) = decode(body, self.binding.session, seq)?;
+            ensure!(&kind == PULSE && payload == [IDLE_PULSE], "invalid idle pulse");
+            if accept_idle_sequence(&mut self.binding.pulse_sequence, seq) {
+                self.binding.peer.notify_change(IDLE_PULSE);
+            }
+            return Ok(None);
+        }
         if !body
             .chunks
             .iter()

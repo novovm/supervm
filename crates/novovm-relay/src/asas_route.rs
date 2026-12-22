@@ -273,6 +273,8 @@ impl RouteDriverV1 {
             }
             let reverse = initial && work.peer.authenticated_udp_source().is_some()
                 && input.as_object_mut().and_then(|v| v.remove("nativeReverseDial")) == Some(1.into());
+            let split_pulse = reverse && input.as_object_mut()
+                .and_then(|v| v.remove("separateUdpPulses")) == Some(1.into());
             let locator = initial || operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -379,6 +381,9 @@ impl RouteDriverV1 {
                             work.peer.enable_idle_pulse();
                             if reverse && self.login.is_some() {
                                 work.peer.enable_reverse_dial();
+                                if split_pulse {
+                                    work.peer.enable_separate_udp_pulses();
+                                }
                             }
                             if work.peer.authenticated_udp_source().is_some() && self.login.is_some() {
                                 let mut matching = subscriptions.values().filter(|(principal, peer, opted)| {
