@@ -182,11 +182,13 @@ impl Sender {
         let seen = expiry.to_be_bytes()[0];
         let holes = rotated.clone().filter(|&i| seen & (1 << i) == 0);
         let index = if self.first_part % 2 == 1 && seen != 0 {
-            holes.cycle().take(count).nth(self.next_part)
+            holes.clone().cycle().take(count).nth(self.next_part)
         } else {
             None
         }
-        .or_else(|| rotated.into_iter().nth(self.next_part))
+        // Even a full sweep should start with the reported holes. The mask
+        // is only a hint: retain every other slot once, in rotated order.
+        .or_else(|| holes.chain(rotated.filter(|&i| seen & (1 << i) != 0)).nth(self.next_part))
         .context("invalid handshake send slot")?;
         out.push(index as u8);
         let start = index * CHUNK;

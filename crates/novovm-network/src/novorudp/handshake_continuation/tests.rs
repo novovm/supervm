@@ -485,6 +485,31 @@ fn selective_repair_preserves_late_parts_deadline_and_completion() -> Result<()>
 }
 
 #[test]
+fn full_repair_sends_hole_first_without_trusting_mask() -> Result<()> {
+    let now = Instant::now();
+    let source = "127.0.0.1:1000".parse()?;
+    let bytes = vec![8; MAX_TRANSCRIPT_BYTES];
+    let mut receiver = Receiver::new(now);
+    let mut sender = Sender::new(&bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let first = parts(&mut sender, &bytes)?;
+    for packet in &first[1..] {
+        receiver.receive(source, packet, now)?;
+    }
+    // Lose the entire selective repair, then exercise the full sweep.
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let _ = parts(&mut sender, &bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let full = parts(&mut sender, &bytes)?;
+    assert_eq!(full[0][HEADER], 0);
+    let mut indices: Vec<_> = full.iter().map(|p| p[HEADER]).collect();
+    indices.sort_unstable();
+    assert_eq!(indices, (0..first.len() as u8).collect::<Vec<_>>());
+    assert!(matches!(receiver.receive(source, &full[0], now)?, Received::Complete(actual) if actual == bytes));
+    Ok(())
+}
+
+#[test]
 fn paced_first_flight_repairs_missing_tail_first() -> Result<()> {
     let now = Instant::now();
     let retry = Duration::from_millis(500);
