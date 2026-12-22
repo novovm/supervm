@@ -70,6 +70,27 @@ fn approval_version(manifest: &UcaGenesisManifestV2) -> u32 {
 }
 
 fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
+    // Both paths reconstruct the full private issuance on the native verifier.
+    if matches!(
+        command,
+        NativeGenesisCommand::VerifyApprovals(_) | NativeGenesisCommand::Initialize(_)
+    ) {
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("h0-verification".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn_scoped(scope, || inspect_inner(command))
+                .map_err(|e| CtlError::IntegrationFailed(format!("H0 verification worker: {e}")))?
+                .join()
+                .map_err(|_| {
+                    CtlError::IntegrationFailed("H0 verification worker panicked".into())
+                })?
+        });
+    }
+    inspect_inner(command)
+}
+
+fn inspect_inner(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
     let input = match command {
         NativeGenesisCommand::ProtocolCommitment => {
             return Ok(Review {
