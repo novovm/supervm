@@ -414,6 +414,37 @@ fn completed_cookie_tail_cannot_block_new_flight_or_repeat_verification() -> Res
 }
 
 #[test]
+fn overlapping_challenges_reassemble_without_renewing_the_flight() -> Result<()> {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(300);
+    let source = "127.0.0.1:1000".parse()?;
+    let bytes = vec![9; MAX_TRANSCRIPT_BYTES];
+    let mut receiver = Receiver::new(now);
+    let mut sender = Sender::new(&bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let first = parts(&mut sender, &bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, later)?;
+    let second = parts(&mut sender, &bytes)?;
+    receiver.receive(source, &first[0], later)?;
+    let key = (source, sender.commitment.transfer);
+    let until = receiver.pending[&key].deadline;
+    let mut completed = 0;
+    for part in &second {
+        if let Received::Complete(actual) = receiver.receive(source, part, later)? {
+            assert_eq!(actual, bytes);
+            completed += 1;
+        } else if let Some(assembly) = receiver.pending.get(&key) {
+            assert_eq!(assembly.deadline, until);
+        }
+    }
+    assert_eq!(completed, 1);
+    assert!(matches!(receiver.receive(source, &second[0], now + LIFETIME)?, Received::Pending));
+    assert!(receiver.pending.is_empty());
+    assert!(receiver.receive(source, &second[0], later + LIFETIME).is_err());
+    Ok(())
+}
+
+#[test]
 fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
     let now = Instant::now();
     let source = "127.0.0.1:1000".parse()?;

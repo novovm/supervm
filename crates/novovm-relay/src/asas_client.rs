@@ -2589,6 +2589,10 @@ impl<'a> ClientOwnerV1<'a> {
                                         drop(direct);
                                         if route.paired_lane && matches!(qualified, Ok(false)) {
                                             route.address = None;
+                                            // Both the peer and the subscription were authenticated.
+                                            // Count the elapsed probation as pacing. A rejection
+                                            // never enters this branch.
+                                            paired_wake = true;
                                             immediate = true;
                                             continue;
                                         }
@@ -2956,7 +2960,12 @@ impl<'a> ClientOwnerV1<'a> {
                     }
                     let old = std::mem::replace(self, spare);
                     let worker = subscribed_worker.clone().context("missing subscription")?;
-                    promote.set(probe(Some(route), wake, Some((old, !io_failed, worker)), self.continuation_source()));
+                    // The standby round trip above already drained the old socket
+                    // on mutual silence. A late authenticated packet would have
+                    // kept it active. Do not spend another full pulse deadline
+                    // qualifying a tuple that both peers just confirmed silent.
+                    let retry_existing = !io_failed && !corroborated && !confirm_pair;
+                    promote.set(probe(Some(route), wake, Some((old, retry_existing, worker)), self.continuation_source()));
                     probing = true;
                     changes |= 3;
                     eprintln!("ASAS B transport resumed: authenticated-carrier");

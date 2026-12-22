@@ -238,6 +238,7 @@ impl Sender {
 struct Assembly {
     commitment: Commitment,
     expiry: u64,
+    replay_until: u64,
     deadline: Instant,
     bytes: Vec<u8>,
     seen: u8,
@@ -390,11 +391,15 @@ impl Receiver {
                 }) {
                     return Ok(Received::Pending);
                 }
-                if let Some(old) = self.pending.get(&flight) {
+                if let Some(old) = self.pending.get_mut(&flight) {
                     ensure!(
-                        old.commitment == packet.commitment && old.expiry == deadline_ticks,
+                        old.commitment == packet.commitment,
                         crate::novorudp::diagnostics::HandshakeFailure::FlightConflict
                     );
+                    // Two Init packets can arrive before the first Part. Both
+                    // cookies are independently MAC checked above. Only the
+                    // tombstone covers both; never extend the active assembly.
+                    old.replay_until = old.replay_until.max(deadline_ticks);
                 } else {
                     let source_pending = self
                         .pending
@@ -452,6 +457,7 @@ impl Receiver {
                             bytes: vec![0; usize::from(packet.commitment.length)],
                             commitment: packet.commitment.clone(),
                             expiry: deadline_ticks,
+                            replay_until: deadline_ticks,
                             deadline,
                             seen: 0,
                         },
@@ -475,7 +481,7 @@ impl Receiver {
                 }
                 let complete = self.pending.remove(&flight).expect("complete assembly");
                 self.completed
-                    .push((source, complete.commitment.clone(), complete.expiry));
+                    .push((source, complete.commitment.clone(), complete.replay_until));
                 ensure!(
                     <[u8; 32]>::from(Sha256::digest(&complete.bytes)) == complete.commitment.digest,
                     "handshake continuation digest mismatch"

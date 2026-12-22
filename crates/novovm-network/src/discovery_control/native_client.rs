@@ -1503,7 +1503,15 @@ impl NativeLocatorDiscoveryV1 {
         let (offer, stream, observer, pending) = loop {
             scope.check_authority()?;
             ensure!(std::time::Instant::now() < deadline, "paired selection expired");
-            let lane = scope.connect(&peer).await?;
+            // Share one retry across dial and read. A refused peer, a local
+            // capacity error or an invalid offer must not start another dial.
+            let lane = match scope.connect(&peer).await {
+                Err(e) if !retried && e.is::<crate::iroh_transport::IrohConnectUnavailableV1>() => {
+                    retried = true;
+                    continue;
+                }
+                result => result?,
+            };
             let observer = lane.path_observer();
             let mut stream = lane.into();
             let pending = crate::bound_session::peer_time::paired_selection(deadline)?;

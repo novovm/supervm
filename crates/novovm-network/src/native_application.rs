@@ -112,18 +112,26 @@ pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 pub struct PairedPathRetry {
     last: Option<Instant>,
     delay: Duration,
+    paced_repair: bool,
 }
 impl PairedPathRetry {
     /// Only a completed, pinned native handshake proves that a path was
     /// reachable. Neither a STUN response nor a relay pulse resets backoff.
     pub fn authenticated(&mut self) {
         self.delay = Duration::ZERO;
+        self.paced_repair = false;
     }
 
     pub fn attempted(&mut self, now: Instant) {
         self.last = Some(now);
-        self.delay = self.delay.saturating_mul(2)
-            .clamp(PULSE_INTERVAL * 2, PULSE_INTERVAL * 16);
+        // A full challenged flight has already occupied a repair interval.
+        // Don't charge the next short NAT miss the accumulated penalty of
+        // every earlier flight. Consecutive silent misses still back off.
+        self.delay = if std::mem::take(&mut self.paced_repair) {
+            PULSE_INTERVAL * 2
+        } else {
+            self.delay.saturating_mul(2).clamp(PULSE_INTERVAL * 2, PULSE_INTERVAL * 16)
+        };
     }
 
     pub fn permits(&self, failed_at: Instant, pulse: Instant) -> bool {
@@ -135,10 +143,11 @@ impl PairedPathRetry {
     /// occupied the only repair slot. Count that time as pacing for the
     /// next exchange, without resetting exponential backoff for short misses.
     /// The owner must classify the failure as transport-only before calling.
-    pub fn permits_after_flight(&self, failed_at: Instant, pulse: Instant, budget: Duration) -> bool {
-        self.permits(failed_at, pulse) || (pulse > failed_at
+    pub fn permits_after_flight(&mut self, failed_at: Instant, pulse: Instant, budget: Duration) -> bool {
+        self.paced_repair = pulse > failed_at
             && self.last.is_some_and(|at| failed_at.saturating_duration_since(at)
-                >= budget.max(PULSE_INTERVAL * 2)))
+                >= budget.max(PULSE_INTERVAL * 2));
+        self.paced_repair || self.permits(failed_at, pulse)
     }
 }
 
@@ -164,6 +173,12 @@ fn paired_repair_consumes_only_a_fresh_live_pulse_after_backoff() {
     assert!(!retry.permits_after_flight(end - PULSE_INTERVAL, end, budget));
     assert!(retry.permits_after_flight(end, end + PULSE_INTERVAL, budget));
     assert!(!retry.permits(end, end + PULSE_INTERVAL));
+    let repair = end + PULSE_INTERVAL;
+    retry.attempted(repair);
+    assert!(!retry.permits(repair, repair + PULSE_INTERVAL));
+    assert!(retry.permits(repair, repair + PULSE_INTERVAL * 2));
+    retry.attempted(repair + PULSE_INTERVAL * 2);
+    assert!(!retry.permits(repair, repair + PULSE_INTERVAL * 4));
 }
 
 /// Only arm after a negotiated, authenticated pulse. Do not infer loss
