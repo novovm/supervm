@@ -973,6 +973,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
     let probe_config = config.clone();
     let probe_key = identity.clone();
+    let mut cached_flight = RecoveryFlight::default();
+    let paired_ready_signal = cached_flight.changed.clone();
     let mut probe = Box::pin(async move {
         let mut retry = Some(retry_tx);
         use novovm_network::{adaptive::*, policy::{Policy, RouteGate}};
@@ -992,7 +994,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                 probe_key.clone(),
                 addr,
                 CACHED_OFFER_WINDOW.min(attempt.remaining),
-                None,
+                race_stale.then_some(&mut cached_flight),
                 false,
                 &mut retry,
             )
@@ -1000,6 +1002,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             match result {
                 Ok(client) => return Ok((client, addr)),
                 Err(error) if error.is::<NativePathUnavailable>() => {
+                    if cached_flight.changed.load(std::sync::atomic::Ordering::Acquire) { break; }
                     if Instant::now() >= attempt.deadline { break; }
                     planner.finish(&mut history, &gate, attempt.token, Feedback::TransportFailure, Instant::now())?;
                 }
@@ -1191,8 +1194,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 biased;
                                 result = &mut probe => (result, None),
                                 record = &mut lookup => {
-                                    // Retain the original bounded offer window and
-                                    // finish any challenge on the original socket.
+                                    // Only a fresh, signed invitation on the paired
+                                    // stream can end a silent stale-address flight.
+                                    // The UDP owner still finishes a challenge and
+                                    // propagates a rejection before any login.
+                                    if race_stale && matches!(&record, Ok((_, Some(_)))) {
+                                        paired_ready_signal.store(true, std::sync::atomic::Ordering::Release);
+                                    }
                                     (probe.await, Some(record))
                                 }
                             };

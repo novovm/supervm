@@ -955,6 +955,7 @@ async fn serve_link_with_application(
         link.set_diagnostics_v1(d);
     }
     let mut servers = BTreeMap::<usize, NativeMailboxServer>::new();
+    let mut application_faulted = false;
     let mut jobs = BTreeMap::<u64, Job>::new();
     let mut active: FuturesUnordered<LocalBoxFuture<'_, WorkResult>> = FuturesUnordered::new();
     let mut pending = Vec::<Pending>::new();
@@ -1059,6 +1060,13 @@ async fn serve_link_with_application(
         // Retire application bindings BEFORE accepting completed new-session
         // objects. An old committed operation has an unknown remote outcome;
         // cancellation must never undo its persistent custody obligation.
+        // A confirmed replacement already invalidated the old generation in
+        // NativeObjectLink. Do not discard the listener's dispatcher permanently
+        // because one generation failed. Keep its sequence/claim tables intact.
+        if !report.session_changes.is_empty() && application_faulted {
+            application_faulted = false;
+            crate::native_application::timing::record("application", format_args!("new-session-rearm"));
+        }
         for changed in report.session_changes {
             servers.remove(&changed.peer);
             for job in jobs.values().filter(|job| job.peer == changed.peer) {
@@ -1074,7 +1082,7 @@ async fn serve_link_with_application(
         // No-progress/pacing/blocked writes still use the bounded wait below.
         let mut progress =
             report.data_sent > 0 || report.feedback_sent > 0 || report.handshakes_sent > 0;
-        if let Some(route) = &mut application {
+        if let Some(route) = application.as_mut().filter(|_| !application_faulted) {
             match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
                 grant
                     .map_or(Ok(()), |grant| grant.charge_at(1, now))
@@ -1084,9 +1092,18 @@ async fn serve_link_with_application(
                 Err(error) if error.is::<PrivateApplicationAdmissionDenied>() => {
                     return Err(error);
                 }
-                // Application failure is isolated; the original mailbox and
-                // authenticated node transport keep their own lifecycle.
-                Err(_) => application = None,
+                // Never retry failed work or reset a sequence on the current
+                // session. A dedicated carrier has no replacement UDP peers.
+                Err(error) => {
+                    let phase = error.downcast_ref::<crate::native_application::DispatchStep>()
+                        .map_or("dispatch", |step| step.0);
+                    crate::native_application::timing::record("application", format_args!("fault {phase}"));
+                    if matches!(admission, Admission::Udp { .. }) {
+                        application_faulted = true;
+                    } else {
+                        application = None;
+                    }
+                }
             }
         }
         let mut index = 0;
@@ -1311,7 +1328,7 @@ async fn serve_link_with_application(
             continue;
         }
         let maintenance =
-            if outbound == 0 && !application.as_ref().is_some_and(|route| route.busy()) {
+            if outbound == 0 && (application_faulted || !application.as_ref().is_some_and(|route| route.busy())) {
                 Duration::from_millis(200)
             } else {
                 Duration::from_millis(10)

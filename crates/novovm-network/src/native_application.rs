@@ -25,6 +25,10 @@ use std::{
 
 pub mod timing;
 
+#[derive(Debug, thiserror::Error)]
+#[error("native application {0}")]
+pub(crate) struct DispatchStep(pub(crate) &'static str);
+
 /// Lossless compact representation for the fixed-width fields of a V1
 /// device challenge. Never substitute locally cached selector/session data.
 pub fn compact_login_challenge(mut value: serde_json::Value) -> Result<serde_json::Value> {
@@ -555,6 +559,7 @@ pub struct NativeApplicationDispatcherV1 {
     closes_route: bool,
     bindings: BTreeMap<usize, Binding>,
     jobs: Vec<Job>,
+    admission_blocked: bool,
 }
 impl Drop for NativeApplicationDispatcherV1 {
     fn drop(&mut self) {
@@ -570,6 +575,7 @@ impl NativeApplicationDispatcherV1 {
             closes_route: true,
             bindings: BTreeMap::new(),
             jobs: Vec::new(),
+            admission_blocked: false,
         }
     }
     pub(crate) fn borrowed(route: NativeApplicationRouteV1) -> Self {
@@ -643,8 +649,12 @@ impl NativeApplicationDispatcherV1 {
                 }
             }
             if let Some(reply) = &job.reply {
-                if link.try_send_until(job.peer, self.route.stream, reply, now, job.deadline)? {
+                if link.try_send_until(job.peer, self.route.stream, reply, now, job.deadline)
+                    .context(DispatchStep("reply"))? {
                     if let Some(binding) = self.bindings.get_mut(&job.peer) {
+                        if job.sequence == 0 && binding.peer.authenticated_udp_source().is_some() {
+                            timing::record("application", format_args!("udp-first-reply-queued bytes={}", reply.byte_len()));
+                        }
                         binding.busy = false;
                     }
                     self.jobs.swap_remove(index);
@@ -705,7 +715,8 @@ impl NativeApplicationDispatcherV1 {
                 (CHANGED, &mut binding.change_sequence, DEADLINE)
             };
             let notice = encode(kind, binding.session, *sequence, &[bits], self.route.domain)?;
-            if link.try_send_until(index, self.route.stream, &notice, now, now + ttl)? {
+            if link.try_send_until(index, self.route.stream, &notice, now, now + ttl)
+                .context(DispatchStep("notice"))? {
                 binding.last_notice = now;
                 *sequence = sequence.checked_add(1)
                     .context("change sequence exhausted")?;
@@ -717,14 +728,29 @@ impl NativeApplicationDispatcherV1 {
         if self.jobs.len() >= MAX_JOBS {
             return Ok(progress);
         }
-        if link.pending_messages(self.route.stream)? == 0 {
+        let pending = link.pending_messages(self.route.stream)?;
+        if pending == 0 {
+            self.admission_blocked = false;
             return Ok(progress);
         }
         let permit = controller.map(|c| c.try_acquire_ready_work(MAX_WIRE_BYTES * 2));
         if permit.as_ref().is_some_and(Option::is_none) {
+            if !self.admission_blocked {
+                timing::record("application", format_args!("work-backpressure"));
+                self.admission_blocked = true;
+            }
             return Ok(progress);
         }
-        let (body, hashing) = link.poll_complete_with_progress(self.route.stream, now, 32)?;
+        self.admission_blocked = false;
+        let (body, hashing) = match link.poll_complete_with_progress(self.route.stream, now, 32) {
+            // The reassembler removes a failed object before reporting a bad
+            // digest. No handler, ACK of completion or sequence advance for it.
+            Err(_) if link.pending_messages(self.route.stream)? < pending => {
+                timing::record("application", format_args!("discarded-invalid-object"));
+                return Ok(true);
+            }
+            result => result.context(DispatchStep("reassembly"))?,
+        };
         progress |= hashing;
         let Some(body) = body else {
             return Ok(progress);
@@ -734,13 +760,17 @@ impl NativeApplicationDispatcherV1 {
             .find(|&p| link.peer_id(p).is_ok_and(|id| id == body.peer))
             .context("unknown application peer")?;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.bindings.entry(peer) {
-            entry.insert(Binding::attach(
+            let binding = Binding::attach(
                 link,
                 peer,
                 self.route.stream,
                 self.route.domain,
                 NativeApplicationRole::Service,
-            )?);
+            ).context(DispatchStep("attach"))?;
+            if binding.peer.authenticated_udp_source().is_some() {
+                timing::record("application", format_args!("udp-session-attached"));
+            }
+            entry.insert(binding);
         }
         let binding = self
             .bindings
@@ -777,6 +807,7 @@ impl NativeApplicationDispatcherV1 {
             return Ok(true);
         }
         let Ok((kind, payload)) = decode(body, binding.session, binding.next) else {
+            timing::record("application", format_args!("session-or-sequence-rejected"));
             binding.busy = true;
             return Ok(true);
         };

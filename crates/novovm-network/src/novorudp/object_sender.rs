@@ -80,6 +80,7 @@ pub struct NativeObjectSender {
     last_missing: Option<u64>,
     retry_pending: bool,
     next_send: Instant,
+    stagger_application_copies: bool,
     deferred_batch_sent: usize,
     feedback_deadline: Instant,
     // Already written repairs keep their original feedback wait even while
@@ -181,6 +182,7 @@ impl NativeObjectSender {
             last_missing: None,
             retry_pending: false,
             next_send: now,
+            stagger_application_copies: false,
             deferred_batch_sent: 0,
             feedback_deadline: now,
             repair_feedback_deadline: None,
@@ -211,6 +213,9 @@ impl NativeObjectSender {
     }
     pub(crate) fn traffic(&self) -> Option<diagnostics::NativeObjectTraffic> {
         self.traffic
+    }
+    pub(super) fn stagger_application_copies(&mut self) {
+        self.stagger_application_copies = self.body.frame_count() == 1;
     }
     pub(super) fn pace_initial_udp(&mut self) {
         self.flight = Some(InitialFlight::default());
@@ -906,6 +911,11 @@ impl NativeObjectSender {
                                 progress.initial_complete = progress.last_initial;
                             }
                         }
+                    } else if self.stagger_application_copies && !session.is_bound_reliable_carrier() {
+                        // Do not spend both copies of a control object in the
+                        // same loss burst. An authenticated DONE may cancel
+                        // the redundant copy before the next paced write.
+                        break;
                     }
                 }
                 PendingCursor::Repair {
@@ -997,6 +1007,10 @@ impl NativeObjectSender {
                 now
             };
             self.feedback_deadline = self.feedback_due(now);
+            if self.stagger_application_copies && self.copy != 0 && !session.is_bound_reliable_carrier() {
+                let gap = self.feedback_deadline.saturating_duration_since(now) / 8;
+                self.next_send = self.next_send.max(now + gap);
+            }
             // Zero missing still requires DONE. After each actual UDP probe,
             // space retries by one more feedback interval. Keep another
             // opportunity before expiry whenever the original wait allows.

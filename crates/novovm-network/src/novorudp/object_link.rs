@@ -948,6 +948,15 @@ impl NativeObjectLink {
         )?;
         sender.ack_trace = self.ack_trace.as_ref().map(|t| (peer, Arc::clone(t)));
         if !self.endpoint.peer_uses_reliable_carrier(peer)
+            && body.frame_count() == 1
+            && logical_session.is_some_and(|id| {
+                [NativeApplicationRole::Client, NativeApplicationRole::Service].iter().any(|&role|
+                    self.application_owners.get(&(peer, stream, role)) == Some(&id))
+            })
+        {
+            sender.stagger_application_copies();
+        }
+        if !self.endpoint.peer_uses_reliable_carrier(peer)
             && body.frame_count() as u64 > OBJECT_WINDOW
         {
             sender.pace_initial_udp();

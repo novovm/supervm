@@ -136,6 +136,67 @@ async fn receive(
     .await?
 }
 #[tokio::test]
+async fn new_authenticated_port_can_dispatch_after_a_retired_unanswered_request() -> Result<()> {
+    let service = crate::test_identity::key(121);
+    let user = crate::test_identity::key(122);
+    let budget = || NativeHandshakeBudget {
+        lifetime: Duration::from_secs(5),
+        retry: Duration::from_millis(10),
+    };
+    let link = |endpoint| NativeObjectLink::new(
+        endpoint, vec![lane(STREAM, DOMAIN, MAX_WIRE_BYTES * 2)?],
+        NativeSendPolicy {
+            window: NovoRudpWindowConfig::default(),
+            pacing: NovoRudpPacingProfile::default(),
+            ttl: DEADLINE,
+        },
+    );
+    let mut endpoint = NativeEndpoint::listen_clients(
+        UdpSocket::bind("127.0.0.1:0")?, service.clone(), 1, vec![STREAM], budget(),
+    )?;
+    endpoint.enable_client_reconnect_v1()?;
+    let remote = NativePeer { key: service.public_key().to_vec(), address: endpoint.local_addr()? };
+    let mut server = link(endpoint)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut route = dispatcher(peer_id_from_mldsa65_public_key_v1(user.public_key()), calls.clone());
+    let mut previous: Option<(NativeObjectLink, AuthenticatedApplicationPeerV1)> = None;
+    for turn in 0..3 {
+        let start = Instant::now();
+        let mut client = link(NativeEndpoint::connect_client(
+            UdpSocket::bind("127.0.0.1:0")?, user.clone(), remote.clone(), budget(), 1000, start,
+        )?)?;
+        while client.session_id(0).is_none() {
+            ensure!(start.elapsed() < Duration::from_secs(5), "handshake timeout");
+            let now = Instant::now();
+            let _ = client.poll(1000, now, 64)?;
+            let _ = server.poll(1000, now, 64)?;
+            route.poll(&mut server, now, None)?;
+        }
+        let mut request = NativeApplicationClientV1::attach(&mut client, 0, STREAM, DOMAIN)?;
+        request.begin(&[turn; 137], Instant::now())?;
+        if turn == 0 {
+            // Retain the old socket but never consume its response or ACK it.
+            while calls.load(Ordering::SeqCst) == 0 {
+                ensure!(start.elapsed() < Duration::from_secs(5), "no initial dispatch");
+                let now = Instant::now();
+                let _ = client.poll(1000, now, 64)?;
+                request.progress(&mut client, now)?;
+                let _ = server.poll(1000, now, 64)?;
+                route.poll(&mut server, now, None)?;
+            }
+        } else {
+            assert_eq!(receive(&mut server, &mut client, &mut route, &mut request).await?, [turn; 137]);
+        }
+        if let Some((_, old)) = previous.take() {
+            assert!(!old.is_current());
+        }
+        previous = Some((client, route.bindings[&0].peer.clone()));
+        assert_eq!(calls.load(Ordering::SeqCst), turn as usize + 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn candidate_requires_delivered_reverse_pulses_and_fresh_forward_notices() -> Result<()> {
     let (mut server, mut link) = pair()?;
     let calls = Arc::new(AtomicUsize::new(0));
