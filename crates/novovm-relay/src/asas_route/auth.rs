@@ -4,6 +4,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use novovm_network::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use novovm_asas_plugin::UcaAuthorityConfigV1;
 use novovm_network::product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity};
+// Leave the network's clock margin inside the one-use challenge window.
+// A faster return path must not depend on transit delay to make the signed
+// expiry plausible. Neither the client skew bound nor a pending proof grows.
+const LOGIN_WINDOW_MS: u64 = 30_000 - novovm_network::product_overlay::PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1;
 use novovm_protocol::{
     asas_login::{application_id, LoginChallengeV1, LoginProofV1, CONTEXT},
     native_query::{ApplicationGrantViewV1, UcaIdentityIdV1},
@@ -410,7 +414,7 @@ impl LoginGate {
                 session: peer.session_id(),
                 nonce: rand::random(),
                 expires_at_ms: novovm_network::product_rendezvous_daemon::now_ms()?
-                    .checked_add(30_000)
+                    .checked_add(LOGIN_WINDOW_MS)
                     .context("login clock")?,
             };
             self.pending.insert(
@@ -420,7 +424,7 @@ impl LoginGate {
                     challenge: challenge.clone(),
                     number: begin.uca_number,
                     peer: peer.clone(),
-                    until: Instant::now() + Duration::from_secs(30),
+                    until: Instant::now() + Duration::from_millis(LOGIN_WINDOW_MS),
                 },
             );
             return Ok(Some(serde_json::to_value(challenge)?));

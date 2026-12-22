@@ -153,6 +153,10 @@ async fn begin(
         .await?
         .context("challenge missing")?;
     let challenge: LoginChallengeV1 = serde_json::from_value(response)?;
+    let now = novovm_network::product_rendezvous_daemon::now_ms()?;
+    let skew = novovm_network::product_overlay::PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1;
+    assert!(challenge.expires_at_ms > now);
+    assert!(challenge.expires_at_ms <= now + 30_000 - skew);
     let signature = b.sign(
         &challenge.signing_bytes().map_err(anyhow::Error::msg)?,
         CONTEXT,
