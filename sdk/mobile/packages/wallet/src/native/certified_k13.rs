@@ -258,6 +258,7 @@ pub fn sign_note_grant(
     .map_err(anyhow::Error::msg)?;
     let message = b2::grant_value(intent, &key);
     let (rules, activation) = prepared.profile;
+    ensure!(rules.requires_b2_grant(), "B2 delegation not activated");
     resolver.verify_private_spend_profile(&prepared.public, rules, activation)?;
     let signature = authorize(controller, b2::APPROVAL_CONTEXT, &message)?;
     verifier.verify(controller, &message, b2::APPROVAL_CONTEXT, &signature)?;
@@ -292,6 +293,39 @@ pub fn export_prepared(
         &[u8],
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
+    export_with_delegation(
+        resolver,
+        sessions,
+        verifier,
+        prepared,
+        controller_public_key,
+        one_time_public_key,
+        authorize,
+        sign,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_delegation(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    verifier: &MldsaRuntime,
+    prepared: PreparedOfflinePayment<'_>,
+    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    one_time_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    authorize: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+    grant_salt: Option<&[u8; 32]>,
+) -> Result<Vec<u8>> {
     let PreparedOfflinePayment {
         public,
         profile: (rules, activation),
@@ -302,8 +336,23 @@ pub fn export_prepared(
     } = prepared;
     let payment = witness.payment;
     let (_, fee) = rules.wallet_parameters(&public)?;
-    sessions.prover.require_k13_prover()?;
-    sessions.verifier.require_k13()?;
+    ensure!(
+        rules.requires_b2_grant() == grant_salt.is_some(),
+        "wallet proof profile differs from certified rules"
+    );
+    if grant_salt.is_none() {
+        sessions.prover.require_k13_prover()?;
+        sessions.verifier.require_k13()?;
+    } else {
+        ensure!(
+            cfg!(all(
+                target_os = "android",
+                feature = "k13-uca32",
+                not(feature = "k13-uca32-six-research")
+            )),
+            "B2 requires Android UCA32"
+        );
+    }
     ensure!(
         novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
             == intent.spend_key_ref,
@@ -344,6 +393,18 @@ pub fn export_prepared(
     recovered.blinding.zeroize();
     recovered.nullifier_key_commitment.zeroize();
     ensure!(matches, "NOV recovered input differs from approved opening");
+    let grant_path = if let Some(salt) = grant_salt {
+        Some(resolver.read_b2_grant_path(
+            &public,
+            intent,
+            &spent.output.note_commitment,
+            &novovm_protocol::uca_spend::spend_key_ref_v1(one_time_public_key)?,
+            salt,
+            (rules, activation),
+        )?)
+    } else {
+        None
+    };
     let signature = Zeroizing::new(authorize_current(
         resolver.verify_private_spend_profile(&public, rules, activation),
         request,
@@ -366,6 +427,52 @@ pub fn export_prepared(
     resolver.verify_private_spend_profile(&public, rules, activation)?;
     let limit = PacketBudget::default().max_transaction_bytes;
     let digest = public.digest()?;
+    if let (Some(grant), Some(salt)) = (grant_path, grant_salt) {
+        use novovm_exec::nov_payment_proof::{B2DelegationPaths, NovK13WalletApproval};
+        use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
+        let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
+        let message = statement(&public, &policy, one_time_public_key)?;
+        let signature = Zeroizing::new(sign(one_time_public_key, b2::SPEND_CONTEXT, &message)?);
+        resolver.verify_private_spend_profile(&public, rules, activation)?;
+        let approval = NovK13WalletApproval {
+            intent,
+            public_key: one_time_public_key,
+            signature: &signature,
+        };
+        let delegation = B2DelegationPaths {
+            recovery: paths.controller_recovery,
+            length: &paths.controller_length,
+            page: &paths.controller_page,
+            salt,
+            grant: &grant,
+        };
+        let proof = sessions.prover.prove_wallet_relation(
+            &public,
+            fee,
+            &approval,
+            payment,
+            &input,
+            Some(&delegation),
+        )?;
+        let bytes = PrivateNovTransactionV1 {
+            public,
+            proof: &proof,
+            recovery_ciphertexts: payment
+                .produced
+                .iter()
+                .map(|n| n.recovery_ciphertext)
+                .collect(),
+        }
+        .encode(limit)?;
+        let tx = PrivateNovTransactionV1::decode(&bytes, limit)?;
+        ensure!(
+            tx.public.digest()? == digest
+                && sessions.verifier.verify_b2_delegated(&tx, &policy)? == message[64..],
+            "B2 signed export differs"
+        );
+        resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
+        return Ok(bytes);
+    }
     let bytes = crate::export_k13_offline_payment(
         sessions.prover,
         crate::K13OfflinePayment {

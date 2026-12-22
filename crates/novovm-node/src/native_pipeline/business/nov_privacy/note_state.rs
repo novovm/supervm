@@ -151,6 +151,10 @@ impl<'a> PrivateNovPaymentRules<'a> {
         Ok(self)
     }
 
+    pub fn requires_b2_grant(&self) -> bool {
+        self.delegated_b2
+    }
+
     pub fn effect_contract(&self) -> NodeHash {
         self.effect_contract
     }
@@ -238,48 +242,75 @@ impl ExecutedPrivatePayments {
     }
 }
 
-/// Authenticate an insertion against the exact parent. The caller must still
-/// reserve the key once per batch and stage the change atomically.
-pub fn verify_note_grant(
-    reader: &dyn StateNodeReader,
-    context: &BatchContext,
-    verifier: &novovm_exec::pq_signature::MldsaRuntime,
-    grant: &novovm_protocol::private_nov_b2::NoteGrant,
-) -> Result<StateChange> {
-    use novovm_protocol::uca_spend::spend_key_ref_v1;
+/// Only the controller pages for the signed issuers may be read. No other
+/// payment or management operation may share a grant batch.
+pub(crate) fn grant_access(
+    ctx: &BatchContext,
+    rows: &[Vec<u8>],
+    limit: usize,
+) -> Result<Vec<DeclaredAccess>> {
+    let mut access = std::collections::BTreeMap::new();
+    for raw in rows {
+        let grant = b2::NoteGrant::decode(raw, ctx.chain_id, &ctx.genesis_config_commitment)
+            .map_err(anyhow::Error::msg)?;
+        let payer = Account::try_from(grant.payer.as_slice()).map_err(anyhow::Error::msg)?;
+        for read in super::super::uca_spend_state::account_read_declarations(
+            ctx.chain_id,
+            &ctx.genesis_config_commitment,
+            &payer,
+        )? {
+            ensure!(
+                !read.may_put && !read.may_delete,
+                "B2 issuer must be read only"
+            );
+            access.entry(read.key.clone()).or_insert(read);
+        }
+        let key = grant.key();
+        ensure!(
+            access
+                .insert(
+                    key.clone(),
+                    DeclaredAccess {
+                        key,
+                        may_put: true,
+                        may_delete: false
+                    }
+                )
+                .is_none(),
+            "duplicate grant"
+        );
+        ensure!(access.len() <= limit, "B2 grant access budget");
+    }
+    Ok(access.into_values().collect())
+}
+
+fn verify_note_grant(
+    input: &OwnedBatchInput,
+    verifier: &mut NovPaymentProofSession,
+    raw: &[u8],
+) -> Result<(StateChange, NodeHash)> {
+    let ctx = input.plan().context();
+    let domain = &ctx.genesis_config_commitment;
+    let grant = b2::NoteGrant::decode(raw, ctx.chain_id, domain).map_err(anyhow::Error::msg)?;
+    let payer = Account::try_from(grant.payer.as_slice()).map_err(anyhow::Error::msg)?;
+    let record = read_account_authority_with(ctx.chain_id, domain, &payer, |key| input.read(key))?;
     ensure!(
-        is_payment_profile(context)
-            && verifier.parameters() == novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65,
-        "B2 grant domain or signature profile differs"
+        record.active
+            && record.current_spend_epoch == grant.epoch
+            && record.management_key_ref
+                == novovm_protocol::uca_spend::spend_key_ref_v1(&grant.controller)?,
+        "stale or unauthorized B2 issuer"
     );
-    let domain = &context.genesis_config_commitment;
-    let root = context.parent_state_root;
-    let controller = spend_key_ref_v1(&grant.controller)?;
-    super::super::uca_spend_state::controller_membership(
-        reader,
-        root,
-        context.chain_id,
-        domain,
-        &grant.payer,
-        grant.epoch,
-        controller,
-    )?;
     let key = grant.key();
-    let (prior, _) = read_state_value_with_path(reader, root, &key)?;
-    ensure!(prior.is_none(), "B2 delegation already exists");
-    let value = grant
-        .issuer_message(context.chain_id, domain)
-        .map_err(anyhow::Error::msg)?;
-    verifier.verify(
-        &grant.controller,
-        &value,
-        b2::APPROVAL_CONTEXT,
-        &grant.signature,
-    )?;
-    Ok(StateChange::Put {
-        key,
-        value: value.to_vec(),
-    })
+    ensure!(input.read(&key)?.is_none(), "B2 delegation already exists");
+    let value = verifier.verify_note_grant_signature(&grant, ctx.chain_id, domain)?;
+    Ok((
+        StateChange::Put {
+            key,
+            value: value.to_vec(),
+        },
+        value,
+    ))
 }
 
 /// Confirm that the declared public identifiers and new commitments are free
@@ -494,6 +525,23 @@ impl PrivateNovBatchStatePlan {
             (1..=budget.transactions).contains(&transactions.len()),
             "private NOV batch count exceeds its execution budget or is empty"
         );
+        if b2::NoteGrant::tagged(&transactions[0]) {
+            ensure!(
+                b2::NoteGrant::WIRE_BYTES <= budget.transaction_bytes
+                    && transactions.len() <= budget.body_bytes / b2::NoteGrant::WIRE_BYTES,
+                "B2 grant byte budget"
+            );
+            let declarations = grant_access(&context, &transactions, budget.access_keys)?;
+            let batch = BatchPlan::new(context, transactions, declarations, budget)?;
+            return Ok((
+                Self {
+                    batch_commitment: batch.commitment(),
+                    payments: Vec::new(),
+                    writes: Vec::new(),
+                },
+                batch,
+            ));
+        }
         let mut writes = Vec::new();
         let mut taken = BTreeSet::new();
         let mut payments = Vec::with_capacity(transactions.len());
@@ -606,6 +654,25 @@ impl PrivateNovBatchStatePlan {
             input.plan().commitment() == self.batch_commitment,
             "private NOV capture differs from the admitted ordered batch"
         );
+        if self.payments.is_empty() {
+            ensure!(delegated_b2, "grant requires certified B2 rules");
+            let rows = input
+                .plan()
+                .raw_transactions_if_materialized()
+                .context("missing grant body")?;
+            ensure!(!rows.is_empty(), "empty grant body");
+            let mut changes = Vec::with_capacity(rows.len());
+            let mut payment_receipts = Vec::with_capacity(rows.len());
+            for raw in rows {
+                let (change, receipt) = verify_note_grant(&input, verifier, raw)?;
+                changes.push(change);
+                payment_receipts.push(receipt);
+            }
+            return Ok(ExecutedPrivatePayments {
+                effects: input.stage_with(&changes, runtime)?,
+                payment_receipts,
+            });
+        }
         ensure!(
             self.payments
                 .iter()
@@ -778,6 +845,28 @@ pub fn read_private_nov_spend_proof_paths(
         controller_page: pad_proof_path(page, geometry.controller_depths[1])?,
         controller_recovery: record.recovery_key_ref,
     })
+}
+
+pub(crate) fn read_b2_grant(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    intent: &AssetSpendIntentV3,
+    note: &NodeHash,
+    one_time: &NodeHash,
+    salt: &NodeHash,
+) -> Result<Vec<Option<NovWalletPathBranch>>> {
+    let key = b2::grant_key(intent, note, one_time, salt).map_err(anyhow::Error::msg)?;
+    let (value, path) = read_state_value_with_path(reader, root, &key)?;
+    ensure!(
+        value.as_deref() == Some(b2::grant_value(intent, &key).as_slice()),
+        "missing or unauthorized B2 grant"
+    );
+    let used = b2::used_key_slot(intent.chain_id, &intent.genesis, one_time);
+    ensure!(
+        read_state_value_with_path(reader, root, &used)?.0.is_none(),
+        "B2 key already spent"
+    );
+    pad_proof_path(path, 5)
 }
 
 fn pad_proof_path(

@@ -255,8 +255,29 @@ impl BatchPlan {
             || context.receipt_codec == note_state::payment_receipt_codec();
         #[cfg(all(test, feature = "genesis-pair-qualification"))]
         let reward = RewardLeaves::from_source(&context, &source)?;
+        let grant_batch = private
+            && matches!(&source,BatchSource::Raw(rows) if rows.first().is_some_and(|r|novovm_protocol::private_nov_b2::NoteGrant::tagged(r)));
+        if grant_batch {
+            if !note_state::is_payment_profile(&context) {
+                bail!("invalid grant profile")
+            }
+            let BatchSource::Raw(rows) = &source else {
+                bail!("missing grant rows")
+            };
+            let expected = note_state::grant_access(&context, rows, budget.access_keys)?;
+            if expected.len() != declared_access.len()
+                || expected.iter().zip(&declared_access).any(|(a, b)| {
+                    a.key != b.key || a.may_put != b.may_put || a.may_delete != b.may_delete
+                })
+            {
+                bail!("incorrect grant access")
+            }
+        }
         for access in &declared_access {
             tree::state_key_hash(&access.key)?;
+            if grant_batch {
+                continue;
+            }
             if private {
                 if !note_state::is_payment_profile(&context)
                     || !access.may_put
@@ -551,16 +572,42 @@ impl OwnedBatchInput {
         use crate::native_pipeline::business::nov_privacy::note_state;
         let context = self.plan.context();
         if note_state::is_payment_profile(context) {
-            if changes.len() != self.plan.declared_access.len() {
-                bail!("incomplete private NOV write set");
-            }
-            for change in changes {
-                let StateChange::Put { key, value } = change else {
-                    bail!("private NOV cannot delete state");
-                };
-                if !note_state::payment_leaf(context, key, Some(value)) {
-                    bail!("invalid private NOV leaf");
+            if let BatchSource::Raw(rows) = &self.plan.source {
+                use novovm_protocol::private_nov_b2::NoteGrant;
+                if rows.first().is_some_and(|r| NoteGrant::tagged(r)) {
+                    if changes.len() != rows.len() {
+                        bail!("incomplete grant write set")
+                    }
+                    for (raw, change) in rows.iter().zip(changes) {
+                        let grant = NoteGrant::decode(
+                            raw,
+                            context.chain_id,
+                            &context.genesis_config_commitment,
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                        let expected = grant
+                            .issuer_message(context.chain_id, &context.genesis_config_commitment)
+                            .map_err(anyhow::Error::msg)?;
+                        if !matches!(change,StateChange::Put{key,value} if *key==grant.key() && value.as_slice()==expected && self.read(key)?.is_none())
+                        {
+                            bail!("invalid grant insertion")
+                        }
+                    }
+                } else {
+                    if changes.len() != self.plan.declared_access.len() {
+                        bail!("incomplete private NOV write set");
+                    }
+                    for change in changes {
+                        let StateChange::Put { key, value } = change else {
+                            bail!("private NOV cannot delete state");
+                        };
+                        if !note_state::payment_leaf(context, key, Some(value)) {
+                            bail!("invalid private NOV leaf");
+                        }
+                    }
                 }
+            } else {
+                bail!("private NOV requires canonical rows")
             }
         }
         #[cfg(all(test, feature = "genesis-pair-qualification"))]

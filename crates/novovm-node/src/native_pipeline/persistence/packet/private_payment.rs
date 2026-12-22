@@ -7,7 +7,7 @@ use crate::native_pipeline::{
     state::{frontier::CaptureBudget, tree::StateNodeReader},
 };
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
-use novovm_protocol::private_nov::PrivateNovTransactionV1;
+use novovm_protocol::{private_nov::PrivateNovTransactionV1, private_nov_b2::NoteGrant};
 
 /// Prepared proof-verified records. This archive grants no voting or finality
 /// capability and can be persisted through the store's existing atomic write.
@@ -130,6 +130,25 @@ impl RecoveredPrivatePaymentArchive {
         budget: PacketBudget,
     ) -> Result<()> {
         for raw in self.0.raw_transactions() {
+            if NoteGrant::tagged(raw) {
+                let ctx = self.context();
+                ensure!(raw.len() <= budget.max_transaction_bytes, "oversized grant");
+                let grant = NoteGrant::decode(raw, ctx.chain_id, &ctx.genesis_config_commitment)
+                    .map_err(anyhow::Error::msg)?;
+                let value = grant
+                    .issuer_message(ctx.chain_id, &ctx.genesis_config_commitment)
+                    .map_err(anyhow::Error::msg)?;
+                let (stored, _) = crate::native_pipeline::state::tree::read_state_value_with_path(
+                    archive,
+                    self.state_root(),
+                    &grant.key(),
+                )?;
+                ensure!(
+                    stored.as_deref() == Some(value.as_slice()),
+                    "missing persisted B2 grant"
+                );
+                continue;
+            }
             let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
             note_state::verify_persisted_payment(archive, self.state_root(), &payment)?;
         }
@@ -177,6 +196,21 @@ pub(super) fn validate_receipts(
     );
     for (index, receipt) in receipts.iter().enumerate() {
         let raw = plan.canonical_transaction(index)?;
+        if NoteGrant::tagged(raw.as_ref()) {
+            let ctx = plan.context();
+            ensure!(
+                raw.as_ref().len() <= budget.max_transaction_bytes,
+                "oversized grant"
+            );
+            let grant =
+                NoteGrant::decode(raw.as_ref(), ctx.chain_id, &ctx.genesis_config_commitment)
+                    .map_err(anyhow::Error::msg)?;
+            let value = grant
+                .issuer_message(ctx.chain_id, &ctx.genesis_config_commitment)
+                .map_err(anyhow::Error::msg)?;
+            ensure!(receipt.as_slice() == value, "B2 grant receipt mismatch");
+            continue;
+        }
         let payment = PrivateNovTransactionV1::decode(raw.as_ref(), budget.max_transaction_bytes)?;
         ensure!(
             receipt.as_slice() == payment.public.digest()?,

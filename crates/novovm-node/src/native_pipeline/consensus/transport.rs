@@ -612,7 +612,7 @@ fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bo
         business::{nov_privacy::note_state::is_payment_profile, uca_registration},
         persistence::PacketBudget,
     };
-    let tagged = novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(row);
+    let tagged = novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(row);
     if is_payment_profile(context) {
         tagged && row.len() <= PacketBudget::default().max_transaction_bytes
     } else {

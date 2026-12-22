@@ -20,6 +20,10 @@ impl<'a> PrivateNovTransactionV1<'a> {
         bytes.starts_with(MAGIC)
     }
 
+    pub fn has_private_input_tag(bytes: &[u8]) -> bool {
+        Self::has_wire_tag(bytes) || crate::private_nov_b2::NoteGrant::tagged(bytes)
+    }
+
     pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, PrivateNovInputError> {
         self.public.digest()?;
         if self.recovery_ciphertexts.len() != self.public.outputs.len() || self.proof.is_empty() {

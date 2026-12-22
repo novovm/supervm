@@ -275,6 +275,20 @@ impl NativeApplicationClient {
         })
     }
 
+    /// Prepare only for the installed domain. Transport acknowledgement is not finality.
+    pub fn prepare_note_grant(
+        &mut self,
+        grant: &novovm_protocol::private_nov_b2::NoteGrant,
+    ) -> Result<PreparedApplicationInput> {
+        let raw = grant
+            .encode(self.domain.chain_id, &self.domain.genesis)
+            .map_err(anyhow::Error::msg)?;
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions: vec![raw],
+        })
+    }
+
     /// Purpose-bound application commands over the existing authenticated input
     /// channel. Delivery acknowledges custody only, never grant publication.
     pub fn prepare_application_grants(

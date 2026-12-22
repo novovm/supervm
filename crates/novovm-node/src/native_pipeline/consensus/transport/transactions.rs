@@ -50,7 +50,7 @@ pub(super) fn append(
     );
     let private = raw
         .first()
-        .is_some_and(|row| PrivateNovTransactionV1::has_wire_tag(row));
+        .is_some_and(|row| PrivateNovTransactionV1::has_private_input_tag(row));
     let mut bytes = 0usize;
     for tx in raw {
         validate_row(tx, scope, limits, private)?;
@@ -123,7 +123,8 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     let mut private = None;
     for _ in 0..count {
         let tx = scan.blob(limits.body_bytes)?;
-        let private = *private.get_or_insert_with(|| PrivateNovTransactionV1::has_wire_tag(tx));
+        let private =
+            *private.get_or_insert_with(|| PrivateNovTransactionV1::has_private_input_tag(tx));
         validate_row(tx, &scope, limits, private)?;
         bytes = bytes
             .checked_add(tx.len())
@@ -151,13 +152,19 @@ fn validate_row(
     private: bool,
 ) -> Result<()> {
     ensure!(
-        PrivateNovTransactionV1::has_wire_tag(row) == private,
+        PrivateNovTransactionV1::has_private_input_tag(row) == private,
         "private NOV and other application inputs must use separate envelopes"
     );
     if private {
         let max_bytes = PacketBudget::default()
             .max_transaction_bytes
             .min(limits.body_bytes);
+        if novovm_protocol::private_nov_b2::NoteGrant::tagged(row) {
+            ensure!(row.len() <= max_bytes, "oversized B2 grant");
+            novovm_protocol::private_nov_b2::NoteGrant::decode(row, scope.chain_id, &scope.genesis)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
         let payment = PrivateNovTransactionV1::decode(row, max_bytes)?;
         ensure!(
             payment.public.chain_id == scope.chain_id && payment.public.genesis == scope.genesis,

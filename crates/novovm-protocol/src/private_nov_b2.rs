@@ -87,6 +87,48 @@ pub struct NoteGrant {
 }
 
 impl NoteGrant {
+    const TAG: &'static [u8; 8] = b"NVNGRN01";
+    pub const WIRE_BYTES: usize =
+        8 + 8 + 32 + 32 + 8 + 32 + MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES;
+
+    pub fn tagged(raw: &[u8]) -> bool {
+        raw.starts_with(Self::TAG)
+    }
+
+    pub fn encode(&self, chain: u64, genesis: &Hash) -> Result<Vec<u8>, &'static str> {
+        self.issuer_message(chain, genesis)?;
+        Ok([
+            Self::TAG.as_slice(),
+            &chain.to_be_bytes(),
+            genesis,
+            &self.payer,
+            &self.epoch.to_be_bytes(),
+            &self.commitment,
+            &self.controller,
+            &self.signature,
+        ]
+        .concat())
+    }
+
+    pub fn decode(raw: &[u8], chain: u64, genesis: &Hash) -> Result<Self, &'static str> {
+        if raw.len() != Self::WIRE_BYTES
+            || !Self::tagged(raw)
+            || raw[8..16] != chain.to_be_bytes()
+            || raw[16..48] != *genesis
+        {
+            return Err("B2 grant length, tag or domain");
+        }
+        let grant = Self {
+            payer: raw[48..80].try_into().unwrap(),
+            epoch: u64::from_be_bytes(raw[80..88].try_into().unwrap()),
+            commitment: raw[88..120].try_into().unwrap(),
+            controller: raw[120..120 + MLDSA65_PUBLIC_KEY_BYTES].try_into().unwrap(),
+            signature: raw[120 + MLDSA65_PUBLIC_KEY_BYTES..].try_into().unwrap(),
+        };
+        grant.issuer_message(chain, genesis)?;
+        Ok(grant)
+    }
+
     pub fn key(&self) -> Vec<u8> {
         [GRANT_PREFIX, &self.commitment].concat()
     }
@@ -184,6 +226,13 @@ fn b2_grant_matches_private_opening_and_separates_issuers() {
     assert_eq!(grant.issuer_message(97, &intent.genesis), Ok(value));
     assert_ne!(grant.issuer_message(98, &intent.genesis), Ok(value));
     assert_ne!(grant.issuer_message(97, &[8; 32]), Ok(value));
+    let raw = grant.encode(97, &intent.genesis).unwrap();
+    let decoded = NoteGrant::decode(&raw, 97, &intent.genesis).unwrap();
+    assert_eq!(decoded.encode(97, &intent.genesis).unwrap(), raw);
+    assert!(NoteGrant::decode(&raw, 98, &intent.genesis).is_err());
+    assert!(NoteGrant::decode(&raw, 97, &[9; 32]).is_err());
+    assert!(NoteGrant::decode(&raw[1..], 97, &intent.genesis).is_err());
+    assert!(NoteGrant::decode(&[raw, vec![0]].concat(), 97, &intent.genesis).is_err());
     grant.epoch += 1;
     assert_ne!(grant.issuer_message(97, &intent.genesis), Ok(value));
     grant.epoch = 1;

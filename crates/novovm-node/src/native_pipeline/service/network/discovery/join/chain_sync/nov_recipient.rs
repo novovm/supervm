@@ -509,6 +509,32 @@ impl InstalledNovRecipientState {
         read_private_nov_spend_proof_paths(&self.nodes, public, intent, consumed, geometry)
     }
 
+    pub fn read_b2_grant_path(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        intent: &AssetSpendIntentV3,
+        note: &[u8; 32],
+        one_time: &[u8; 32],
+        salt: &[u8; 32],
+        profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    ) -> Result<Vec<Option<novovm_exec::nov_payment_proof::NovWalletPathBranch>>> {
+        ensure!(
+            profile.0.requires_b2_grant()
+                && intent.chain_id == public.chain_id
+                && intent.genesis == public.genesis,
+            "B2 grant profile mismatch"
+        );
+        self.verify_private_spend_profile(public, profile.0, profile.1)?;
+        crate::native_pipeline::business::nov_privacy::note_state::read_b2_grant(
+            &self.nodes,
+            public.anchor_state_root,
+            intent,
+            note,
+            one_time,
+            salt,
+        )
+    }
+
     /// Run before asking a wallet to sign. The approval is bound to the same
     /// original-chain parent and effect contract that the proof will use.
     pub fn verify_private_spend_profile(

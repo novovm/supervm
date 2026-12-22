@@ -34,6 +34,14 @@ pub struct NovK13WalletApproval<'a> {
     pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
+pub struct B2DelegationPaths<'a> {
+    pub recovery: Option<[u8; 32]>,
+    pub length: &'a [Option<NovWalletPathBranch>],
+    pub page: &'a [Option<NovWalletPathBranch>],
+    pub salt: &'a [u8; 32],
+    pub grant: &'a [Option<NovWalletPathBranch>],
+}
+
 impl NovPaymentProofSession {
     pub fn require_k13(&self) -> Result<()> {
         ensure!(
@@ -61,9 +69,27 @@ impl NovPaymentProofSession {
         self.verify_payment_signature(statement, key, signature, SPEND_CONTEXT)
     }
 
+    pub fn verify_note_grant_signature(
+        &mut self,
+        grant: &novovm_protocol::private_nov_b2::NoteGrant,
+        chain: u64,
+        genesis: &[u8; 32],
+    ) -> Result<[u8; 32]> {
+        let message = grant
+            .issuer_message(chain, genesis)
+            .map_err(anyhow::Error::msg)?;
+        self.verify_payment_signature(
+            &message,
+            &grant.controller,
+            &grant.signature,
+            novovm_protocol::private_nov_b2::APPROVAL_CONTEXT,
+        )?;
+        Ok(message)
+    }
+
     fn verify_payment_signature(
         &mut self,
-        statement: &[u8; 96],
+        statement: &[u8],
         key: &[u8],
         signature: &[u8],
         context: &[u8],
@@ -162,18 +188,56 @@ impl NovPaymentProofSession {
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
     ) -> Result<Vec<u8>> {
-        self.require_k13_prover()?;
+        self.prove_wallet_relation(public, fee, approval, payment, input, None)
+    }
+
+    pub fn prove_wallet_relation(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        fee: &PrivateNovFeePolicyV1,
+        approval: &NovK13WalletApproval<'_>,
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        input: &NovWalletInputPath<'_>,
+        delegated: Option<&B2DelegationPaths<'_>>,
+    ) -> Result<Vec<u8>> {
+        use novovm_protocol::private_nov_b2 as b2;
+        if delegated.is_some() {
+            ensure!(
+                private_nov_k13::UCA32
+                    && !private_nov_k13::SIX_RESEARCH
+                    && cfg!(target_os = "android"),
+                "full B2 requires Android UCA32"
+            );
+        } else {
+            self.require_k13_prover()?;
+        }
+
         let intent = approval.intent;
         Self::check_k13_wallet_shape(intent, approval.public_key, payment, input)?;
         fee.check_private_witness(intent, payment)?;
         let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
         let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
         let statement = private_nov_k13::statement(public, &fee_digest, approval.public_key)?;
-        self.verify_k13_signature(&statement, approval.public_key, approval.signature)?;
+        self.verify_payment_signature(
+            &statement,
+            approval.public_key,
+            approval.signature,
+            if delegated.is_some() {
+                b2::SPEND_CONTEXT
+            } else {
+                SPEND_CONTEXT
+            },
+        )?;
 
         // Reserve the largest legal frame before copying any private opening.
-        let mut witness =
-            Zeroizing::new(Vec::with_capacity(1672 + private_nov_k13::RECIPIENT_BYTES));
+        let mut witness = Zeroizing::new(Vec::with_capacity(
+            1672 + private_nov_k13::RECIPIENT_BYTES
+                + if delegated.is_some() {
+                    32 + 3 * 5 * 33
+                } else {
+                    0
+                },
+        ));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
         witness.extend(intent.authorization_epoch.to_be_bytes());
@@ -187,9 +251,20 @@ impl NovPaymentProofSession {
         witness.extend(payment.consumed[0].recovery_ciphertext);
         encode_path(&mut witness, input.state_path.iter().rev().flatten())?;
         witness.extend(input.nullifier_seed);
-        // The offline circuit leaves controller and grant checks to the asset
-        // gate. The shared witness decoder still expects these empty fields.
-        witness.extend([0; 36]);
+        if let Some(paths) = delegated {
+            if let Some(key) = paths.recovery {
+                witness.push(1);
+                witness.extend(key);
+            } else {
+                witness.push(0);
+            }
+            encode_path(&mut witness, paths.length.iter().rev().flatten())?;
+            encode_path(&mut witness, paths.page.iter().rev().flatten())?;
+            witness.extend(paths.salt);
+            encode_path(&mut witness, paths.grant.iter().rev().flatten())?;
+        } else {
+            witness.extend([0; 36]);
+        }
         for (i, note) in payment.produced.iter().enumerate() {
             witness.push(if i == payment.recipient_index {
                 0
@@ -209,6 +284,35 @@ impl NovPaymentProofSession {
         witness.push(u8::from(fee.round_up));
         witness.extend(fee.minimum.to_be_bytes());
         witness.extend(fee.maximum.to_be_bytes());
+        if delegated.is_some() {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .context("B2 sequence exhausted")?;
+            let mut frame = Zeroizing::new(Vec::with_capacity(
+                16 + 96 + private_nov_k13::PUBLIC_BYTES + witness.len(),
+            ));
+            frame.extend(b"AONB0001");
+            frame.extend(self.sequence.to_le_bytes());
+            frame.extend(statement);
+            frame.extend(private_nov_k13::public_bytes(public)?);
+            frame.extend_from_slice(&witness);
+            let receipt = self.dispatch_payment(
+                102,
+                PROVE_SEMANTIC,
+                "novovm-nov-payment-b2-prove",
+                &frame,
+                b2::PROOF_BYTES,
+            )?;
+            ensure!(receipt.len() == b2::PROOF_BYTES, "B2 receipt length");
+            return b2::Authorization {
+                public_key: approval.public_key,
+                signature: approval.signature,
+                receipt: &receipt,
+            }
+            .encode()
+            .map_err(anyhow::Error::msg);
+        }
         let proof = self.execute_k13(
             102,
             PROVE_SEMANTIC,
