@@ -1206,6 +1206,17 @@ impl IrohEndpointOwnerV1 {
     /// budget and grants no message or authorization success. A cancelled or
     /// timed-out close is fail-closed, but is NOT reported as completed.
     pub async fn close(&self) -> Result<()> {
+        self.close_draining(Duration::from_secs(4)).await
+    }
+
+    /// Dedicated idle subscription only, after authenticated pulse loss.
+    /// Still join every operation and actor. No application write is pending
+    /// and a vanished peer cannot acknowledge a graceful close.
+    pub async fn close_after_idle_loss(&self) -> Result<()> {
+        self.close_draining(Duration::ZERO).await
+    }
+
+    async fn close_draining(&self, drain: Duration) -> Result<()> {
         self.check_runtime()?;
         self.state.closing.store(true, Ordering::SeqCst);
         self.reuse.clear()?;
@@ -1224,7 +1235,7 @@ impl IrohEndpointOwnerV1 {
             self.close_started.store(true, Ordering::Release);
             let drained = self
                 .endpoint
-                .close_with_drain_timeout(Duration::from_secs(4))
+                .close_with_drain_timeout(drain)
                 .await
                 .context("carrier endpoint close already started")?;
             if !drained {

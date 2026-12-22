@@ -554,6 +554,13 @@ impl std::fmt::Display for NativePathUnavailable {
     }
 }
 impl std::error::Error for NativePathUnavailable {}
+#[derive(Debug)]
+struct IdleCarrierLost;
+impl std::fmt::Display for IdleCarrierLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authenticated idle carrier lost")
+    }
+}
 fn native_io_error(error: anyhow::Error) -> anyhow::Error {
     let unavailable = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
         matches!(
@@ -1323,7 +1330,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     if let Some(settings) = relay_config {
                         let relay = IrohEndpointOwnerV1::bind(settings, || Ok(())).await?;
                         let result = relay.with_relay_only_service_v1(serve).await;
-                        let closed = relay.close().await;
+                        let closed = if result.as_ref().is_err_and(|e| e.is::<IdleCarrierLost>()) {
+                            relay.close_after_idle_loss().await
+                        } else {
+                            relay.close().await
+                        };
                         result?;
                         closed
                     } else {
@@ -1333,7 +1344,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             },
         )
         .await;
-    let closed = endpoint.close().await;
+    let closed = if result.as_ref().is_err_and(|e| e.is::<IdleCarrierLost>()) {
+        endpoint.close_after_idle_loss().await
+    } else {
+        endpoint.close().await
+    };
     result?;
     closed
 }
@@ -2427,7 +2442,7 @@ impl<'a> ClientOwnerV1<'a> {
                 // request or retry it on another transport.
                 if carrier_watch.expired(changes, self.link.peer_last_authenticated(0), now) {
                     eprintln!("ASAS carrier idle deadline");
-                    return Err(anyhow::Error::new(NativePathUnavailable));
+                    return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
                 }
                 changes &= !novovm_network::native_application::IDLE_PULSE;
             }
