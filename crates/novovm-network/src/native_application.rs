@@ -83,6 +83,29 @@ pub const DEADLINE: Duration = Duration::from_secs(35);
 // authenticated sequence and its ACK, but never invalidates business state.
 pub const IDLE_PULSE: u8 = 0x80;
 pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Only arm after a negotiated, authenticated pulse. Do not infer loss
+/// from a local TCP proxy staying open or from an unconfirmed subscription.
+#[derive(Default)]
+pub struct CarrierPulseWatch {
+    armed: bool,
+}
+impl CarrierPulseWatch {
+    pub fn expired(&mut self, changes: u8, last: Option<Instant>, now: Instant) -> bool {
+        self.armed |= changes & IDLE_PULSE != 0;
+        self.armed && last.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2)
+    }
+}
+
+#[test]
+fn carrier_watch_requires_proven_pulse_and_fresh_input_resets_silence() {
+    let t = Instant::now();
+    let mut watch = CarrierPulseWatch::default();
+    assert!(!watch.expired(1, Some(t), t + PULSE_INTERVAL * 4));
+    assert!(!watch.expired(IDLE_PULSE, Some(t), t));
+    assert!(!watch.expired(0, Some(t + PULSE_INTERVAL), t + PULSE_INTERVAL * 2));
+    assert!(watch.expired(0, Some(t + PULSE_INTERVAL), t + PULSE_INTERVAL * 3));
+}
 const HEADER: usize = 32;
 const REQUEST: &[u8; 8] = b"NVAPP01Q";
 const CHANGED: &[u8; 8] = b"NVAPP01N";

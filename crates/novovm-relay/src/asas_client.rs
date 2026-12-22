@@ -1753,6 +1753,9 @@ impl<'a> ClientOwnerV1<'a> {
         let initial = native_subscription || (initial && mapping.is_some());
         if initial {
             input["initialHealth"] = 1.into();
+            if matches!(self.readiness, Readiness::Carrier(_)) {
+                input["nativeIdlePulse"] = 1.into();
+            }
         }
         if let Some(addr) = mapping {
             input["privateBinding"] = addr.to_string().into();
@@ -1774,8 +1777,14 @@ impl<'a> ClientOwnerV1<'a> {
                 obj.remove("privateBinding");
             }
         }
-        let health = response.as_object_mut().and_then(|obj| obj.remove("initialHealth"));
+        let mut health = response.as_object_mut().and_then(|obj| obj.remove("initialHealth"));
         ensure!(initial == health.is_some(), ClientFailureStage::CompletionBinding);
+        if matches!(self.readiness, Readiness::Carrier(_)) {
+            if let Some(obj) = health.as_mut().and_then(Value::as_object_mut) {
+                obj.remove("nativeIdlePulse");
+                obj.remove("nativeIdlePulseMs");
+            }
+        }
         self.login = Some(response);
         Ok(health)
     }
@@ -1801,6 +1810,7 @@ impl<'a> ClientOwnerV1<'a> {
             && self.login.is_some()
         {
             input["nativeLocatorChange"] = 1.into();
+            input["nativeIdlePulse"] = 1.into();
         }
         let subscribe = operation == "capabilities"
             && matches!(self.readiness, Readiness::Udp(_))
@@ -1827,6 +1837,12 @@ impl<'a> ClientOwnerV1<'a> {
                 if trace_auth { eprintln!("ASAS auth {path} {operation} reply"); }
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
+                    if matches!(self.readiness, Readiness::Carrier(_)) {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove("nativeIdlePulse");
+                            obj.remove("nativeIdlePulseMs");
+                        }
+                    }
                     if subscribe && value["nativeIdlePulse"] == 1 {
                         if value.as_object_mut().unwrap().remove("nativeReversePulse") == Some(1.into()) {
                             self.application.authenticated_peer()?.enable_idle_pulse();
@@ -2303,6 +2319,7 @@ impl<'a> ClientOwnerV1<'a> {
         let mut standby: Option<(Self, NativeRecovery<'_>, tokio::sync::watch::Receiver<()>)> = None;
         let mut spare_peek = vec![0; 65536];
         let mut reverse_wake = novovm_network::native_application::ReversePulseWake::default();
+        let mut carrier_watch = novovm_network::native_application::CarrierPulseWatch::default();
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let mut transport_error = None;
@@ -2397,6 +2414,15 @@ impl<'a> ClientOwnerV1<'a> {
                     "unexpected ASAS reply");
             }
             let mut changes = self.application.take_changes();
+            if matches!(self.readiness, Readiness::Carrier(_)) {
+                // This loop owns the idle subscription. Never interrupt an IPC
+                // request or retry it on another transport.
+                if carrier_watch.expired(changes, self.link.peer_last_authenticated(0), now) {
+                    eprintln!("ASAS carrier idle deadline");
+                    return Err(anyhow::Error::new(NativePathUnavailable));
+                }
+                changes &= !novovm_network::native_application::IDLE_PULSE;
+            }
             if changes & crate::asas_route::LOCATOR_CHANGE != 0 {
                 changes &= !crate::asas_route::LOCATOR_CHANGE;
                 if probing

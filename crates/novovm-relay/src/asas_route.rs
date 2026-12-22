@@ -288,7 +288,7 @@ impl RouteDriverV1 {
                 None
             };
             let pulse = (initial && work.peer.authenticated_udp_source().is_some())
-                || operation == "capabilities"
+                || (operation == "capabilities" || initial)
                 && input
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeIdlePulse"))
