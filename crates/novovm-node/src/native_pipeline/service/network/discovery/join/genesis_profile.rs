@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_pipeline::service::{
     config::{
-        is_economic_genesis_protocol,
+        is_economic_genesis_protocol, phone_recovery_genesis_protocol_commitment,
         uca_genesis::{UcaGenesisManifestV2, VerifiedUcaGenesisV2},
     },
     native_genesis_parent,
@@ -39,9 +39,16 @@ pub fn write_economic_genesis_discovery_profile(
     output: &Path,
 ) -> Result<[u8; 32]> {
     let config = &manifest.genesis;
+    // Select the same transcript as native-genesis approval verification.
+    // The legacy hash omits the B2 program pins and treasury controller.
+    let version = if config.protocol_commitment == phone_recovery_genesis_protocol_commitment() {
+        4
+    } else {
+        2
+    };
     ensure!(
         is_economic_genesis_protocol(config.protocol_commitment)
-            && manifest.signing_domain()? == genesis.signing_domain(),
+            && manifest.signing_domain_for_version(version)? == genesis.signing_domain(),
         "discovery profile requires the same verified economic genesis"
     );
     let routes: GenesisDiscoveryInput = read_document(input)?;
