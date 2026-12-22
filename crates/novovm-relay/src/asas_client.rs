@@ -2409,9 +2409,11 @@ impl<'a> ClientOwnerV1<'a> {
                     let (mut spare, route, wake) = standby.take().context("native unavailable; no replay")?;
                     ensure!(spare.login.as_ref().zip(self.login.as_ref())
                         .is_some_and(|(a, b)| same_authenticated_binding(a, b)), "standby identity mismatch");
-                    let caps = spare.request("capabilities", json!({
+                    // A server restart can invalidate both paths. Do not park the
+                    // idle worker for a full business RPC on a dead standby.
+                    let caps = tokio::time::timeout(timeout, spare.request("capabilities", json!({
                         "subscribeChanges":1, "acceptEditsCapability":1
-                    })).await?;
+                    }))).await.context("standby confirmation timeout")??;
                     ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
                         && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "standby worker mismatch");
                     let old = std::mem::replace(self, spare);

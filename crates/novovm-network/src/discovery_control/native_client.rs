@@ -1494,11 +1494,28 @@ impl NativeLocatorDiscoveryV1 {
         ensure!(scope.is_relay_only(), "paired lookup requires relay scope");
         let peer = IrohAddressV1 { endpoint_key: key, direct: Vec::new(), relays: self.relays.clone() };
         IrohServiceEndpointV1::validate_address(&peer)?;
-        let lane = scope.connect(&peer).await?;
-        let observer = lane.path_observer();
-        let mut stream = lane.into();
-        let pending = crate::bound_session::peer_time::paired_selection(deadline)?;
-        let offer = request_paired_offer(&mut stream).await?;
+        // A stale relay stream may close before the first offer arrives.
+        // Retry only this read-only selection, on the same pinned endpoint
+        // and within the original deadline. Never retry validation or login.
+        let mut retried = false;
+        let (offer, stream, observer, pending) = loop {
+            scope.check_authority()?;
+            ensure!(std::time::Instant::now() < deadline, "paired selection expired");
+            let lane = scope.connect(&peer).await?;
+            let observer = lane.path_observer();
+            let mut stream = lane.into();
+            let pending = crate::bound_session::peer_time::paired_selection(deadline)?;
+            match request_paired_offer(&mut stream).await {
+                Ok(offer) => break (offer, stream, observer, pending),
+                Err(error) if !retried && crate::carrier_stream::is_carrier_io_failure(&error)
+                    && matches!(error.downcast_ref::<crate::product_service_lease::ServiceOfferStepV2>(),
+                        Some(crate::product_service_lease::ServiceOfferStepV2::Read)) =>
+                {
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         scope.check_authority()?;
         ensure!(offer.sources.is_empty(), "unexpected paired endorsements");
         let lease = offer.lease.context("paired service unavailable")?;
