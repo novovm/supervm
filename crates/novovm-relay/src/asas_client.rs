@@ -10,7 +10,7 @@ use novovm_network::{
     iroh_transport::IrohEndpointOwnerV1,
     native_application::{lane, NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES},
     novorudp::{
-        carrier_io::NativeCarrierPump,
+        carrier_io::ScopedCarrierPump,
         endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
         object_link::{NativeObjectLink, NativeSendPolicy},
         NovoRudpPacingProfile, NovoRudpWindowConfig,
@@ -383,7 +383,7 @@ struct Startup {
 }
 enum Readiness<'a> {
     Udp(tokio::net::UdpSocket),
-    Carrier(NativeCarrierPump<'a>),
+    Carrier(ScopedCarrierPump<'a>),
 }
 impl Readiness<'_> {
     async fn progress(&mut self, peek: &mut [u8]) -> Result<()> {
@@ -441,6 +441,7 @@ struct NativeRecovery<'a> {
     expires: Option<u64>,
     sequence: u64,
     paired_lane: bool,
+    paired_key: Option<[u8; 32]>,
     published_native: bool,
 }
 
@@ -578,6 +579,18 @@ fn native_io_error(error: anyhow::Error) -> anyhow::Error {
     } else {
         error
     }
+}
+fn standby_io_loss(error: &anyhow::Error) -> bool {
+    novovm_network::carrier_stream::is_carrier_io_failure(error)
+        || error.is::<novovm_network::novorudp::carrier::NativeCarrierIoFailure>()
+}
+
+fn standby_matches(expected: &Value, actual: &Value, worker: &Value, caps: &Value) -> bool {
+    same_authenticated_binding(expected, actual)
+        && !worker.is_null()
+        && caps["workerNodeId"] == *worker
+        && caps["changeStream"] == 1
+        && caps["remoteRouteReady"] == true
 }
 fn wall_ms() -> Result<u64> {
     novovm_network::product_rendezvous_daemon::now_ms()
@@ -1237,7 +1250,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        let (mut stream, path, pending) = match selected {
+                        let (stream, path, pending) = match selected {
                             Some((stream, path, pending)) => (stream, path, Some(pending)),
                             None => {
                                 let lane = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
@@ -1249,7 +1262,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                         let mut moved = None;
                         let mut client =
-                            ClientOwnerV1::connect_carrier(&config, &identity, &mut stream, pending).await?;
+                            ClientOwnerV1::connect_carrier(&config, &identity, stream, pending).await?;
                         eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                         let mut stdin = BufReader::new(tokio::io::stdin());
                         let mut startup = Startup::default();
@@ -1327,6 +1340,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: if invited { 0 } else { record.sequence },
                                     paired_lane: invited || (paired.is_some() && scope.is_relay_only() && native.is_none()),
+                                    paired_key: paired,
                                     published_native: native.is_some(),
                                 }),binding, startup,
                             ) => result.context(ClientFailureStage::Stdio),
@@ -1673,16 +1687,16 @@ impl<'a> ClientOwnerV1<'a> {
     async fn connect_carrier(
         config: &ClientConfigV1,
         identity: &novovm_network::product_overlay::TransportIdentity,
-        stream: &'a mut CarrierStreamV1<'_>,
+        mut stream: CarrierStreamV1<'a>,
         pending: Option<novovm_network::bound_session::peer_time::PendingPeerTimeV8>,
     ) -> Result<Self> {
         let (channel, _) = if let Some(selection) = pending {
             novovm_network::bound_session::peer_time::finish_mailbox_native_v8(
-                stream, identity, config.server_key.clone(), selection,
+                &mut stream, identity, config.server_key.clone(), selection,
                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
             ).await
         } else { authenticate_mailbox_native_v8(
-            stream,
+            &mut stream,
             identity,
             config.server_key.clone(),
             Instant::now() + DEADLINE,
@@ -1692,7 +1706,7 @@ impl<'a> ClientOwnerV1<'a> {
         .await }
         .context(ClientFailureStage::Transport)?;
         let (endpoint, pump) =
-            NativeCarrierPump::attach_continuous_v7(stream, channel, vec![STREAM])?;
+            ScopedCarrierPump::attach(stream, channel, vec![STREAM]).await?;
         let mut link = NativeObjectLink::new(
             endpoint,
             vec![lane(STREAM, domain(), MAX_WIRE_BYTES * 2)?],
@@ -1710,6 +1724,38 @@ impl<'a> ClientOwnerV1<'a> {
             pulse_timeout: None,
             login: None,
         })
+    }
+    // One replacement per failed standby. No directory, desktop input, old
+    // request or cached login enters this future. UDP stays in the main loop.
+    async fn replace_standby(
+        route: NativeRecovery<'a>,
+        expected: Value,
+        worker: Value,
+    ) -> Result<Self> {
+        let cfg = route.config;
+        ensure!(route.paired_lane && route.scope.is_relay_only() && cfg.carrier_fallback,
+            "standby requires a paired relay");
+        let key = route.paired_key.context("missing paired endpoint")?;
+        let discovery = cfg.discovery.as_ref().context("missing paired discovery")?;
+        let uca = cfg.uca.as_ref().context("standby requires UCA")?;
+        tokio::time::timeout(DEADLINE, async {
+            let (record, stream, observer, pending) = discovery.request_paired_invitation_v1(
+                route.scope, Instant::now() + DEADLINE, key, &cfg.server_key, route.identity,
+            ).await?;
+            ensure!(carrier_fallback_route(cfg, &record)?.endpoint_key == key, "standby endpoint changed");
+            let mut next = ClientOwnerV1::connect_carrier(cfg, route.identity, stream, Some(pending)).await?;
+            next.login(cfg, uca, route.identity).await?;
+            let login = next.login.clone().context("standby login missing")?;
+            ensure!(same_authenticated_binding(&expected, &login), "standby login changed");
+            let caps = next.request("capabilities", json!({
+                "subscribeChanges":1, "acceptEditsCapability":1
+            })).await?;
+            ensure!(standby_matches(&expected, &login, &worker, &caps), "standby worker changed");
+            ensure!(matches!(observer.selected(),
+                Some(novovm_network::iroh_transport::IrohSelectedPathV1::Relay { .. })),
+                "standby is not relayed");
+            Ok(next)
+        }).await.context("standby replacement timed out")?
     }
     async fn login(
         &mut self,
@@ -1950,7 +1996,7 @@ impl<'a> ClientOwnerV1<'a> {
         &mut self,
         mut input: R,
         mut output: W,
-        recovery: Option<NativeRecovery<'_>>,
+        recovery: Option<NativeRecovery<'a>>,
         mut binding: Option<(UdpSocket, SocketAddr, Instant, novovm_network::novorudp::stun::Handoff)>,
         mut startup: Startup,
     ) -> Result<()> {
@@ -2472,6 +2518,8 @@ impl<'a> ClientOwnerV1<'a> {
         let mut peek = vec![0; 65536];
         let mut previous = None;
         let mut standby: Option<(Self, NativeRecovery<'_>, tokio::sync::watch::Receiver<()>)> = None;
+        let mut replacing = None;
+        let mut renew = None;
         let mut spare_peek = vec![0; 65536];
         let mut reverse_wake = novovm_network::native_application::ReversePulseWake::default();
         let mut carrier_watch = novovm_network::native_application::CarrierPulseWatch::default();
@@ -2479,12 +2527,31 @@ impl<'a> ClientOwnerV1<'a> {
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let mut transport_error = None;
-            let mut spare_failed = false;
+            let mut spare_error = None;
+            if let Some((route, wake)) = renew.take() {
+                if let (Some(login), Some(worker)) = (self.login.clone(), subscribed_worker.clone()) {
+                    replacing = Some((Box::pin(Self::replace_standby(route, login, worker)), route, wake));
+                }
+            }
             let read = tokio::select! {
+                result = async { replacing.as_mut().unwrap().0.as_mut().await }, if replacing.is_some() => {
+                    let (_, route, wake) = replacing.take().unwrap();
+                    match result {
+                        Ok(spare) if matches!(self.readiness, Readiness::Udp(_)) && standby.is_none()
+                            && spare.login.as_ref().zip(self.login.as_ref()).is_some_and(|(x,y)| same_authenticated_binding(x,y)) => {
+                            standby = Some((spare, route, wake));
+                            carrier_watch = Default::default();
+                            reverse_wake = Default::default();
+                            eprintln!("ASAS standby reauthenticated");
+                        }
+                        _ => eprintln!("ASAS standby replacement failed"),
+                    }
+                    None
+                }
                 result = async {
                     standby.as_mut().unwrap().0.readiness.progress(&mut spare_peek).await
                 }, if standby.is_some() => {
-                    spare_failed = result.is_err();
+                    spare_error = result.err();
                     None
                 }
                 // A single IPC reader owns framing and monotonic IDs across the swap.
@@ -2552,9 +2619,15 @@ impl<'a> ClientOwnerV1<'a> {
             let wall = wall_ms()?;
             let mut standby_pulse = None;
             if let Some((spare, _, _)) = &mut standby {
-                if spare_failed || spare.link.poll(wall, now, 64).is_err()
-                    || !matches!(spare.application.poll_subscribed(&mut spare.link, now), Ok(None)) {
-                    standby = None;
+                let status = if let Some(error) = spare_error { Err(error) } else {
+                    spare.link.poll(wall, now, 64)
+                        .and_then(|_| spare.application.poll_subscribed(&mut spare.link, now))
+                };
+                if !matches!(status, Ok(None)) {
+                    let (_, route, wake) = standby.take().unwrap();
+                    if status.as_ref().is_err_and(standby_io_loss) {
+                        renew = Some((route, wake));
+                    }
                     eprintln!("ASAS standby unavailable");
                 } else {
                     // Same subscription. Only the active transport delivers notices.
@@ -2819,8 +2892,11 @@ impl<'a> ClientOwnerV1<'a> {
                     };
                     tokio::select! {
                         response = &mut original => response,
-                        _ = drain => {
-                            standby = None;
+                        lost = drain => {
+                            let (_, route, wake) = standby.take().unwrap();
+                            if lost.as_ref().is_err_and(standby_io_loss) {
+                                renew = Some((route, wake));
+                            }
                             eprintln!("ASAS standby unavailable during request");
                             original.await
                         }
@@ -3060,6 +3136,25 @@ mod tests {
             assert_eq!(pulse_deadline(unknown), Duration::from_secs(9));
         }
         assert_eq!(pulse_deadline(Some(1500)), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn replacement_standby_requires_authenticated_identity_worker_and_subscription() {
+        let login = json!({"version":1, "status":"authenticated", "identity":"owner",
+            "revision":"1", "service":"service", "device":"device", "uca_number":"101220"});
+        let worker = json!("same-worker");
+        let caps = json!({"workerNodeId":worker, "changeStream":1, "remoteRouteReady":true});
+        assert!(standby_matches(&login, &login, &worker, &caps));
+        for field in ["workerNodeId", "remoteRouteReady", "changeStream"] {
+            let mut invalid = caps.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(!standby_matches(&login, &login, &worker, &invalid));
+        }
+        let mut changed = login.clone();
+        changed["revision"] = "2".into();
+        assert!(!standby_matches(&login, &changed, &worker, &caps));
+        assert!(!standby_matches(&login, &login, &json!("other-worker"), &caps));
+        assert!(!standby_io_loss(&anyhow::anyhow!("authentication failed")));
     }
 
     #[test]

@@ -191,6 +191,50 @@ pub struct NativeCarrierPump<'a> {
     #[cfg(feature = "tls-transport")]
     locator_writing: Option<Writing<'a>>,
 }
+
+/// A replaceable lane in the existing authenticated scope. The pinned driver
+/// owns the stream and keeps both borrowed frame futures alive across selects.
+/// It is advanced by the application owner only. Dropping it closes the lane.
+pub struct ScopedCarrierPump<'a> {
+    driver: Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>,
+    advanced: tokio::sync::mpsc::Receiver<()>,
+}
+
+impl<'a> ScopedCarrierPump<'a> {
+    pub async fn attach(
+        mut stream: CarrierStreamV1<'a>,
+        channel: BoundSecureChannelV1,
+        streams: Vec<u64>,
+    ) -> Result<(NativeEndpoint, Self)> {
+        let (tx, ready) = tokio::sync::oneshot::channel();
+        // Only progress notifications cross this boundary. The original
+        // pump owns framing, authentication and backpressure throughout.
+        let (notify, advanced) = tokio::sync::mpsc::channel(1);
+        let mut driver = Box::pin(async move {
+            let (endpoint, mut pump) =
+                NativeCarrierPump::attach_continuous_v7(&mut stream, channel, streams)?;
+            tx.send(endpoint).map_err(|_| anyhow::anyhow!("carrier owner dropped"))?;
+            loop {
+                pump.progress().await?;
+                notify.send(()).await.context("carrier owner closed")?;
+            }
+        });
+        let endpoint = tokio::select! {
+            biased;
+            result = &mut driver => { result?; anyhow::bail!("carrier ended during attach") }
+            result = ready => result.context("carrier attachment dropped")?,
+        };
+        Ok((endpoint, Self { driver, advanced }))
+    }
+
+    pub async fn progress(&mut self) -> Result<()> {
+        tokio::select! {
+            biased;
+            result = &mut self.driver => result,
+            change = self.advanced.recv() => change.context("carrier owner ended"),
+        }
+    }
+}
 impl<'a> NativeCarrierPump<'a> {
     #[cfg(feature = "iroh-transport")]
     pub fn attach_relayed_v1(
