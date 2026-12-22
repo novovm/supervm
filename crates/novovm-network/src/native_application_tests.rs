@@ -233,3 +233,17 @@ fn retired_link_deadline_and_oversized_body_fail_closed() -> Result<()> {
     assert!(!client.binding.peer.is_current());
     Ok(())
 }
+
+#[test]
+fn reverse_loss_notifies_once_per_authenticated_pulse() {
+    let start = Instant::now();
+    let mut last = None;
+    let due = start + PULSE_INTERVAL * 2;
+    assert!(!lost_reverse_pulse(&mut last, due));
+    last = Some(start);
+    assert!(!lost_reverse_pulse(&mut last, start + PULSE_INTERVAL));
+    assert!(lost_reverse_pulse(&mut last, due));
+    assert!(!lost_reverse_pulse(&mut last, due + DEADLINE));
+    last = Some(due);
+    assert!(lost_reverse_pulse(&mut last, due + PULSE_INTERVAL * 2));
+}

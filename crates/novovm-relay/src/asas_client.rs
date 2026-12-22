@@ -2369,6 +2369,7 @@ impl<'a> ClientOwnerV1<'a> {
             };
             let now = Instant::now();
             let wall = wall_ms()?;
+            let mut peer_wake = false;
             if let Some((spare, _, _)) = &mut standby {
                 if spare_failed || spare.link.poll(wall, now, 64).is_err()
                     || !matches!(spare.application.poll_subscribed(&mut spare.link, now), Ok(None)) {
@@ -2376,7 +2377,7 @@ impl<'a> ClientOwnerV1<'a> {
                     eprintln!("ASAS standby unavailable");
                 } else {
                     // Same subscription. Only the active transport delivers notices.
-                    spare.application.take_changes();
+                    peer_wake = spare.application.take_changes() & crate::asas_route::LOCATOR_CHANGE != 0;
                 }
             }
             if transport_error.is_none() {
@@ -2410,8 +2411,14 @@ impl<'a> ClientOwnerV1<'a> {
                     // Optional keepalive cannot take down the authenticated standby.
                     let _ = self.application.probe_idle_subscription(&mut self.link, now);
                 }
-                if io_failed || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
-                    if !io_failed { eprintln!("ASAS native idle deadline"); }
+                // A coalesced hint cannot displace a healthy native link by itself.
+                // Require local silence as well, then use the same authenticated
+                // capabilities check and single recovery owner as a local timeout.
+                let corroborated = peer_wake && self.link.peer_last_authenticated(0)
+                    .is_some_and(|last| last.elapsed() >= novovm_network::native_application::PULSE_INTERVAL * 2);
+                if io_failed || corroborated || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
+                    if corroborated { eprintln!("ASAS native mutual silence"); }
+                    else if !io_failed { eprintln!("ASAS native idle deadline"); }
                     let (mut spare, route, wake) = standby.take().context("native unavailable; no replay")?;
                     ensure!(spare.login.as_ref().zip(self.login.as_ref())
                         .is_some_and(|(a, b)| same_authenticated_binding(a, b)), "standby identity mismatch");

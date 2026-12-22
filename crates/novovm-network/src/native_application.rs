@@ -96,10 +96,42 @@ pub struct AuthenticatedApplicationPeerV1 {
     channel_binding: [u8; 32],
     pulse: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
+    recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
+
     source: Option<std::net::SocketAddr>,
     validity: NativeSessionValidity,
 }
+struct RecoveryNotice {
+    changes: std::sync::Weak<std::sync::atomic::AtomicU8>,
+    validity: NativeSessionValidity,
+    bit: u8,
+}
+
+fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2) {
+        // Rearm only on receipt of a newer authenticated reverse pulse.
+        *last = None;
+        return true;
+    }
+    false
+}
+
 impl AuthenticatedApplicationPeerV1 {
+    /// Pair subscriptions only after the service has authorized the same principal.
+    /// No request bytes, credentials or private addresses cross this weak link.
+    pub fn signal_loss_via(&self, standby: &Self, bit: u8) {
+        if self.authenticated_udp_source().is_none() || !standby.is_current()
+            || standby.source.is_some() || self.id != standby.id || self.session == standby.session
+            || !bit.is_power_of_two() || bit == IDLE_PULSE {
+            return;
+        }
+        let _ = self.recovery.set(RecoveryNotice {
+            changes: Arc::downgrade(&standby.changes),
+            validity: standby.validity.clone(),
+            bit,
+        });
+    }
+
     /// Coalesced invalidation only. Data still requires a fresh authorized read.
     pub fn notify_change(&self, bits: u8) {
         self.changes
@@ -226,6 +258,7 @@ struct Binding {
     session: [u8; 16],
     last_notice: Instant,
     reverse_sequence: u64,
+    last_reverse: Option<Instant>,
     change_sequence: u64,
     next: u64,
     busy: bool,
@@ -260,6 +293,7 @@ impl Binding {
                 channel_binding: binding.finalize().into(),
                 pulse: Arc::default(),
                 changes: Arc::default(),
+                recovery: Arc::default(),
                 source: match link.peer_route(peer)? {
                     crate::novorudp::carrier::NativeRoute::Udp(addr) => Some(addr),
                     _ => None,
@@ -269,6 +303,7 @@ impl Binding {
             session,
             last_notice: Instant::now(),
             reverse_sequence: 0,
+            last_reverse: None,
             change_sequence: 0,
             next: 0,
             busy: false,
@@ -393,6 +428,13 @@ impl NativeApplicationDispatcherV1 {
             if binding.busy || !binding.peer.is_current() {
                 continue;
             }
+            if lost_reverse_pulse(&mut binding.last_reverse, now) {
+                if let Some(target) = binding.peer.recovery.get().filter(|t| t.validity.is_current()) {
+                    if let Some(changes) = target.changes.upgrade() {
+                        changes.fetch_or(target.bit, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
             let mut bits = binding.peer.take_changes();
             if bits == 0
                 && binding
@@ -478,6 +520,7 @@ impl NativeApplicationDispatcherV1 {
                     .is_ok_and(|(kind, data)| &kind == CHANGED && data == [IDLE_PULSE])
             {
                 binding.reverse_sequence = sequence + 1;
+                binding.last_reverse = Some(now);
                 if now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
                     binding.peer.notify_change(IDLE_PULSE);
                 }

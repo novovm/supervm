@@ -375,6 +375,17 @@ impl RouteDriverV1 {
                         value["changeStream"] = 1.into();
                         if pulse {
                             work.peer.enable_idle_pulse();
+                            if work.peer.authenticated_udp_source().is_some() && self.login.is_some() {
+                                let mut matching = subscriptions.values().filter(|(principal, peer, opted)| {
+                                    *opted && principal == &work.principal && peer.id() == work.peer.id()
+                                        && peer.is_current() && peer.authenticated_udp_source().is_none()
+                                });
+                                if let Some((_, spare, _)) = matching.next() {
+                                    if matching.next().is_none() {
+                                        work.peer.signal_loss_via(spare, LOCATOR_CHANGE);
+                                    }
+                                }
+                            }
                             value["nativeIdlePulse"] = 1.into();
                             if work.peer.authenticated_udp_source().is_some() {
                                 value["nativeReversePulse"] = 1.into();
