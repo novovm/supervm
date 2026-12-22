@@ -53,6 +53,12 @@ pub fn run(args: NativeGenesisArgs) -> Result<(), CtlError> {
 }
 
 fn approval_version(manifest: &UcaGenesisManifestV2) -> u32 {
+    if manifest.genesis.protocol_commitment
+        == novovm_node::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(
+        )
+    {
+        return 4;
+    }
     if cfg!(feature = "consensus-qualification")
         && manifest.genesis.protocol_commitment
             == novovm_node::native_pipeline::service::config::identity_only_protocol()
@@ -162,7 +168,7 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
             "signing_context_hex": hex(plan.signing_context()),
             "canonical_manifest_hex": hex(&canonical),
             "canonical_manifest_bytes": canonical.len(),
-            "canonical_manifest_format": if approval_version(&manifest) == 3 { "v4-identity-only-qualification" } else { "v3-ordered-record-commitments" },
+            "canonical_manifest_format": match approval_version(&manifest) {4=>"v4-uca-halo2-b2",3=>"v4-identity-only-qualification",_=>"v3-ordered-record-commitments"},
             "observed_signing_domain": hex(&domain),
             "required_approvals": required_approvals,
             "required_approvals_total": total,
@@ -200,9 +206,11 @@ fn assemble_economic(args: &AssembleEconomicArgs) -> Result<Review, CtlError> {
     let manifest = settings.assemble().map_err(|error| {
         CtlError::InvalidArgument(format!("economic genesis inputs: {error:#}"))
     })?;
-    let plan = manifest.prepare_approvals().map_err(|error| {
-        CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
-    })?;
+    let plan = manifest
+        .prepare_approvals_for_version(approval_version(&manifest))
+        .map_err(|error| {
+            CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
+        })?;
     let bytes = serde_json::to_vec(&manifest).map_err(|error| {
         CtlError::FileWriteFailed(format!("economic genesis manifest: {error}"))
     })?;
@@ -210,6 +218,7 @@ fn assemble_economic(args: &AssembleEconomicArgs) -> Result<Review, CtlError> {
     Ok(Review {
         metadata: json!({
             "action": "assemble-economic",
+            "initialization_version": approval_version(&manifest),
             "output": args.output,
             "public_input_sha256": hex(&Sha256::digest(&input)),
             "manifest_sha256": hex(&Sha256::digest(&bytes)),
@@ -461,7 +470,8 @@ fn verify(
         .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
     // Original compiler verifies independent identity/asset purpose signatures,
     // policy, initial effects and root. No second encoding/tree implementation.
-    let compile = || manifest.compile(&runtime, domain, &approvals);
+    let compile =
+        || manifest.compile_for_version(approval_version(manifest), &runtime, domain, &approvals);
     #[cfg(feature = "consensus-qualification")]
     let result = if approval_version(&manifest) == 3 {
         manifest.verify_identity_only(&runtime, domain, &approvals)

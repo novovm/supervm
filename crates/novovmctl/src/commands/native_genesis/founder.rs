@@ -193,11 +193,13 @@ pub(super) fn public(args: &FounderPublicArgs) -> Result<Review, CtlError> {
 
 pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, CtlError> {
     let manifest = read_manifest(&args.manifest)?;
-    let domain = manifest.signing_domain().map_err(|error| {
-        InvalidArgument(format!(
-            "original economic genesis signing domain: {error:#}"
-        ))
-    })?;
+    let domain = manifest
+        .signing_domain_for_version(super::approval_version(&manifest))
+        .map_err(|error| {
+            InvalidArgument(format!(
+                "original economic genesis signing domain: {error:#}"
+            ))
+        })?;
     if !is_economic_genesis(&manifest) || parse_digest(&args.expected_domain)? != domain {
         return Err(InvalidArgument(
             "founder enrollment requires the reviewed economic genesis domain".into(),
