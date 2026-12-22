@@ -26,6 +26,19 @@ fn read_view(path: &Path) -> Result<GenesisView> {
     Ok(serde_json::from_slice(&b)?)
 }
 fn main() -> Result<()> {
+    // Keep the native prover off the small Windows executable entry stack.
+    if std::env::args_os().len() == 9 {
+        return std::thread::Builder::new()
+            .name("h0-issuance".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(run)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("H0 issuance worker panicked"))?;
+    }
+    run()
+}
+
+fn run() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     const USAGE: &str = concat!(
         "novovm-genesis-issue MANIFEST DOMAIN_HEX APPROVALS FOUNDER_VIEW TREASURY_VIEW AOEM_DLL SHA256 OUTPUT",
