@@ -1375,6 +1375,17 @@ async fn bind_carrier_endpoint(
     );
     let mut report = NetReportConfig::default();
     report.captive_portal_check = false;
+    // For an application-bound physical relay, loss of the peer does
+    // not close the local TCP connector. Use the subscribed path cadence
+    // for QUIC liveness only. Leave ingress and RPC budgets unchanged.
+    let cadence = (Duration::from_secs(5), TRANSPORT_IDLE_TIMEOUT);
+    #[cfg(windows)]
+    let cadence = if config.relay_loopback.is_some() {
+        let pulse = crate::native_application::PULSE_INTERVAL;
+        (pulse, pulse * 4)
+    } else {
+        cadence
+    };
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
@@ -1382,8 +1393,8 @@ async fn bind_carrier_endpoint(
         .receive_window(65536u32.into())
         .send_window(128 * 1024)
         .max_remote_nat_traversal_addresses(8)
-        .max_idle_timeout(Some(TRANSPORT_IDLE_TIMEOUT.try_into()?))
-        .keep_alive_interval(Duration::from_secs(5))
+        .max_idle_timeout(Some(cadence.1.try_into()?))
+        .keep_alive_interval(cadence.0)
         .datagram_receive_buffer_size(None)
         .build();
     let mut builder = Endpoint::builder(presets::Minimal)

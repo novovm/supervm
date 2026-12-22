@@ -401,8 +401,9 @@ impl NativeApplicationDispatcherV1 {
                     .load(std::sync::atomic::Ordering::Acquire)
                 && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
                 && link.peer_last_authenticated(index).is_some_and(|last| {
-                    let idle = now.saturating_duration_since(last);
-                    idle >= PULSE_INTERVAL && idle < DEADLINE
+                    // A reverse ACK proves inbound liveness, not that the
+                    // subscriber received our most recent forward notice.
+                    now.saturating_duration_since(last) < DEADLINE
                 })
             {
                 bits = IDLE_PULSE;

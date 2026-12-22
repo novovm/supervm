@@ -2115,10 +2115,11 @@ impl<'a> ClientOwnerV1<'a> {
                                 if std::mem::take(&mut private_retry)
                                     && (flight.silent || flight.challenged_timeout)
                                 {
-                                    // A silent mapping can be dead even when STUN still
-                                    // reports it. Give the single retry a new dynamic
-                                    // binding; keep challenged flights on their socket.
-                                    if flight.silent && cfg.bind_address.port() == 0 {
+                                    // Both eligible failures end the previous flight.
+                                    // Its delayed challenges must not enter the new
+                                    // transcript. Bind before dropping the old socket,
+                                    // then measure and dial on that same fresh socket.
+                                    if cfg.bind_address.port() == 0 {
                                         if flight.ipv4.is_some() && cfg.bind_address.ip().is_unspecified() {
                                             let bind = SocketAddr::from(([0; 4], 0));
                                             if let Ok(fresh) = bind_asas_udp(bind) {
