@@ -5,7 +5,13 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
+[[bin]]
+name = "novovm-genesis-issue"
+path = "src/bin/novovm-genesis-issue.rs"
+required-features = ["native-client", "sha2"]
+
 [features]
+sha2 = ["dep:sha2"]
 payment-delivery-qualification = ["dep:sha2"]
 k13-uca32-six-research = ["k13-uca32", "novovm-protocol/k13-uca32-six-research", "novovm-exec/k13-uca32-six-research"]
 k13-uca32 = ["novovm-exec/k13-uca32", "novovm-protocol/k13-uca32"]
