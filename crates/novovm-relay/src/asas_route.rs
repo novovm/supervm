@@ -92,6 +92,7 @@ impl NativeApplicationHandlerV1 for Handler {
                     "cancel",
                     "claude_input",
                     "login_begin",
+                    "login_resume",
                     "login_complete"
                 ]
                 .contains(&request.operation.as_str()),
@@ -272,15 +273,16 @@ impl RouteDriverV1 {
                     principal == &work.principal && peer.id() == work.peer.id() && peer.is_current());
             // Only the fixed read-only subscription may accompany a device proof.
             // Never take an operation, principal or worker input from this flag.
-            let initial = operation == "login_complete"
-                && input.get("initialHealth") == Some(&Value::from(1));
-            if initial {
+            let resume = operation == "login_resume";
+            let initial = resume || (operation == "login_complete"
+                && input.get("initialHealth") == Some(&Value::from(1)));
+            if initial && !resume {
                 input.as_object_mut().unwrap().remove("initialHealth");
             }
-            let reverse = initial && work.peer.authenticated_udp_source().is_some()
-                && input.as_object_mut().and_then(|v| v.remove("nativeReverseDial")) == Some(1.into());
-            let split_pulse = reverse && input.as_object_mut()
-                .and_then(|v| v.remove("separateUdpPulses")) == Some(1.into());
+            let reverse = resume || (initial && work.peer.authenticated_udp_source().is_some()
+                && input.as_object_mut().and_then(|v| v.remove("nativeReverseDial")) == Some(1.into()));
+            let split_pulse = resume || (reverse && input.as_object_mut()
+                .and_then(|v| v.remove("separateUdpPulses")) == Some(1.into()));
             let locator = initial || operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -308,6 +310,7 @@ impl RouteDriverV1 {
             let result = async {
                 let mut operation = operation.as_str();
                 let mut completion = None;
+                let mut original = None;
                 if let Some(gate) = &mut self.login {
                     // Start alongside the authority lookup for a pinned carrier peer.
                     // Release the result only after the bound session passes authorization.
@@ -315,13 +318,25 @@ impl RouteDriverV1 {
                     {
                         self.binding.request();
                     }
-                    if let Some(mut response) = gate.request(&work.peer, operation, &input).await?
+                    let authorized = if resume {
+                        let channels: [u8; 32] = serde_json::from_value(input.clone())?;
+                        let source = subscriptions.values().find(|(principal, peer, opted)|
+                            *opted && principal == &work.principal
+                            && work.peer.native_continuation(peer).ok() == Some(channels))
+                            .context("no matching carrier subscription")?.1.clone();
+                        let response = gate.resume_native(&work.peer, &source, channels).await?;
+                        original = Some(source);
+                        Some(response)
+                    } else {
+                        gate.request(&work.peer, operation, &input).await?
+                    };
+                    if let Some(mut response) = authorized
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if compact {
                             response = novovm_network::native_application::compact_login_challenge(response)?;
                         }
-                        if operation == "login_complete" && response["status"] == "authenticated" {
+                        if (resume || operation == "login_complete") && response["status"] == "authenticated" {
                             // Only after the bound proof and the live session are verified.
                             if work.peer.authenticated_udp_source().is_none() {
                                 if let Some(addr) = candidate.and_then(|a| self.binding.return_once(a)) {
@@ -337,14 +352,19 @@ impl RouteDriverV1 {
                             }
                         }
                         if !initial {
+                            if operation == "login_complete" && work.peer.authenticated_udp_source().is_none() {
+                                response["nativeContinuation"] = 1.into();
+                            }
                             return Ok(serde_json::to_vec(&response)?);
                         }
                         ensure!(response["status"] == "authenticated", "initial login rejected");
                         completion = Some(response);
                         operation = "capabilities";
                         input = serde_json::json!({"subscribeChanges":1,"acceptEditsCapability":1});
-                        ensure!(gate.request(&work.peer, operation, &input).await?.is_none()
-                            && work.peer.is_current(), "initial subscription not authorized");
+                        // No await or caller-controlled operation between the fresh
+                        // grant read and this fixed, read-only initial subscription.
+                        ensure!(work.peer.is_current() && gate.status(&work.peer)["status"] == "authenticated",
+                            "initial subscription not authorized");
                     }
                 } else {
                     ensure!(
@@ -366,7 +386,7 @@ impl RouteDriverV1 {
                     .await?;
                 stage = "reply";
                 ensure!(
-                    work.peer.is_current(),
+                    work.peer.is_current() && original.as_ref().is_none_or(|p| p.is_current()),
                     "ASAS session retired while executing; no replay"
                 );
                 if operation == "capabilities" {
@@ -449,9 +469,12 @@ impl RouteDriverV1 {
                         value = novovm_network::native_application::native_handoff_receipt(&login, value)?;
                     } else if value["changeStream"] == 1 {
                         value["carrierDeviceReference"] = 1.into();
+                        login["nativeContinuation"] = 1.into();
                     }
-                    login["initialHealth"] = value;
-                    value = login;
+                    if !resume {
+                        login["initialHealth"] = value;
+                        value = login;
+                    }
                 }
                 let bytes = serde_json::to_vec(&value)?;
                 ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");

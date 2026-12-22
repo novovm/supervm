@@ -126,6 +126,16 @@ impl PairedPathRetry {
         pulse > failed_at && self.last.is_none_or(|at|
             pulse.saturating_duration_since(at) >= self.delay)
     }
+
+    /// A paired flight that used its entire transport budget has already
+    /// occupied the only repair slot. Count that time as pacing for the
+    /// next exchange, without resetting exponential backoff for short misses.
+    /// The owner must classify the failure as transport-only before calling.
+    pub fn permits_after_flight(&self, failed_at: Instant, pulse: Instant, budget: Duration) -> bool {
+        self.permits(failed_at, pulse) || (pulse > failed_at
+            && self.last.is_some_and(|at| failed_at.saturating_duration_since(at)
+                >= budget.max(PULSE_INTERVAL * 2)))
+    }
 }
 
 #[test]
@@ -143,6 +153,13 @@ fn paired_repair_consumes_only_a_fresh_live_pulse_after_backoff() {
     assert!(retry.permits(second, second + PULSE_INTERVAL * 4));
     // A pulse consumed during a challenged flight cannot cause another dial.
     assert!(!retry.permits(second + PULSE_INTERVAL * 6, second + PULSE_INTERVAL * 5));
+    for _ in 0..4 { retry.attempted(second); }
+    let budget = Duration::from_secs(10);
+    let end = second + budget;
+    assert!(!retry.permits_after_flight(end, end, budget));
+    assert!(!retry.permits_after_flight(end - PULSE_INTERVAL, end, budget));
+    assert!(retry.permits_after_flight(end, end + PULSE_INTERVAL, budget));
+    assert!(!retry.permits(end, end + PULSE_INTERVAL));
 }
 
 /// Only arm after a negotiated, authenticated pulse. Do not infer loss
@@ -295,6 +312,20 @@ fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 impl AuthenticatedApplicationPeerV1 {
+    /// Bind a live relay and a newly authenticated UDP lane in the same
+    /// direction. This is a channel selector, never a bearer credential.
+    /// Both peers must independently possess the same two live bindings.
+    pub fn native_continuation(&self, carrier: &Self) -> Result<[u8; 32]> {
+        ensure!(self.authenticated_udp_source().is_some() && carrier.source.is_none()
+            && self.id == carrier.id && self.session != carrier.session,
+            "unrelated continuation channels");
+        let mut hash = Sha256::new();
+        hash.update(b"NOVOVM/NOVONET/native-continuation/v1\0");
+        hash.update(carrier.channel_binding()?);
+        hash.update(self.channel_binding()?);
+        Ok(hash.finalize().into())
+    }
+
     /// Pair subscriptions only after the service has authorized the same principal.
     /// No request bytes, credentials or private addresses cross this weak link.
     pub fn signal_loss_via(&self, standby: &Self, bit: u8) {
@@ -733,7 +764,10 @@ impl NativeApplicationDispatcherV1 {
             {
                 binding.last_reverse = Some(now);
                 binding.reverse_attempted = false;
-                if now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
+                // Respond immediately to the first valid subscription pulse.
+                // Sequence 0 is one-shot, so loss or duplicate packets cannot
+                // repeatedly override the idle cadence.
+                if sequence == 0 || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
                     binding.peer.notify_change(IDLE_PULSE);
                 }
             }
@@ -917,7 +951,8 @@ impl NativeApplicationClientV1 {
         if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
             || binding.peer.authenticated_udp_source().is_none()
-            || now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL
+            || (binding.reverse_sequence != 0
+                && now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL)
             // ACKs and inbound notices do not prove the reverse pulse arrived.
             // Pace independently, but never revive an expired peer.
             || !link.peer_last_authenticated(self.peer).is_some_and(|last|

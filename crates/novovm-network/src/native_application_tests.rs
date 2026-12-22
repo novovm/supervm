@@ -216,6 +216,21 @@ async fn real_udp_application_roundtrip_preserves_utf8_and_exact_authenticated_p
     let claimant = &route.bindings[&0].peer;
     assert!(claimant.authenticates_mldsa65_key(b.local_identity()));
     assert_eq!(claimant.channel_binding()?, service.channel_binding()?);
+    // Model the other already-authenticated endpoint pair with a different
+    // transport session. Both sides calculate the same channel selector.
+    let mut source = service.clone();
+    let mut remote_source = claimant.clone();
+    for carrier in [&mut source, &mut remote_source] {
+        carrier.source = None;
+        carrier.session[0] ^= 1;
+        carrier.channel_binding[0] ^= 1;
+    }
+    let selected = service.native_continuation(&source)?;
+    assert_eq!(selected, claimant.native_continuation(&remote_source)?);
+    assert!(claimant.native_continuation(&source).is_err());
+    assert!(service.native_continuation(&service).is_err());
+    source.channel_binding[0] ^= 2;
+    assert_ne!(selected, service.native_continuation(&source)?);
     let (_, mut other) = pair()?;
     let new_session = NativeApplicationClientV1::attach(&mut other, 0, STREAM, DOMAIN)?;
     assert_ne!(
@@ -224,6 +239,7 @@ async fn real_udp_application_roundtrip_preserves_utf8_and_exact_authenticated_p
     );
     assert!(NativeApplicationClientV1::attach(&mut b, 0, STREAM, DOMAIN).is_err());
     drop(b);
+    assert!(service.native_continuation(&source).is_err());
     assert!(!service.authenticates_mldsa65_key(a.local_identity()));
     assert!(service.channel_binding().is_err());
     assert!(client.authenticated_peer().is_err());

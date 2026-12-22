@@ -312,8 +312,8 @@ struct Session {
     challenge: LoginChallengeV1,
     number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
-    // Only the already verified public bytes. A UDP handoff still needs its
-    // own current grant, one-use challenge, signature and new session.
+    // The signed challenge remains the original authorization evidence.
+    // The authenticated transport for this subscription is always peer.
     public_key: Vec<u8>,
 }
 pub(super) struct LoginGate {
@@ -323,6 +323,48 @@ pub(super) struct LoginGate {
     sessions: BTreeMap<Binding, Session>,
 }
 impl LoginGate {
+    /// Only the route owner can supply a previously subscribed carrier.
+    /// The UDP handshake has already verified possession of the same device
+    /// key. Recheck the live grant once, without replaying a signed challenge.
+    pub(super) async fn resume_native(
+        &mut self,
+        peer: &AuthenticatedApplicationPeerV1,
+        carrier: &AuthenticatedApplicationPeerV1,
+        channels: [u8; 32],
+    ) -> Result<Value> {
+        self.sessions.retain(|_, s| s.peer.is_current());
+        self.pending.retain(|_, p| p.peer.is_current() && Instant::now() < p.until);
+        let binding = (peer.id().to_owned(), peer.session_id());
+        ensure!(peer.native_continuation(carrier)? == channels
+            && !self.pending.contains_key(&binding) && !self.sessions.contains_key(&binding)
+            && self.pending.len() + self.sessions.len() < 64, "invalid native continuation");
+        let source = self.sessions.get(&(carrier.id().to_owned(), carrier.session_id()))
+            .context("carrier not authenticated")?;
+        let proof = &source.challenge;
+        let selector = &proof.selector;
+        ensure!(proof.session == carrier.session_id()
+            && peer.native_continuation(&source.peer)? == channels
+            && peer.authenticates_mldsa65_key(&source.public_key)
+            && selector.device == key_ref(&source.public_key)?
+            && selector.service == key_ref(self.identity.public_key())?
+            && selector.application == application_id()
+            && (selector.chain_id, selector.genesis) == self.authority.domain(),
+            "continuation identity changed");
+        let view = self.authority.read(selector, source.number.as_deref()).await?;
+        ensure!(view.permits_device_at_observed_height(selector, proof.revision)
+            && carrier.is_current() && peer.native_continuation(&source.peer)? == channels,
+            "continuation grant revoked or channel retired");
+        let result = Self::authenticated(proof, source.number.as_deref());
+        let session = Session {
+            challenge: proof.clone(),
+            number: source.number.clone(),
+            public_key: source.public_key.clone(),
+            peer: peer.clone(),
+        };
+        self.sessions.insert(binding, session);
+        Ok(result)
+    }
+
     pub(super) fn locator(&self) -> Option<super::ObservationAuthority> {
         self.authority.locator()
     }

@@ -551,6 +551,7 @@ pub struct ClientOwnerV1<'a> {
     application: NativeApplicationClientV1,
     readiness: Readiness<'a>,
     pulse_timeout: Option<Duration>,
+    native_continuation: bool,
     login: Option<Value>,
 }
 #[derive(Debug)]
@@ -617,6 +618,7 @@ fn private_lease_ended(paired: bool, expires: Option<u64>, now: u64, budget: Dur
 // Allow a retransmitted offer a full return trip before changing endpoints.
 // A challenged connection continues under the normal handshake lifetime.
 const CACHED_OFFER_WINDOW: Duration = Duration::from_millis(1200);
+const DISCOVERED_FLIGHT: Duration = Duration::from_secs(10);
 fn offer_retry(budget: Duration) -> Duration {
     (budget / 3).clamp(Duration::from_millis(1), Duration::from_millis(800))
 }
@@ -1573,7 +1575,7 @@ impl ClientOwnerV1<'static> {
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
         let first_offer = Instant::now();
         let lifetime = if config.discovery.is_some() {
-            budget.max(Duration::from_secs(10))
+            budget.max(DISCOVERED_FLIGHT)
         } else {
             budget
         };
@@ -1698,6 +1700,7 @@ impl ClientOwnerV1<'static> {
             application,
             readiness: Readiness::Udp(readiness),
             pulse_timeout: None,
+            native_continuation: false,
             login: None,
         };
         Ok(owner)
@@ -1742,6 +1745,7 @@ impl<'a> ClientOwnerV1<'a> {
             application,
             readiness: Readiness::Carrier(pump),
             pulse_timeout: None,
+            native_continuation: false,
             login: None,
         })
     }
@@ -1887,9 +1891,37 @@ impl<'a> ClientOwnerV1<'a> {
                 obj.remove("nativeIdlePulseMs");
             }
         }
+        self.native_continuation = matches!(self.readiness, Readiness::Carrier(_))
+            && response.as_object_mut().and_then(|v| v.remove("nativeContinuation")) == Some(1.into());
         self.login = Some(response);
         Ok(health)
     }
+    fn continuation_source(&self) -> Option<novovm_network::native_application::AuthenticatedApplicationPeerV1> {
+        if !self.native_continuation || !matches!(self.readiness, Readiness::Carrier(_)) {
+            return None;
+        }
+        self.application.authenticated_peer().ok().cloned()
+    }
+
+    async fn subscribe_native(
+        &mut self, config: &ClientConfigV1, uca: &ClientUcaV1,
+        key: &novovm_network::product_overlay::TransportIdentity, path: LoginPath,
+        source: Option<&novovm_network::native_application::AuthenticatedApplicationPeerV1>,
+    ) -> Result<Option<Value>> {
+        let Some(carrier) = source else {
+            return self.login_with_mapping(config, uca, key, None, None, path).await;
+        };
+        let peer = self.application.authenticated_peer()?.clone();
+        let channels = peer.native_continuation(carrier)?;
+        peer.enable_separate_udp_pulses();
+        let health = self.request("login_resume", json!(channels)).await?;
+        ensure!(peer.native_continuation(carrier)? == channels
+            && health["ucaLogin"]["status"] == "authenticated"
+            && health["nativeReversePulse"] == 1, "native continuation retired");
+        self.login = Some(health["ucaLogin"].clone());
+        Ok(Some(health))
+    }
+
     pub(crate) async fn request(&mut self, operation: &str, input: Value) -> Result<Value> {
         ensure!(
             [
@@ -1900,6 +1932,7 @@ impl<'a> ClientOwnerV1<'a> {
                 "cancel",
                 "claude_input",
                 "login_begin",
+                "login_resume",
                 "login_complete"
             ]
             .contains(&operation),
@@ -1920,7 +1953,7 @@ impl<'a> ClientOwnerV1<'a> {
         if subscribe {
             input["nativeIdlePulse"] = 1.into();
         }
-        let trace_auth = matches!(operation, "login_begin" | "login_complete")
+        let trace_auth = matches!(operation, "login_begin" | "login_complete" | "login_resume")
             && std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
         let path = if matches!(self.readiness, Readiness::Udp(_)) { "udp" } else { "carrier" };
         let payload = serde_json::to_vec(&json!({"operation":operation,"input":input}))?;
@@ -2067,7 +2100,8 @@ impl<'a> ClientOwnerV1<'a> {
         type Refresh = (SocketAddr, Instant, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
         let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<Refresh>(1);
         let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at, handoff)| (socket, addr, at, handoff))));
-        let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>, reuse: Option<(Self, bool, Value)>| {
+        let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>, reuse: Option<(Self, bool, Value)>,
+            source: Option<novovm_network::native_application::AuthenticatedApplicationPeerV1>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
                     config: cfg,
@@ -2224,7 +2258,13 @@ impl<'a> ClientOwnerV1<'a> {
                                             }
                                             result = pulses.changed() => {
                                                 result.context("paired pulse subscription ended")?;
-                                                if repair.permits(failed_at, *pulses.borrow_and_update()) {
+                                                let fresh = *pulses.borrow_and_update();
+                                                let allowed = if flight.challenged_timeout {
+                                                    repair.permits_after_flight(failed_at, fresh, DISCOVERED_FLIGHT)
+                                                } else {
+                                                    repair.permits(failed_at, fresh)
+                                                };
+                                                if allowed {
                                                     break;
                                                 }
                                             }
@@ -2239,6 +2279,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 let now = Instant::now();
                                 last_exchange = Some(now);
                                 repair.attempted(now);
+                                flight.challenged_timeout = false;
                                 flight.handoff = None;
                                 // Reserve the previous tuple until the exchange has
                                 // finished. Never feed delayed fragments to a new flight.
@@ -2465,7 +2506,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         refresh_tx.try_send((own, start, reply)).ok()?;
                                         Some((answer.await.ok()??, start))
                                     };
-                                    let auth = direct.login_with_mapping(cfg, uca, key, None, None, handoff_login);
+                                    let auth = direct.subscribe_native(cfg, uca, key, handoff_login, source.as_ref());
                                     tokio::pin!(auth, renew);
                                     let deadline = Instant::now() + DEADLINE;
                                     let mut refreshing = true;
@@ -2573,7 +2614,7 @@ impl<'a> ClientOwnerV1<'a> {
         // Launch it only after the desktop subscription proves the worker.
         let mut initial_spare = recovery.filter(|r| r.paired_lane
             && matches!(self.readiness, Readiness::Udp(_))).map(|r| (r, wake.clone()));
-        let promote = probe(recovery, wake, None);
+        let promote = probe(recovery, wake, None, self.continuation_source());
         tokio::pin!(promote);
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some() && initial_spare.is_none();
@@ -2648,7 +2689,7 @@ impl<'a> ClientOwnerV1<'a> {
                         // A carrier request may have outlived the candidate. Keep
                         // the latest signed sequence and expiry across the retry.
                         // Move the same receiver back, preserving unseen changes without replay.
-                        promote.set(probe(Some(route), wake, None));
+                        promote.set(probe(Some(route), wake, None, self.continuation_source()));
                         probing = true;
                         continue;
                     }
@@ -2656,6 +2697,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let native = Self {
                         link: direct.link, application: direct.application, login: direct.login,
                         readiness: Readiness::Udp(socket), pulse_timeout: direct.pulse_timeout,
+                        native_continuation: false,
                     };
                     standby = Some((std::mem::replace(self, native), route, wake));
                     reverse_wake = Default::default();
@@ -2912,7 +2954,7 @@ impl<'a> ClientOwnerV1<'a> {
                     }
                     let old = std::mem::replace(self, spare);
                     let worker = subscribed_worker.clone().context("missing subscription")?;
-                    promote.set(probe(Some(route), wake, Some((old, !io_failed, worker))));
+                    promote.set(probe(Some(route), wake, Some((old, !io_failed, worker)), self.continuation_source()));
                     probing = true;
                     changes |= 3;
                     eprintln!("ASAS B transport resumed: authenticated-carrier");
@@ -2936,6 +2978,7 @@ impl<'a> ClientOwnerV1<'a> {
                 "B IPC frame bound"
             );
             let request: Request = serde_json::from_slice(&frame)?;
+            ensure!(request.operation != "login_resume", "internal transport operation");
             frame.clear();
             ensure!(
                 request.id <= 9_007_199_254_740_991 && previous.is_none_or(|id| request.id > id),
