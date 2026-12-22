@@ -85,6 +85,13 @@ impl Mapping {
         if !public(addr) || addr.port() < 1024 {
             return None;
         }
+        self.refresh_local_candidate().await?;
+        self.return_once(addr)
+    }
+
+    /// Refresh the mapping on the active link without scheduling another
+    /// punch. The authenticated control exchange owns the remote response.
+    pub async fn refresh_local_candidate(&self) -> Option<SocketAddr> {
         let done = self.2.notified();
         tokio::pin!(done);
         done.as_mut().enable();
@@ -103,7 +110,7 @@ impl Mapping {
         if self.0.lock().ok()?.hint?.1 < start {
             return None;
         }
-        self.return_once(addr)
+        self.candidate()
     }
 
     pub fn request(&self) {

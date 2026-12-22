@@ -2200,40 +2200,61 @@ impl<'a> ClientOwnerV1<'a> {
                                 // while authenticating, never with a competing reader.
                                 let measurement = private_hint.take().and_then(|(target, sequence, at)| {
                                     if target != addr || sequence != route.sequence
-                                        || at.elapsed() < Duration::from_secs(15) / 2 {
+                                        || at.elapsed() < Duration::from_secs(5) {
                                         return None;
                                     }
                                     let observed = novovm_network::novorudp::stun::Mapping::default();
                                     direct.link.enable_binding_hints(observed.clone()).ok()?;
                                     let start = Instant::now();
-                                    observed.request();
                                     Some((observed, start))
                                 });
-                                // A private candidate cannot outlive its authenticated hint.
-                                // Do not let an optional probe consume the business deadline.
-                                let remaining = route.expires.map(|until| {
-                                    Duration::from_millis(until.saturating_sub(wall_ms().unwrap_or(u64::MAX)))
-                                }).unwrap_or(DEADLINE).min(DEADLINE);
-                                let auth = direct.login_with_mapping(cfg, uca, key, None, None, true);
-                                let health = tokio::time::timeout(remaining, auth).await
-                                    .context("candidate expired during login")??
-                                    .context("missing native subscription")?;
+                                // Drive the fresh binding on the login socket. The carrier may
+                                // confirm the same mapping while the native reply is in flight.
+                                // Never restart login, or extend its original RPC deadline.
+                                let health = {
+                                    let renew = async {
+                                        let (observed, start) = measurement?;
+                                        let own = observed.refresh_local_candidate().await?;
+                                        if own.ip() == addr.ip() || !own.is_ipv4() || own.port() < 1024 {
+                                            return None;
+                                        }
+                                        let (reply, answer) = tokio::sync::oneshot::channel();
+                                        refresh_tx.try_send((own, start, reply)).ok()?;
+                                        Some((answer.await.ok()??, start))
+                                    };
+                                    let auth = direct.login_with_mapping(cfg, uca, key, None, None, true);
+                                    tokio::pin!(auth, renew);
+                                    let deadline = Instant::now() + DEADLINE;
+                                    let mut refreshing = true;
+                                    loop {
+                                        let budget = deadline.saturating_duration_since(Instant::now());
+                                        let remaining = route.expires.map(|until| {
+                                            Duration::from_millis(until.saturating_sub(wall_ms().unwrap_or(u64::MAX)))
+                                        }).unwrap_or(budget).min(budget);
+                                        ensure!(!remaining.is_zero(), "candidate expired during login");
+                                        tokio::select! {
+                                            biased;
+                                            _ = tokio::time::sleep(remaining) => {
+                                                eprintln!("ASAS native login deadline");
+                                                anyhow::bail!("candidate expired during login");
+                                            }
+                                            renewed = &mut renew, if refreshing => {
+                                                refreshing = false;
+                                                if let Some((next, start)) = renewed {
+                                                    ensure!(route.current()?, "expired private binding");
+                                                    route.expires = Some(renewed_private_expiry(
+                                                        addr, Some(next), start.elapsed(), wall_ms()?
+                                                    ).context("changed private binding")?);
+                                                }
+                                            }
+                                            result = &mut auth => break result?.context("missing native subscription")?,
+                                        }
+                                    }
+                                };
                                 ensure!(
-                                    direct
-                                        .login
-                                        .as_ref()
-                                        .is_some_and(|new| same_authenticated_binding(login, new)),
+                                    direct.login.as_ref().is_some_and(|new| same_authenticated_binding(login, new)),
                                     ClientFailureStage::CompletionBinding
                                 );
-                                let renewal = measurement.and_then(|(observed, start)| {
-                                    let own = observed.candidate()?;
-                                    if own.ip() == addr.ip() || !own.is_ipv4() || own.port() < 1024 {
-                                        return None;
-                                    }
-                                    let (reply, answer) = tokio::sync::oneshot::channel();
-                                    refresh_tx.try_send((own, start, reply)).ok()?;
-                                    Some((answer, start))
-                                });
                                 ensure!(health.get("ucaLogin") == direct.login.as_ref()
                                     && health["nativeIdlePulse"] == 1, "native login binding changed");
                                 if health["nativeReversePulse"] == 1 {
@@ -2246,22 +2267,6 @@ impl<'a> ClientOwnerV1<'a> {
                                         && direct.pulse_timeout.is_some(),
                                     "native subscription not confirmed"
                                 );
-                                if let Some((answer, start)) = renewal {
-                                    // An absent refresh cannot invalidate a still-fresh
-                                    // route. A changed mapping must never promote it.
-                                    let response = tokio::time::timeout(
-                                        pulse, answer
-                                    ).await;
-                                    if let Ok(Ok(Some(next))) = response {
-                                        if next != addr {
-                                            route.address = None;
-                                            continue;
-                                        }
-                                        route.expires = Some(renewed_private_expiry(
-                                            addr, Some(next), start.elapsed(), wall_ms()?
-                                        ).unwrap_or(0));
-                                    }
-                                }
                                 if !route.current()? {
                                     continue;
                                 }
