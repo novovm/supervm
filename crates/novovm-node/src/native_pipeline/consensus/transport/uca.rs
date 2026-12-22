@@ -401,7 +401,10 @@ fn legacy_profile(context: &BatchContext, policy: &DirectNovFeePolicy) -> Result
 pub(crate) fn stored_body(stored: &StoredCandidate, limits: DecodeLimits) -> Result<Message> {
     let context = *stored.context();
     let composite = native_v4(&context) || uca_registration::is_profile(&context);
-    if composite && stored.spend_outputs().is_none() {
+    if (composite
+        || crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(&context))
+        && stored.spend_outputs().is_none()
+    {
         let message = Message::Body {
             context,
             raw_transactions: stored.raw_transactions().to_vec(),

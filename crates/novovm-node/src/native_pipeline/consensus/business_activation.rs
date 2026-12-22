@@ -393,7 +393,16 @@ fn first_enrollment_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> 
     })
 }
 
+#[cfg(feature = "iroh-transport")]
+struct ResidentB2 {
+    profile: PrivateNovPaymentActivationProfileV1,
+    facade: std::sync::Arc<novovm_exec::AoemExecFacade>,
+    library_sha256: String,
+}
+
 pub(crate) struct BusinessSchedule {
+    #[cfg(feature = "iroh-transport")]
+    b2: Option<ResidentB2>,
     pub(in crate::native_pipeline) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
     boundaries: Vec<VerifiedBusinessActivation>,
@@ -409,6 +418,70 @@ pub(crate) fn rules(context: &BatchContext) -> BusinessRules {
 }
 
 impl BusinessSchedule {
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn resident_b2(
+        config: &BusinessActivationConfig,
+        genesis: &BatchContext,
+        policy: &DirectNovFeePolicy,
+        validators: &ValidatorSet,
+        library: &std::path::Path,
+    ) -> Result<Self> {
+        let profile = config
+            .private_payment_profile
+            .as_ref()
+            .filter(|p| p.delegated_b2)
+            .ok_or_else(|| anyhow::anyhow!("missing delegated B2 activation"))?;
+        let mut schedule =
+            Self::verify_for_execution_follower(config, genesis, policy, validators)?;
+        // The pin comes from the operator, never the peer or the library itself.
+        let library_sha256 = std::env::var("NOVOVM_B2_AOEM_SHA256")
+            .map_err(|_| anyhow::anyhow!("missing resident B2 AOEM pin"))?
+            .to_ascii_lowercase();
+        let (facade, _) = novovm_relay::transport_identity::load_qualified_facade_and_verifier(
+            library,
+            &library_sha256,
+        )?;
+        schedule.b2 = Some(ResidentB2 {
+            profile: profile.clone(),
+            facade: std::sync::Arc::new(facade),
+            library_sha256,
+        });
+        Ok(schedule)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn b2_request(
+        &self,
+        ctx: &BatchContext,
+        rows: &[Vec<u8>],
+        policy: &DirectNovFeePolicy,
+    ) -> Result<crate::native_pipeline::pipeline::BatchRequest> {
+        let b2 = self
+            .b2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("private body without resident B2 runtime"))?;
+        let payment = b2.profile.payment_rules(policy)?;
+        let next = private_payment_business_rules(&payment, ctx.protocol_commitment);
+        ensure!(
+            self.active_boundary(ctx.height)
+                .is_some_and(|a| a.next == next)
+                && rules(ctx) == next,
+            "B2 activation mismatch"
+        );
+        let verification =
+            crate::native_pipeline::business::native_business::PrivatePaymentVerification {
+                rules: payment.bind_execution(*ctx)?,
+                facade: b2.facade.clone(),
+                library_sha256: b2.library_sha256.clone(),
+            };
+        crate::native_pipeline::pipeline::BatchRequest::from_private_payment(
+            rows.to_vec(),
+            *ctx,
+            policy.clone(),
+            verification,
+        )
+    }
+
     fn active_boundary(&self, height: u64) -> Option<&BusinessActivation> {
         self.boundaries
             .iter()
@@ -548,6 +621,8 @@ impl BusinessSchedule {
             previous = activation.next;
         }
         Ok(Self {
+            #[cfg(feature = "iroh-transport")]
+            b2: None,
             genesis_timestamp_ms: domain.timestamp_unix_ms,
             genesis_rules,
             boundaries,
