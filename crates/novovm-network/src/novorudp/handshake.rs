@@ -89,7 +89,17 @@ impl NativeHandshake {
         retry: Duration,
         initiate: Option<bool>,
     ) -> Result<Self> {
-        let remote = remote.into();
+        ensure!(remote_key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+            "native handshake requires an ML-DSA-65 public key");
+        Self::for_peer(identity, peer_id_from_mldsa65_public_key_v1(&remote_key),
+            remote.into(), now, ttl, retry, initiate)
+    }
+
+    /// Only a previously authenticated peer slot can supply this pin.
+    pub(super) fn for_peer(
+        identity: TransportIdentity, remote_peer: String, remote: NativeRoute,
+        now: Instant, ttl: Duration, retry: Duration, initiate: Option<bool>,
+    ) -> Result<Self> {
         remote.validate()?;
         ensure!(
             !retry.is_zero() && retry < ttl && ttl <= Duration::from_secs(60),
@@ -97,11 +107,6 @@ impl NativeHandshake {
         );
         let ttl_ms = u64::try_from(ttl.as_millis())?;
         ensure!(ttl_ms > 0, "submillisecond handshake lifetime");
-        ensure!(
-            remote_key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
-            "native handshake requires an ML-DSA-65 public key"
-        );
-        let remote_peer = peer_id_from_mldsa65_public_key_v1(&remote_key);
         let local = identity.peer_id();
         ensure!(local != remote_peer, "native self handshake");
         // One deterministic initiator, not two competing sessions per peer.
@@ -475,6 +480,10 @@ impl NativeHandshake {
     #[cfg(test)]
     pub(super) fn outgoing_wire_for_test(&self) -> Option<&[u8]> {
         self.outgoing.as_deref()
+    }
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn verified_inbound_offer(&self) -> bool {
+        !self.is_initiator && self.cached_offer.is_some()
     }
     pub fn is_ready(&self) -> bool {
         self.ready

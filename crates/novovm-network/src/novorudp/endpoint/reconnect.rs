@@ -125,6 +125,61 @@ impl NativeEndpoint {
             .any(|p| p.reconnect.as_ref().is_some_and(|r| r.source == source))
     }
 
+    // One in-flight exchange on the last authenticated tuple. No address
+    // input, routing authority, replay cache or peer quota is created here.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn reverse_application(
+        &mut self, index: usize, client: Option<&TransportIdentity>, now: Instant,
+        lifetime: Duration,
+    ) -> Result<()> {
+        let source = self.peer_route(index)?;
+        ensure!(matches!(source, NativeRoute::Udp(_)) && self.configured.is_none()
+            && self.recovery_authority.is_none(), "reverse dial requires application UDP");
+        let peer = self.peers.get_mut(&index).context("missing peer")?;
+        ensure!(peer.session.is_some() && !peer.observation_only && peer.configured_key.is_none()
+            && peer.reconnect.is_none(), "reverse dial unavailable");
+        let identity = if let Some(identity) = client {
+            ensure!(self.open.is_none() && peer.streams.is_none()
+                && identity.public_key() == self.local_key, "reverse listener mismatch");
+            identity
+        } else {
+            let open = self.open.as_ref().context("missing admission policy")?;
+            ensure!(open.reconnect_v1 && peer.streams.is_some(), "reverse reconnect disabled");
+            &open.identity
+        };
+        let handshake = NativeHandshake::for_peer(identity.clone(), peer.id.to_string(), source,
+            now, lifetime, lifetime / 8, Some(client.is_none()))?;
+        peer.reconnect = Some(PendingReconnect {
+            source, handshake, recovery_locator: None, session: None, deadline: now + lifetime,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn reverse_offer_received(&self, now: Instant) -> bool {
+        self.open.is_none() && self.configured.is_none() && self.peers.get(&0)
+            .and_then(|peer| peer.reconnect.as_ref())
+            .is_some_and(|p| now < p.deadline && p.handshake.verified_inbound_offer())
+    }
+
+    // Only the single-peer application client may take the responder
+    // side. The service still requires the first allowed encrypted frame.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn finish_reverse_application(&mut self, now: Instant) -> Option<NativeSessionChange> {
+        if self.open.is_some() || self.configured.is_some() || self.peers.len() != 1 { return None; }
+        let peer = self.peers.get_mut(&0)?;
+        let previous = peer.session.as_ref()?.session_id();
+        let pending = peer.reconnect.as_mut()?;
+        if now >= pending.deadline || self.sources.get(&pending.source) != Some(&0) { return None; }
+        let current = pending.session.as_ref()?.session_id();
+        if previous == current || !pending.handshake.is_ready() { return None; }
+        let pending = peer.reconnect.take()?;
+        peer.handshake = Some(pending.handshake);
+        peer.session = pending.session;
+        peer.last_authenticated = now;
+        Some(NativeSessionChange { peer: 0, previous, current })
+    }
+
     pub(super) fn expire_reconnects(&mut self, now: Instant) {
         // Unconfirmed first contact cannot occupy a listener slot forever.
         // Handles remain monotonic; established/configured peers are untouched.
@@ -440,6 +495,8 @@ impl NativeEndpoint {
         wall_ms: u64,
         now: Instant,
     ) -> Option<(NativeReceivedFrame, Option<NativeSessionChange>)> {
+        // A manually armed client commits at its idle boundary only.
+        if self.open.is_none() && self.configured.is_none() { return None; }
         let index = self.peers.iter().find_map(|(&i, p)| {
             p.reconnect
                 .as_ref()

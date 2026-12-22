@@ -1498,6 +1498,8 @@ impl NativeLocatorDiscoveryV1 {
         // Retry only this read-only selection, on the same pinned endpoint
         // and within the original deadline. Never retry validation or login.
         let mut retried = false;
+        let trace = std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let dial = std::time::Instant::now();
         let (offer, stream, observer, pending) = loop {
             scope.check_authority()?;
             ensure!(std::time::Instant::now() < deadline, "paired selection expired");
@@ -1505,8 +1507,13 @@ impl NativeLocatorDiscoveryV1 {
             let observer = lane.path_observer();
             let mut stream = lane.into();
             let pending = crate::bound_session::peer_time::paired_selection(deadline)?;
+            if trace { eprintln!("route-ms paired-dial={}", dial.elapsed().as_millis()); }
+            let read = std::time::Instant::now();
             match request_paired_offer(&mut stream).await {
-                Ok(offer) => break (offer, stream, observer, pending),
+                Ok(offer) => {
+                    if trace { eprintln!("route-ms invitation-transfer={}", read.elapsed().as_millis()); }
+                    break (offer, stream, observer, pending)
+                },
                 Err(error) if !retried && crate::carrier_stream::is_carrier_io_failure(&error)
                     && matches!(error.downcast_ref::<crate::product_service_lease::ServiceOfferStepV2>(),
                         Some(crate::product_service_lease::ServiceOfferStepV2::Read)) =>

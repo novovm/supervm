@@ -26,6 +26,49 @@ fn drive_handshake(
     anyhow::bail!("handshake did not finish its bounded continuation flight")
 }
 
+#[cfg(feature = "iroh-transport")]
+#[test]
+fn reverse_application_dial_without_carrier_requires_confirmation() -> Result<()> {
+    let now = Instant::now();
+    let server = crate::test_identity::key(61);
+    let client = crate::test_identity::key(62);
+    let mut y = NativeEndpoint::listen_clients(UdpSocket::bind("127.0.0.1:0")?,
+        server.clone(), 1, vec![17], budget())?;
+    y.enable_client_reconnect_v1()?;
+    let mut c = NativeEndpoint::connect_client(UdpSocket::bind("127.0.0.1:0")?,
+        client.clone(), NativePeer { key: server.public_key().to_vec(), address: y.local_addr()? },
+        budget(), 1000, now)?;
+    drive_handshake(&mut c, &mut y, 1000, now, false)?;
+    let frame = |s| NovoRudpTransportFrameV0::new(NovoRudpTransportFrameKindV0::Data,
+        s, 17, 3, 4, 0, vec![9; 10]);
+    let old = c.session_id(0).unwrap();
+    c.try_send(0, &frame(old))?;
+    y.poll(1010, now + Duration::from_millis(10), 64)?;
+    assert_eq!(y.session_id(0), Some(old));
+    let ttl = Duration::from_secs(3);
+    let start = now + Duration::from_secs(4);
+    assert!(c.reverse_application(0, Some(&server), start, ttl).is_err());
+    c.reverse_application(0, Some(&client), start, ttl)?;
+    assert_eq!(c.poll(5000, start, 64)?.handshakes_sent, 0);
+    y.reverse_application(0, None, start, ttl)?;
+    assert!(y.reverse_application(0, None, start, ttl).is_err());
+    for tick in 0..250 {
+        let t = start + Duration::from_millis(tick * 10);
+        y.poll(5000 + tick * 10, t, 64)?;
+        c.poll(5000 + tick * 10, t, 64)?;
+        assert_eq!(y.session_id(0), Some(old));
+        if let Some(change) = c.finish_reverse_application(t) {
+            assert_ne!(change.current, old);
+            assert_eq!(change.previous, old);
+            c.try_send(0, &frame(change.current))?;
+            y.poll(5000 + tick * 10, t, 64)?;
+            assert_eq!(y.session_id(0), Some(change.current));
+            return Ok(());
+        }
+    }
+    anyhow::bail!("reverse handshake not confirmed")
+}
+
 #[test]
 fn client_reconnect_requires_fresh_possession_and_keeps_old_session_until_confirmed() -> Result<()>
 {

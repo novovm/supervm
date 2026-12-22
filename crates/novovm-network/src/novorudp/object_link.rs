@@ -695,6 +695,24 @@ impl NativeObjectLink {
     pub fn peer_route(&self, peer: usize) -> Result<super::carrier::NativeRoute> {
         self.endpoint.peer_route(peer)
     }
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn reverse_application(&mut self, peer: usize,
+        client: Option<&crate::product_overlay::TransportIdentity>, now: Instant) -> Result<()> {
+        self.endpoint.reverse_application(peer, client, now, crate::native_application::PULSE_INTERVAL * 2)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn finish_reverse_application(&mut self, now: Instant) -> Result<bool> {
+        let Some(change) = self.endpoint.finish_reverse_application(now) else { return Ok(false) };
+        let _ = self.process_poll(NativePoll { session_changes: vec![change], ..Default::default() }, now, 64)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub fn reverse_offer_received(&self, now: Instant) -> bool {
+        self.endpoint.reverse_offer_received(now)
+    }
+
     pub fn peer_last_authenticated(&self, peer: usize) -> Option<Instant> {
         self.endpoint.peer_last_authenticated(peer)
     }

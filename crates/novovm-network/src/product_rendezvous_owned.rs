@@ -1177,7 +1177,8 @@ impl Node {
                                         }
                                     }
                                 }
-                                    let paired = request.as_slice() == crate::product_service_lease::PAIRED_V8;
+                                    let paired = request.as_slice() == crate::product_service_lease::PAIRED_V8
+                                        || request.as_slice() == crate::product_service_lease::PAIRED_COMPACT;
                                     let (kind, selected, clock) = tokio::time::timeout_at(selector_deadline, crate::product_service_lease::dispatch_self_owned_node_frame(&mut stream, request, || {
                                         let current = generation.lock().map_err(|_| anyhow::anyhow!("generation unavailable"))?;
                                         let offer = if paired {

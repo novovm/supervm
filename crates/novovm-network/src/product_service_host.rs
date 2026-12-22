@@ -29,6 +29,7 @@ impl CarrierBulk {
 }
 
 pub(crate) const PAIRED_V8: &[u8; 8] = b"NVPAIR08";
+pub(crate) const PAIRED_COMPACT: &[u8; 8] = b"NVPAIR09";
 const REQUEST_V2: &[u8; 8] = b"NVLSRQ02";
 const MAILBOX_REQUEST_V1: &[u8; 8] = b"NVMBOX01";
 const MAILBOX_REQUEST_V2: &[u8; 8] = b"NVMBOX02";
@@ -870,10 +871,40 @@ pub async fn request_mailbox_offer_v3(
 ) -> Result<ServiceLeaseOfferV2> {
     request_offer(stream, MAILBOX_REQUEST_V3).await
 }
+// Carry the exact two fixed-width byte arrays as bytes, not decimal
+// JSON. All remaining signed fields use the original bounded V2 codec.
+fn compact_offer(mut offer: ServiceLeaseOfferV2) -> Result<Vec<u8>> {
+    use crate::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
+    ensure!(offer.version == 2 && offer.sources.is_empty(), "unexpected paired sources");
+    let lease = offer.lease.as_mut().context("missing invitation")?;
+    ensure!(lease.relay_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
+        && lease.signature.len() == MLDSA65_SIGNATURE_BYTES, "invitation width");
+    let mut out = std::mem::take(&mut lease.relay_public_key);
+    out.append(&mut lease.signature);
+    out.extend_from_slice(&encode(&offer)?);
+    ensure!(out.len() <= MAX_OFFER_BYTES, "oversized invitation");
+    Ok(out)
+}
+
+fn unpack_offer(bytes: &[u8]) -> Result<ServiceLeaseOfferV2> {
+    use crate::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
+    let offset = MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES;
+    ensure!(bytes.len() > offset && bytes.len() <= MAX_OFFER_BYTES, "invitation length");
+    let mut offer: ServiceLeaseOfferV2 = serde_json::from_slice(&bytes[offset..])?;
+    ensure!(offer.version == 2 && offer.sources.is_empty(), "unexpected paired sources");
+    let lease = offer.lease.as_mut().context("missing invitation")?;
+    ensure!(lease.relay_public_key.is_empty() && lease.signature.is_empty(), "ambiguous invitation");
+    lease.relay_public_key = bytes[..MLDSA65_PUBLIC_KEY_BYTES].to_vec();
+    lease.signature = bytes[MLDSA65_PUBLIC_KEY_BYTES..offset].to_vec();
+    Ok(offer)
+}
+
 pub(crate) async fn request_paired_offer(
     stream: &mut CarrierStreamV1<'_>,
 ) -> Result<ServiceLeaseOfferV2> {
-    request_offer(stream, PAIRED_V8).await
+    stream.write_frame(PAIRED_COMPACT).await.context(ServiceOfferStepV2::Write)?;
+    let bytes = read_control_message(stream, RESPONSE_CHUNK_V3, MAX_OFFER_BYTES).await?;
+    unpack_offer(&bytes).context(ServiceOfferStepV2::Decode)
 }
 
 async fn request_offer(
@@ -1106,7 +1137,7 @@ pub async fn serve_self_owned_node_selected_v8<T>(
 }
 
 fn self_owned_node_service(request: &[u8], allow_v8: bool) -> Result<NodeServiceV1> {
-    Ok(if (request == MAILBOX_REQUEST_V8 || request == PAIRED_V8) && allow_v8 {
+    Ok(if (request == MAILBOX_REQUEST_V8 || request == PAIRED_V8 || request == PAIRED_COMPACT) && allow_v8 {
         NodeServiceV1::MailboxNativeV8
     } else if request == MAILBOX_REQUEST_V7 {
         NodeServiceV1::MailboxNative
@@ -1153,7 +1184,7 @@ pub(crate) async fn dispatch_self_owned_node_frame<T>(
     Option<T>,
     Option<crate::network_time::ClockAnchorV1>,
 )> {
-    let anchor = if (request.as_slice() == MAILBOX_REQUEST_V8 || request.as_slice() == PAIRED_V8) && allow_v8 {
+    let anchor = if (request.as_slice() == MAILBOX_REQUEST_V8 || request.as_slice() == PAIRED_V8 || request.as_slice() == PAIRED_COMPACT) && allow_v8 {
         crate::network_time::ClockAnchorV1::capture().ok()
     } else {
         None
@@ -1172,12 +1203,15 @@ pub(crate) async fn dispatch_self_owned_node_frame<T>(
     match kind {
         NodeServiceV1::MailboxNativeV8 => {
             native_v8()?;
-            if request == PAIRED_V8 {
+            if request == PAIRED_V8 || request == PAIRED_COMPACT {
                 // Send the existing signed V2 offer instead of a bare selector echo.
                 // Keep the original stream and V8 authentication deadline.
                 let (offer, _) = select()?;
                 ensure!(offer.sources.is_empty() && offer.lease.is_some(), "paired service unavailable");
-                write_control_message(stream, RESPONSE_CHUNK_V3, &encode(&offer)?, MAX_OFFER_BYTES).await?;
+                let bytes = if request == PAIRED_COMPACT {
+                    compact_offer(offer)?
+                } else { encode(&offer)? };
+                write_control_message(stream, RESPONSE_CHUNK_V3, &bytes, MAX_OFFER_BYTES).await?;
             } else {
                 stream.write_frame(MAILBOX_REQUEST_V8).await?;
             }
@@ -1271,6 +1305,10 @@ mod v8_selector_tests {
         assert!(self_owned_node_service(MAILBOX_REQUEST_V8, false).is_err());
         assert!(legacy_node_service(MAILBOX_REQUEST_V8).is_err());
         assert!(legacy_node_service(PAIRED_V8).is_err());
+        assert!(legacy_node_service(PAIRED_COMPACT).is_err());
+        assert!(self_owned_node_service(PAIRED_COMPACT, false).is_err());
+        assert!(matches!(self_owned_node_service(PAIRED_COMPACT, true)?, NodeServiceV1::MailboxNativeV8));
+        assert!(unpack_offer(&[]).is_err());
         assert!(self_owned_node_service(PAIRED_V8, false).is_err());
         assert!(matches!(self_owned_node_service(PAIRED_V8, true)?, NodeServiceV1::MailboxNativeV8));
         assert!(matches!(

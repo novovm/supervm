@@ -1123,6 +1123,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             move |scope| {
                 Box::pin(async move {
                     let mut consumed = None;
+                    eprintln!("route-ms scope-ready={}", started.elapsed().as_millis());
                     let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none());
                     let invited = contact.is_some();
                     let mut selected = None;
@@ -1768,6 +1769,9 @@ impl<'a> ClientOwnerV1<'a> {
         let initial = native_subscription || (initial && mapping.is_some());
         if initial {
             input["initialHealth"] = 1.into();
+            if native_subscription && matches!(self.readiness, Readiness::Udp(_)) {
+                input["nativeReverseDial"] = 1.into();
+            }
             if matches!(self.readiness, Readiness::Carrier(_)) {
                 input["nativeIdlePulse"] = 1.into();
             }
@@ -1848,6 +1852,9 @@ impl<'a> ClientOwnerV1<'a> {
         loop {
             let now = Instant::now();
             let _ = self.link.poll(wall_ms()?, now, 64)?;
+            if self.pulse_timeout.is_some() {
+                self.application.probe_idle_subscription(&mut self.link, now)?;
+            }
             if let Some(bytes) = self.application.poll_subscribed(&mut self.link, now)? {
                 if trace_auth { eprintln!("ASAS auth {path} {operation} reply"); }
                 let mut value: Value = serde_json::from_slice(&bytes)?;
@@ -2343,6 +2350,7 @@ impl<'a> ClientOwnerV1<'a> {
         let mut spare_peek = vec![0; 65536];
         let mut reverse_wake = novovm_network::native_application::ReversePulseWake::default();
         let mut carrier_watch = novovm_network::native_application::CarrierPulseWatch::default();
+        let mut reverse_armed = None;
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let mut transport_error = None;
@@ -2383,12 +2391,18 @@ impl<'a> ClientOwnerV1<'a> {
                     };
                     standby = Some((std::mem::replace(self, native), route, wake));
                     reverse_wake = Default::default();
+                    reverse_armed = None;
                     if let Some(route) = recovery {
                         remember_direct(route.config, route.identity.public_key(), addr);
                     }
                     eprintln!("ASAS B transport promoted: native-udp");
-                    output.write_all(b"{\"changed\":3}\n").await?;
-                    output.flush().await?;
+                    // The same authorized worker remains subscribed. Only actual
+                    // changes warrant a catalog read on the just-opened path.
+                    let pending = standby.as_mut().unwrap().0.application.take_changes() & 3;
+                    if pending != 0 {
+                        output.write_all(format!("{{\"changed\":{pending}}}\n").as_bytes()).await?;
+                        output.flush().await?;
+                    }
                     continue;
                 }
                 Some((own, at, reply)) = refresh_rx.recv(), if probing && subscribed_worker.is_some()
@@ -2461,9 +2475,51 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(timeout) = self.pulse_timeout {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
-                if !io_failed && standby_pulse.is_some_and(|(bits, last)| {
-                    carrier_watch.both_idle(bits, last, self.link.peer_last_authenticated(0), now)
-                }) {
+                let native_last = self.link.peer_last_authenticated(0);
+                let paired_idle = !io_failed && standby_pulse.is_some_and(|(bits, last)| {
+                    carrier_watch.both_idle(bits, last, native_last, now)
+                });
+                let pulse = novovm_network::native_application::PULSE_INTERVAL;
+                if let (Some(route), Some(last)) = (recovery, native_last) {
+                    let age = now.saturating_duration_since(last);
+                    // Arm once per quiet interval, before the failure threshold.
+                    // No external input can select another identity or socket.
+                    if !io_failed && route.paired_lane && age >= pulse && age < timeout
+                        && reverse_armed != Some(last)
+                        && self.application.listen_reverse(&mut self.link, route.identity, now).is_ok() {
+                        reverse_armed = Some(last);
+                    }
+                    // When both channels are silent, allow a fresh offer on the
+                    // original socket within the existing native deadline only.
+                    if !io_failed && (paired_idle || standby.is_none()) && age >= pulse * 2
+                        && reverse_armed == Some(last) && age < timeout {
+                        if self.application.take_reverse(&mut self.link, now)? {
+                            self.pulse_timeout = None;
+                            self.login = None;
+                            let cfg = route.config;
+                            let health = self.login_with_mapping(cfg, cfg.uca.as_ref().context("missing UCA")?,
+                                route.identity, None, None, true).await?.context("missing reverse health")?;
+                            ensure!(expected.as_ref().zip(self.login.as_ref()).is_some_and(|(old,new)|
+                                same_authenticated_binding(old, new))
+                                && health.get("ucaLogin") == self.login.as_ref()
+                                && health["remoteRouteReady"] == true && health["changeStream"] == 1
+                                && subscribed_worker.as_ref() == Some(&health["workerNodeId"])
+                                && health["nativeIdlePulse"] == 1 && health["nativeReversePulse"] == 1,
+                                "reverse authentication mismatch");
+                            self.application.authenticated_peer()?.enable_idle_pulse();
+                            self.pulse_timeout = Some(pulse_deadline(health["nativeIdlePulseMs"].as_u64()));
+                            reverse_wake = Default::default();
+                            reverse_armed = None;
+                            eprintln!("ASAS B transport promoted: native-udp");
+                            eprintln!("route-ms reverse-recovered={}", last.elapsed().as_millis());
+                            output.write_all(b"{\"changed\":3}\n").await?;
+                            output.flush().await?;
+                            continue;
+                        }
+                    }
+                }
+                if paired_idle && !(self.link.reverse_offer_received(now)
+                    && native_last.is_some_and(|t| now.saturating_duration_since(t) < timeout)) {
                     eprintln!("ASAS paired idle deadline");
                     return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
                 }
@@ -2477,7 +2533,8 @@ impl<'a> ClientOwnerV1<'a> {
                 let corroborated = standby.is_some() && reverse_wake.observe_notices(
                     standby_pulse.map_or(0, |(bits, _)| bits), self.link.peer_last_authenticated(0), now,
                 );
-                if io_failed || corroborated || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
+                if io_failed || (corroborated && !paired_idle)
+                    || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     if corroborated { eprintln!("ASAS native mutual silence"); }
                     else if !io_failed { eprintln!("ASAS native idle deadline"); }
                     let (mut spare, route, wake) = standby.take().context("native unavailable; no replay")?;
@@ -2485,11 +2542,46 @@ impl<'a> ClientOwnerV1<'a> {
                         .is_some_and(|(a, b)| same_authenticated_binding(a, b)), "standby identity mismatch");
                     // A server restart can invalidate both paths. Do not park the
                     // idle worker for a full business RPC on a dead standby.
-                    let caps = tokio::time::timeout(timeout, spare.request("capabilities", json!({
-                        "subscribeChanges":1, "acceptEditsCapability":1
-                    }))).await.context("standby confirmation timeout")??;
+                    // Keep draining the original authenticated socket during
+                    // confirmation. A late valid pulse can disprove silence.
+                    let caps = {
+                        let check = tokio::time::timeout(timeout, spare.request("capabilities", json!({
+                            "subscribeChanges":1, "acceptEditsCapability":1
+                        })));
+                        tokio::pin!(check);
+                        let drain = async {
+                            loop {
+                                let t = Instant::now();
+                                let _ = self.link.poll(wall_ms()?, t, 64)?;
+                                ensure!(self.application.poll_subscribed(&mut self.link, t)?.is_none(),
+                                    "unexpected ASAS reply");
+                                tokio::select! {
+                                    result = self.readiness.progress(&mut peek) => { result?; }
+                                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                                }
+                            }
+                            #[allow(unreachable_code)]
+                            Ok::<(), anyhow::Error>(())
+                        };
+                        tokio::pin!(drain);
+                        tokio::select! {
+                            r = &mut check => r,
+                            result = &mut drain, if corroborated && !io_failed => {
+                                result?;
+                                check.await
+                            }
+                        }.context("standby confirmation timeout")??
+                    };
                     ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
                         && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "standby worker mismatch");
+                    if corroborated && !io_failed && self.link.peer_last_authenticated(0)
+                        .is_some_and(|t| t > now && t.elapsed() < pulse) {
+                        standby = Some((spare, route, wake));
+                        reverse_wake = Default::default();
+                        self.application.authenticated_peer()?.notify_change(changes & 3);
+                        eprintln!("ASAS native pulse recovered during standby check");
+                        continue;
+                    }
                     let old = std::mem::replace(self, spare);
                     let Readiness::Udp(socket) = old.readiness else { anyhow::bail!("expected UDP") };
                     drop(old.link);

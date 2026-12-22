@@ -140,6 +140,7 @@ pub struct AuthenticatedApplicationPeerV1 {
     session: [u8; 16],
     channel_binding: [u8; 32],
     pulse: Arc<std::sync::atomic::AtomicBool>,
+    reverse_dial: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
     recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
 
@@ -224,6 +225,10 @@ impl AuthenticatedApplicationPeerV1 {
     pub fn notify_change(&self, bits: u8) {
         self.changes
             .fetch_or(bits, std::sync::atomic::Ordering::Release);
+    }
+    /// Opt in only after the authenticated subscription negotiated reverse dialing.
+    pub fn enable_reverse_dial(&self) {
+        self.reverse_dial.store(true, std::sync::atomic::Ordering::Release);
     }
     pub fn enable_idle_pulse(&self) {
         self.pulse.store(true, std::sync::atomic::Ordering::Release);
@@ -347,6 +352,7 @@ struct Binding {
     last_notice: Instant,
     reverse_sequence: u64,
     last_reverse: Option<Instant>,
+    reverse_attempted: bool,
     change_sequence: u64,
     next: u64,
     busy: bool,
@@ -380,6 +386,7 @@ impl Binding {
                 session,
                 channel_binding: binding.finalize().into(),
                 pulse: Arc::default(),
+                reverse_dial: Arc::default(),
                 changes: Arc::default(),
                 recovery: Arc::default(),
                 source: match link.peer_route(peer)? {
@@ -392,6 +399,7 @@ impl Binding {
             last_notice: Instant::now(),
             reverse_sequence: 0,
             last_reverse: None,
+            reverse_attempted: false,
             change_sequence: 0,
             next: 0,
             busy: false,
@@ -513,22 +521,36 @@ impl NativeApplicationDispatcherV1 {
             index += 1;
         }
         for (&index, binding) in &mut self.bindings {
-            if binding.busy || !binding.peer.is_current() {
-                continue;
+            if !binding.peer.is_current() { continue; }
+            let pulse_enabled = binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire);
+            // Give the server one head start half a pulse before corroboration.
+            // A failed dial never counts as liveness; only fresh authenticated
+            // reverse input can rearm. No standby or directory is required.
+            if !binding.busy && !binding.reverse_attempted
+                && binding.peer.reverse_dial.load(std::sync::atomic::Ordering::Acquire)
+                && binding.last_reverse.is_some_and(|at|
+                    now.saturating_duration_since(at) >= PULSE_INTERVAL + PULSE_INTERVAL / 2)
+                && link.peer_last_authenticated(index).is_some_and(|t| {
+                    let age = now.saturating_duration_since(t);
+                    age >= PULSE_INTERVAL && age < DEADLINE
+                })
+            {
+                binding.reverse_attempted = true;
+                if link.reverse_application(index, None, now).is_ok() {
+                    timing::record("application", format_args!("reverse-dial-started"));
+                }
             }
-            if lost_reverse_pulse(&mut binding.last_reverse, now) {
+            if !binding.busy && lost_reverse_pulse(&mut binding.last_reverse, now) {
                 if let Some(target) = binding.peer.recovery.get().filter(|t| t.validity.is_current()) {
                     if let Some(changes) = target.changes.upgrade() {
                         changes.fetch_or(target.bit, std::sync::atomic::Ordering::Release);
                     }
                 }
             }
-            let mut bits = binding.peer.take_changes();
-            if bits == 0
-                && binding
-                    .peer
-                    .pulse
-                    .load(std::sync::atomic::Ordering::Acquire)
+            // Hold business invalidations until the reply. Control pulses
+            // have a separate sequence and must not wait for a worker.
+            let mut bits = if binding.busy { 0 } else { binding.peer.take_changes() };
+            if bits == 0 && pulse_enabled
                 && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
                 && link.peer_last_authenticated(index).is_some_and(|last| {
                     // A reverse ACK proves inbound liveness, not that the
@@ -609,6 +631,7 @@ impl NativeApplicationDispatcherV1 {
             {
                 binding.reverse_sequence = sequence + 1;
                 binding.last_reverse = Some(now);
+                binding.reverse_attempted = false;
                 if now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
                     binding.peer.notify_change(IDLE_PULSE);
                 }
@@ -693,11 +716,32 @@ impl NativeApplicationClientV1 {
         Ok(&self.binding.peer)
     }
 
+    /// Arm a passive responder only for the original authenticated peer.
+    /// No peer address or unverified key can be supplied by the caller.
+    pub fn listen_reverse(&self, link: &mut NativeObjectLink,
+        identity: &crate::product_overlay::TransportIdentity, now: Instant) -> Result<()> {
+        ensure!(self.pending.is_none() && self.peer == 0 && link.peer_count() == 1
+            && self.authenticated_peer()?.authenticated_udp_source().is_some()
+            && self.binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+            && link.session_id(0) == Some(self.binding.session), "reverse listener not idle");
+        link.reverse_application(0, Some(identity), now)
+    }
+
+    /// A fresh Finished permits login only. Never inherit business permissions.
+    pub fn take_reverse(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<bool> {
+        ensure!(!self.failed && self.pending.is_none() && self.peer == 0 && link.peer_count() == 1
+            && self.binding.peer.is_current() && link.session_id(0) == Some(self.binding.session),
+            "reverse handoff not idle");
+        if !link.finish_reverse_application(now)? { return Ok(false); }
+        *self = Self::attach(link, 0, self.stream, self.domain)?;
+        Ok(true)
+    }
+
     /// Reopen a quiet UDP return path without resending any business frame.
     /// Only inbound authenticated traffic advances the owner's liveness clock.
     pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
         let binding = &mut self.binding;
-        if self.failed || self.pending.is_some()
+        if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
             || binding.peer.authenticated_udp_source().is_none()
             || now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL

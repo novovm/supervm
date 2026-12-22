@@ -271,6 +271,8 @@ impl RouteDriverV1 {
             if initial {
                 input.as_object_mut().unwrap().remove("initialHealth");
             }
+            let reverse = initial && work.peer.authenticated_udp_source().is_some()
+                && input.as_object_mut().and_then(|v| v.remove("nativeReverseDial")) == Some(1.into());
             let locator = initial || operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -375,6 +377,9 @@ impl RouteDriverV1 {
                         value["changeStream"] = 1.into();
                         if pulse {
                             work.peer.enable_idle_pulse();
+                            if reverse && self.login.is_some() {
+                                work.peer.enable_reverse_dial();
+                            }
                             if work.peer.authenticated_udp_source().is_some() && self.login.is_some() {
                                 let mut matching = subscriptions.values().filter(|(principal, peer, opted)| {
                                     *opted && principal == &work.principal && peer.id() == work.peer.id()
