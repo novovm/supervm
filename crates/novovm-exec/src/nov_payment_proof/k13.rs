@@ -58,6 +58,16 @@ impl NovPaymentProofSession {
         key: &[u8],
         signature: &[u8],
     ) -> Result<()> {
+        self.verify_payment_signature(statement, key, signature, SPEND_CONTEXT)
+    }
+
+    fn verify_payment_signature(
+        &mut self,
+        statement: &[u8; 96],
+        key: &[u8],
+        signature: &[u8],
+        context: &[u8],
+    ) -> Result<()> {
         if self.k13_signature.is_none() {
             self.k13_signature = Some(OwnedMldsaVerifier::new(
                 std::sync::Arc::clone(&self.k13_runtime),
@@ -70,7 +80,7 @@ impl NovPaymentProofSession {
             .verify(MldsaVerifyInput {
                 public_key: key,
                 message: statement,
-                context: SPEND_CONTEXT,
+                context,
                 signature,
             })?;
         Ok(())
@@ -253,13 +263,71 @@ impl NovPaymentProofSession {
         payload.extend(fee.minimum.to_be_bytes());
         payload.extend(fee.maximum.to_be_bytes());
         payload.extend(body);
+        self.dispatch_payment(opcode, semantic, result_id, &payload, result_bytes)
+    }
+
+    /// Full B2, never the offline K13 relation. The node supplies the fee
+    /// digest from its authenticated execution profile.
+    pub fn verify_b2_delegated(
+        &mut self,
+        transaction: &PrivateNovTransactionV1<'_>,
+        fee_digest: &[u8; 32],
+    ) -> Result<[u8; 32]> {
+        use novovm_protocol::private_nov_b2 as b2;
+        let auth = b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
+        ensure!(
+            auth.receipt.len() == b2::PROOF_BYTES,
+            "full B2 proof length"
+        );
+        let statement =
+            private_nov_k13::statement(&transaction.public, fee_digest, auth.public_key)?;
+        let public = private_nov_k13::public_bytes(&transaction.public)?;
+        self.verify_payment_signature(
+            &statement,
+            auth.public_key,
+            auth.signature,
+            b2::SPEND_CONTEXT,
+        )?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("NOV B2 sequence exhausted")?;
+        let mut frame =
+            Vec::with_capacity(16 + statement.len() + public.len() + auth.receipt.len());
+        frame.extend(b"AONB0001");
+        frame.extend(self.sequence.to_le_bytes());
+        frame.extend(statement);
+        frame.extend(public);
+        frame.extend(auth.receipt);
+        let result = self.dispatch_payment(
+            101,
+            SEMANTIC,
+            "novovm-nov-payment-b2-verify",
+            &frame,
+            statement.len(),
+        )?;
+        ensure!(
+            result.as_slice() == statement,
+            "AOEM full B2 acknowledgement mismatch"
+        );
+        Ok(statement[64..].try_into()?)
+    }
+
+    fn dispatch_payment(
+        &mut self,
+        opcode: u8,
+        semantic: &[u8],
+        result_id: &str,
+        payload: &[u8],
+        result_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let mut wire = OpsWireV1Builder::new();
         wire.push(OpsWireOp {
             opcode,
             flags: 0,
             reserved: 0,
             key: semantic,
-            value: &payload,
+            value: payload,
             delta: 0,
             expect_version: None,
             plan_id: 0,
