@@ -569,8 +569,10 @@ impl NativeApplicationClientV1 {
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
             || binding.peer.authenticated_udp_source().is_none()
             || now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL
+            // ACKs and inbound notices do not prove the reverse pulse arrived.
+            // Pace independently, but never revive an expired peer.
             || !link.peer_last_authenticated(self.peer).is_some_and(|last|
-                now.saturating_duration_since(last) >= PULSE_INTERVAL)
+                now.saturating_duration_since(last) < DEADLINE)
         {
             return Ok(());
         }

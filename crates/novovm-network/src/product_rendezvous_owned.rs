@@ -952,7 +952,11 @@ impl Node {
                             }
                         }
                     }
-                    if now >= rotate_at {
+                    // The direct listener can be ready before the approved relay.
+                    // Publish that first relay on the existing maintenance tick,
+                    // instead of leaving paired callers without an offer for 60s.
+                    if now >= rotate_at || (endpoint.address.relays.is_empty()
+                        && scope.address().is_ok_and(|a| !a.relays.is_empty())) {
                         // The listener survives network changes. Re-signing its
                         // startup snapshot would preserve stale NAT/interface
                         // candidates forever. Read the SAME endpoint here; the

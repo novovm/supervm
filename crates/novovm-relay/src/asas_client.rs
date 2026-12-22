@@ -2115,36 +2115,36 @@ impl<'a> ClientOwnerV1<'a> {
                                 if std::mem::take(&mut private_retry)
                                     && (flight.silent || flight.challenged_timeout)
                                 {
-                                    // Re-measure once on a clean transport failure, after the
-                                    // listener's existing two-second return-probe guard.
-                                    if let Some(socket) = flight.ipv4.as_ref() {
-                                        tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
-                                        let mapping = novovm_network::novorudp::stun::before_handshake_with_handoff(socket).await;
-                                        if let Some((own, handoff)) = mapping {
-                                            flight.handoff = Some(handoff);
-                                            let at = Instant::now();
-                                            if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
-                                                eprintln!("ASAS binding {} {}", socket.local_addr()?.port(), own.port());
-                                            }
-                                            let (reply, answer) = tokio::sync::oneshot::channel();
-                                            if refresh_tx.try_send((own, at, reply)).is_ok() {
-                                                if let Ok(Ok(Some(next))) = tokio::time::timeout(
-                                                    Duration::from_secs(15), answer
-                                                ).await {
-                                                    let left = Duration::from_secs(15).saturating_sub(at.elapsed());
-                                                    if left.as_millis() > 0 && next.is_ipv4() && next.ip() != own.ip()
-                                                        && next.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(next) {
-                                                        route.address = Some(next);
-                                                        private_hint = Some((next, route.sequence, at));
-                                                        route.expires = Some(wall_ms()?.saturating_add(left.as_millis() as u64));
-                                                        refresh_at = Instant::now() + pulse;
-                                                        immediate = true;
-                                                        eprintln!("ASAS probe refreshed");
-                                                        continue;
-                                                    }
-                                                }
+                                    // A silent mapping can be dead even when STUN still
+                                    // reports it. Give the single retry a new dynamic
+                                    // binding; keep challenged flights on their socket.
+                                    if flight.silent && cfg.bind_address.port() == 0 {
+                                        if flight.ipv4.is_some() && cfg.bind_address.ip().is_unspecified() {
+                                            let bind = SocketAddr::from(([0; 4], 0));
+                                            if let Ok(fresh) = bind_asas_udp(bind) {
+                                                fresh.set_nonblocking(true)?;
+                                                flight.ipv4 = Some(fresh);
+                                                flight.handoff = None;
                                             }
                                         }
+                                    }
+                                    if let Some(socket) = flight.ipv4.as_ref() {
+                                        tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
+                                        if let Some((next, at, handoff)) =
+                                            novovm_network::novorudp::stun::refresh_paired_path(socket, &refresh_tx).await
+                                        {
+                                            flight.handoff = Some(handoff);
+                                            let left = Duration::from_secs(15).saturating_sub(at.elapsed());
+                                            route.address = Some(next);
+                                            private_hint = Some((next, route.sequence, at));
+                                            route.expires = Some(wall_ms()?.saturating_add(left.as_millis() as u64));
+                                            refresh_at = Instant::now() + pulse;
+                                            immediate = true;
+                                            eprintln!("ASAS probe refreshed");
+                                            continue;
+                                        }
+                                        route.address = None;
+                                        private_hint = None;
                                     }
                                 }
                                 if route.expires.is_none() {
