@@ -188,6 +188,36 @@ fn one_ack_drives_all_repair_polls_and_new_identical_snapshot_does_not_rewind() 
 }
 
 #[test]
+fn missing_feedback_rotates_past_the_tail_with_one_probe_per_deadline() -> Result<()> {
+    let (left, right, mut a, mut b) = link()?;
+    let now = Instant::now();
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        vec![7; super::super::fragments::UDP_CHUNK_BYTES + 1],
+        2048,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let (config, pacing) = settings();
+    let mut sender = NativeObjectSender::new(
+        body, a.session_id(), 11, config, pacing, now, Duration::from_secs(5),
+    )?;
+    assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 2);
+    let first = receive(&right, &mut b)?.sequence;
+    let tail = receive(&right, &mut b)?.sequence;
+    assert_ne!(first, tail);
+    for (ms, expected) in [(10, tail), (20, first)] {
+        let at = now + Duration::from_millis(ms);
+        assert_eq!(sender.poll_send(&left, &mut a, at, 8)?, 1);
+        let frame = receive(&right, &mut b)?;
+        assert_eq!(frame.kind, NovoRudpTransportFrameKindV0::Repair);
+        assert_eq!(frame.sequence, expected);
+        assert_eq!(sender.poll_send(&left, &mut a, at, 8)?, 0);
+    }
+    assert_eq!(sender.status(), ObjectSendState::Sending);
+    Ok(())
+}
+
+#[test]
 fn bounded_no_feedback_retries_return_original_body_without_fake_delivery() -> Result<()> {
     let (left, right, mut a, mut b) = link()?;
     let now = Instant::now();

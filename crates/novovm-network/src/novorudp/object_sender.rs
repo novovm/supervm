@@ -771,10 +771,20 @@ impl NativeObjectSender {
                         NovoRudpTransportFrameKindV0::Repair,
                     )
                 } else if sent == 0 {
-                    // Lost feedback/all initial packets: a bounded tail probe lets
-                    // the receiver reconstruct its missing snapshot. No full resend.
+                    // With no snapshot, keep the first tail probe, then rotate
+                    // through the initial flight. A lost reverse ACK must not
+                    // strand the prefix. Only completed writes advance attempts.
+                    let count = self.body.frame_count();
+                    let probe = if self.last_missing.is_none()
+                        && self.initial == count
+                        && !session.is_bound_reliable_carrier()
+                    {
+                        count - 1 - (self.attempts % count as u64) as usize
+                    } else {
+                        count - 1
+                    };
                     (
-                        sample_gap.map_or(self.body.frame_count() - 1, |index| index as usize),
+                        sample_gap.map_or(probe, |index| index as usize),
                         1,
                         NovoRudpTransportFrameKindV0::Repair,
                     )

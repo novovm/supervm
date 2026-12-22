@@ -2412,6 +2412,7 @@ impl<'a> ClientOwnerV1<'a> {
             let now = Instant::now();
             let wall = wall_ms()?;
             let mut peer_wake = false;
+            let mut standby_pulse = None;
             if let Some((spare, _, _)) = &mut standby {
                 if spare_failed || spare.link.poll(wall, now, 64).is_err()
                     || !matches!(spare.application.poll_subscribed(&mut spare.link, now), Ok(None)) {
@@ -2419,7 +2420,10 @@ impl<'a> ClientOwnerV1<'a> {
                     eprintln!("ASAS standby unavailable");
                 } else {
                     // Same subscription. Only the active transport delivers notices.
-                    peer_wake = spare.application.take_changes() & crate::asas_route::LOCATOR_CHANGE != 0;
+                    let notices = spare.application.take_changes();
+                    peer_wake = notices & crate::asas_route::LOCATOR_CHANGE != 0;
+                    // Evaluate only after polling the active socket below.
+                    standby_pulse = Some((notices, spare.link.peer_last_authenticated(0)));
                 }
             }
             if transport_error.is_none() {
@@ -2458,6 +2462,12 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(timeout) = self.pulse_timeout {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
+                if !io_failed && standby_pulse.is_some_and(|(bits, last)| {
+                    carrier_watch.both_idle(bits, last, self.link.peer_last_authenticated(0), now)
+                }) {
+                    eprintln!("ASAS paired idle deadline");
+                    return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
+                }
                 if !io_failed && self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     // Optional keepalive cannot take down the authenticated standby.
                     let _ = self.application.probe_idle_subscription(&mut self.link, now);

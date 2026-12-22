@@ -91,10 +91,29 @@ pub struct CarrierPulseWatch {
     armed: bool,
 }
 impl CarrierPulseWatch {
+    /// The same authenticated carrier remains subscribed during UDP promotion.
+    /// Never retire a healthy native path for a silent standby alone.
+    pub fn both_idle(&mut self, changes: u8, carrier: Option<Instant>, native: Option<Instant>, now: Instant) -> bool {
+        self.expired(changes, carrier, now)
+            && native.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2)
+    }
+
     pub fn expired(&mut self, changes: u8, last: Option<Instant>, now: Instant) -> bool {
         self.armed |= changes & IDLE_PULSE != 0;
         self.armed && last.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2)
     }
+}
+
+#[test]
+fn paired_idle_needs_a_proven_carrier_and_two_silent_paths() {
+    let t = Instant::now();
+    let mut watch = CarrierPulseWatch::default();
+    let now = t + PULSE_INTERVAL * 2;
+    assert!(!watch.both_idle(0, Some(t), Some(t), now));
+    assert!(!watch.both_idle(IDLE_PULSE, Some(t), Some(now), now));
+    assert!(!watch.both_idle(0, Some(now), Some(t), now));
+    assert!(!watch.both_idle(0, Some(t), None, now));
+    assert!(watch.both_idle(0, Some(t), Some(t), now));
 }
 
 #[test]
