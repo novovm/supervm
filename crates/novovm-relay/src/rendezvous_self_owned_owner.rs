@@ -448,6 +448,12 @@ impl TlsListenerConfig {
     }
 }
 
+fn last_dynamic_port(root: &Path) -> Option<u16> {
+    let bytes = read_bounded(&root.join("asas-status.json"), 4096).ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    u16::try_from(status.get("dynamicLocalPort")?.as_u64()?).ok()
+}
+
 // A cache hit can only send the existing empty path probe. It cannot admit a
 // session or replace a UCA check. Keep the current and preceding authenticated sources per peer.
 type ReturnSources = std::collections::BTreeMap<String, (String, SocketAddr, u64)>;
@@ -1032,11 +1038,15 @@ impl Owner {
             return self.run_inner(stop).await;
         }
         let root = self.policy.config.root.clone();
+        // Carry only the OS-assigned local port through startup/shutdown.
+        // Never persist a peer's private IPv4 return path or a STUN result.
         let status = |phase: &str| -> Result<()> {
+            let last_port = last_dynamic_port(&root);
             atomic(
                 &root.join("asas-status.json"),
                 &serde_json::to_vec(&serde_json::json!({
-                    "version":1,"phase":phase,"remoteRouteReady":false,"inferenceVerified":false
+                    "version":1,"phase":phase,"remoteRouteReady":false,"inferenceVerified":false,
+                    "dynamicLocalPort":last_port
                 }))?,
             )
             .context(FailureStage::AsasPlugin)
@@ -1349,14 +1359,18 @@ impl Owner {
         let native = if let Some(settings) = native_settings {
             use novovm_network::product_rendezvous_owned::NativeMailboxListenerV7;
             let with_application = application.map(|route| {
-                NativeMailboxListenerV7::bind_adaptive_with_application(
-                    settings.listen,
-                    settings.advertised,
-                    key.clone(),
-                    stop.clone(),
-                    (settings.max_connections, settings.max_bytes_per_minute),
-                    concurrency.clone(),
-                    route,
+                novovm_network::novorudp::stun::bind_after_restart(
+                    settings.listen, last_dynamic_port(&config.root), |listen| {
+                        NativeMailboxListenerV7::bind_adaptive_with_application(
+                            listen,
+                            settings.advertised,
+                            key.clone(),
+                            stop.clone(),
+                            (settings.max_connections, settings.max_bytes_per_minute),
+                            concurrency.clone(),
+                            route.clone(),
+                        )
+                    },
                 )
             });
             let selected = match with_application {
@@ -1382,6 +1396,8 @@ impl Owner {
                     }
                     let _ = atomic(&config.root.join("asas-status.json"), serde_json::json!({
                         "version":1,"phase":"native_route_bound","remoteRouteReady":true,"inferenceVerified":false,
+                        "dynamicLocalPort":(settings.listen.is_ipv4() && settings.listen.port()==0
+                            && settings.advertised.port()==0).then_some(listener.route().address.port()),
                         "crossDeviceVerified":false,"carrierFallbackReady":false
                     }).to_string().as_bytes());
                     Some(listener)

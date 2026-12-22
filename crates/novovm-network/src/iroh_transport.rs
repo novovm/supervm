@@ -1216,6 +1216,13 @@ impl IrohEndpointOwnerV1 {
         self.close_draining(Duration::ZERO).await
     }
 
+    /// A read-only selector failed before any application stream was
+    /// admitted. No user write can be pending on this dedicated owner.
+    /// Join its actors and release the socket without a QUIC drain wait.
+    pub async fn close_after_failed_selection(&self) -> Result<()> {
+        self.close_draining(Duration::ZERO).await
+    }
+
     async fn close_draining(&self, drain: Duration) -> Result<()> {
         self.check_runtime()?;
         self.state.closing.store(true, Ordering::SeqCst);

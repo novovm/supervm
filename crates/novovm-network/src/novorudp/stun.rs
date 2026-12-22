@@ -7,6 +7,25 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+/// Give a recent local binding one chance to retain a NAT tuple across
+/// an owner restart. Never use a remote port as a local preference or
+/// override an explicit bind. The caller still owns interface selection,
+/// STUN and authentication; this conveys no mapping or peer authority.
+pub fn bind_after_restart<T>(
+    bind: SocketAddr,
+    previous_local_port: Option<u16>,
+    mut open: impl FnMut(SocketAddr) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if let Some(port) = previous_local_port.filter(|p| *p >= 1024 && bind.is_ipv4() && bind.port() == 0) {
+        match open(SocketAddr::new(bind.ip(), port)) {
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|
+                matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)) => {}
+            result => return result,
+        }
+    }
+    open(bind)
+}
+
 async fn resolve(name: &'static str, ipv4: bool) -> Option<SocketAddr> {
     tokio::net::lookup_host(name)
         .await
@@ -456,6 +475,21 @@ pub async fn before_handshake_with_handoff(socket: &std::net::UdpSocket) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_prefers_free_local_socket_and_never_takes_over_busy_port() -> anyhow::Result<()> {
+        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        let open = |addr| Ok(std::net::UdpSocket::bind(addr)?);
+        let old = bind_after_restart(local, None, open)?;
+        let port = old.local_addr()?.port();
+        let another = bind_after_restart(local, Some(port), open)?;
+        assert_ne!(another.local_addr()?.port(), port);
+        assert!(bind_after_restart(old.local_addr()?, Some(port), open).is_err());
+        drop(old);
+        let restored = bind_after_restart(local, Some(port), open)?;
+        assert_eq!(restored.local_addr()?.port(), port);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn replacement_rejects_retired_socket_before_sending() {
         let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

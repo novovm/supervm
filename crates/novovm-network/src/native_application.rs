@@ -105,6 +105,32 @@ pub const IDLE_PULSE: u8 = 0x80;
 pub const REVERSE_PULSE_LOST: u8 = 0x20;
 pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 
+// Only during the initial bidirectional trial. Each of its two proof
+// rounds can lose one control object. Gaps are legal for pulses, never
+// for requests. The object window and its delivery deadline still apply.
+const TRIAL_SEQUENCES: u64 = 2 * 2;
+
+fn reverse_pulse_due(sequence: u64, age: Duration, trial: Option<bool>) -> bool {
+    if sequence == 0 || age >= PULSE_INTERVAL {
+        return true;
+    }
+    match trial {
+        Some(true) if sequence == 1 => true,
+        Some(_) if sequence < TRIAL_SEQUENCES => age >= PULSE_INTERVAL / 3,
+        _ => false,
+    }
+}
+
+#[test]
+fn pulse_trial_can_repair_missed_confirmation_without_changing_idle_cadence() {
+    assert!(reverse_pulse_due(1, Duration::ZERO, Some(true)));
+    assert!(!reverse_pulse_due(1, Duration::ZERO, Some(false)));
+    assert!(reverse_pulse_due(2, PULSE_INTERVAL / 3, Some(false)));
+    assert!(!reverse_pulse_due(2, PULSE_INTERVAL / 3, None));
+    assert!(!reverse_pulse_due(TRIAL_SEQUENCES, PULSE_INTERVAL / 3, Some(true)));
+    assert!(reverse_pulse_due(TRIAL_SEQUENCES, PULSE_INTERVAL, None));
+}
+
 /// A private mapping can expire without a public locator changing. Only an
 /// authenticated pulse received *after* the backoff can rearm one exchange.
 /// This gate owns no timer and cannot wake an offline or rejected session.
@@ -824,10 +850,9 @@ impl NativeApplicationDispatcherV1 {
             {
                 binding.last_reverse = Some(now);
                 binding.reverse_attempted = false;
-                // Respond to both authenticated qualification rounds immediately.
-                // Sequences 0 and 1 are one-shot, so duplicate packets cannot
-                // repeatedly override the idle cadence.
-                if sequence <= 1 || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
+                // A repair may follow a lost pulse or ACK. Only a new,
+                // authenticated sequence can elicit a prompt trial response.
+                if sequence < TRIAL_SEQUENCES || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
                     binding.peer.notify_change(IDLE_PULSE);
                 }
             }
@@ -976,7 +1001,7 @@ impl NativeApplicationClientV1 {
     /// Reopen a quiet UDP return path without resending any business frame.
     /// Only inbound authenticated traffic advances the owner's liveness clock.
     pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
-        self.send_pulse(link, now, false).map(|_| ())
+        self.send_pulse(link, now, None).map(|_| ())
     }
 
     pub fn begin_pulse_trial(&self, recovering: bool) -> Result<NativePulseTrial> {
@@ -1004,23 +1029,19 @@ impl NativeApplicationClientV1 {
             return Ok(true);
         }
         if trial.pending.is_none() {
-            if let Some(sent) = self.send_pulse(link, now, trial.previous.is_some())? {
+            if let Some(sent) = self.send_pulse(link, now, Some(trial.previous.is_some()))? {
                 trial.pending = Some(sent);
             }
         }
         Ok(false)
     }
 
-    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant, confirmed_round: bool) -> Result<Option<Arc<OutgoingMessage>>> {
+    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant, trial: Option<bool>) -> Result<Option<Arc<OutgoingMessage>>> {
         let binding = &mut self.binding;
         if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
             || binding.peer.authenticated_udp_source().is_none()
-            // Only the second qualification round can advance early, and
-            // only after the first proved delivery in both directions.
-            || (binding.reverse_sequence != 0
-                && !(confirmed_round && binding.reverse_sequence == 1)
-                && now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL)
+            || !reverse_pulse_due(binding.reverse_sequence, now.saturating_duration_since(binding.last_notice), trial)
             // ACKs and inbound notices do not prove the reverse pulse arrived.
             // Pace independently, but never revive an expired peer.
             || !link.peer_last_authenticated(self.peer).is_some_and(|last|
