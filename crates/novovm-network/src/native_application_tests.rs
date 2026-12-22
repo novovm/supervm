@@ -136,6 +136,61 @@ async fn receive(
     .await?
 }
 #[tokio::test]
+async fn candidate_requires_delivered_reverse_pulses_and_fresh_forward_notices() -> Result<()> {
+    let (mut server, mut link) = pair()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let principal = peer_id_from_mldsa65_public_key_v1(link.local_identity());
+    let mut route = dispatcher(principal, calls.clone());
+    let mut client = NativeApplicationClientV1::attach(&mut link, 0, STREAM, DOMAIN)?;
+    client.begin(b"subscribe", Instant::now())?;
+    assert_eq!(receive(&mut server, &mut link, &mut route, &mut client).await?, b"subscribe");
+    assert!(client.begin_pulse_trial(true).is_err());
+    client.authenticated_peer()?.enable_idle_pulse();
+    let mut trial = client.begin_pulse_trial(true)?;
+    route.bindings[&0].peer.enable_idle_pulse();
+    let deadline = Instant::now() + PULSE_INTERVAL * 4;
+    loop {
+        let now = Instant::now();
+        ensure!(now < deadline, "candidate did not prove bidirectional delivery");
+        let _ = server.poll(1000, now, 64)?;
+        route.poll(&mut server, now, None)?;
+        let report = link.poll(1000, now, 64)?;
+        assert!(client.poll_subscribed(&mut link, now)?.is_none());
+        if client.poll_pulse_trial(&mut link, &mut trial, &report, now)? {
+            assert!(client.binding.change_sequence >= 2);
+            assert!(route.bindings[&0].reverse_sequence >= 2);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn unrelated_or_expired_completion_never_qualifies_a_candidate() -> Result<()> {
+    use crate::novorudp::object_link::NativeSendCompletion;
+    let body = encode(CHANGED, [1;16], 0, &[IDLE_PULSE], DOMAIN)?;
+    let other = encode(CHANGED, [1;16], 1, &[IDLE_PULSE], DOMAIN)?;
+    let now = Instant::now();
+    let mut trial = NativePulseTrial {
+        session: [1;16], notice: 0, pending: Some(body.clone()), acknowledged: false,
+        previous: Some(now), recovering: true,
+    };
+    let mut report = NativeLinkPoll::default();
+    report.completed.push(NativeSendCompletion {
+        peer: 0, stream: STREAM, state: ObjectSendState::Delivered, body: other,
+        diagnostic_tag: None, traffic: None,
+    });
+    assert!(!trial.observe(&report, 1, now));
+    report.completed[0].body = body;
+    report.completed[0].state = ObjectSendState::Expired;
+    assert!(!trial.observe(&report, 1, now));
+    assert!(trial.previous.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_udp_application_roundtrip_preserves_utf8_and_exact_authenticated_principal(
 ) -> Result<()> {
     let (mut a, mut b) = pair()?;

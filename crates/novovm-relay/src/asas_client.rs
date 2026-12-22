@@ -1893,6 +1893,31 @@ impl<'a> ClientOwnerV1<'a> {
             }
         }
     }
+    // The real carrier continues serving the workspace while the candidate
+    // proves both directions. Use only the already negotiated idle pulses.
+    async fn qualify_native(&mut self, route: NativeRecovery<'_>, recovering: bool) -> Result<()> {
+        use novovm_network::native_application::PULSE_INTERVAL;
+        let mut trial = self.application.begin_pulse_trial(recovering)?;
+        let end = Instant::now() + self.pulse_timeout.context("pulse not negotiated")?;
+        let mut peek = vec![0; 65536];
+        loop {
+            let now = Instant::now();
+            ensure!(now < end && route.current()?, "native candidate not stable before deadline");
+            let report = self.link.poll(wall_ms()?, now, 64)?;
+            ensure!(self.application.poll_subscribed(&mut self.link, now)?.is_none(),
+                "unexpected candidate reply");
+            if self.application.poll_pulse_trial(&mut self.link, &mut trial, &report, now)? {
+                ensure!(self.link.peer_last_authenticated(0).is_some_and(|t| t.elapsed() < PULSE_INTERVAL),
+                    "stale candidate heartbeat");
+                return Ok(());
+            }
+            tokio::select! {
+                result = self.readiness.progress(&mut peek) => result?,
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    }
+
     pub async fn serve_stdio(mut self) -> Result<()> {
         self.serve_io(BufReader::new(tokio::io::stdin()), tokio::io::stdout())
             .await
@@ -1960,7 +1985,8 @@ impl<'a> ClientOwnerV1<'a> {
                     let scope = route.scope;
                     // A lost live path gets the existing recovery budget once. Later
                     // notifications and periodic reads retain single-attempt semantics.
-                    let recovering = std::sync::atomic::AtomicBool::new(reuse.is_some());
+                    let returning = reuse.is_some();
+                    let recovering = std::sync::atomic::AtomicBool::new(returning);
                     let lookup = || Box::pin(discovery.lookup_service(
                         scope, key, &cfg.server_key,
                         recovering.swap(false, std::sync::atomic::Ordering::Relaxed),
@@ -2316,6 +2342,24 @@ impl<'a> ClientOwnerV1<'a> {
                                 if !route.current()? {
                                     continue;
                                 }
+                                if health["nativeReversePulse"] == 1 {
+                                    // A slow initial flight or a return after loss must
+                                    // sustain consecutive rounds, not just a single ACK.
+                                    let impaired = returning || started.elapsed() >= pulse * 2;
+                                    if direct.qualify_native(route, impaired).await.is_err() {
+                                        eprintln!("ASAS native candidate unconfirmed; retaining carrier");
+                                        drop(direct);
+                                        // Rearm only on an authenticated change. No timer
+                                        // can retry a rejected session or a stale locator.
+                                        route.address = None;
+                                        private_hint = None;
+                                        private_retry = false;
+                                        wake.changed().await.context("candidate subscription ended")?;
+                                        paired_wake = route.paired_lane;
+                                        immediate = true;
+                                        continue;
+                                    }
+                                }
                                 return Ok((
                                     direct,
                                     health["workerNodeId"].clone(),
@@ -2458,8 +2502,25 @@ impl<'a> ClientOwnerV1<'a> {
                 // This loop owns the idle subscription. Never interrupt an IPC
                 // request or retry it on another transport.
                 if carrier_watch.expired(changes, self.link.peer_last_authenticated(0), now) {
-                    eprintln!("ASAS carrier idle deadline");
-                    return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
+                    // Two missing notices are suspicion, not a service restart.
+                    // Give the existing authenticated worker one control-only
+                    // round trip. Never retry a user operation or trust a TCP ACK.
+                    let health = tokio::time::timeout(
+                        novovm_network::native_application::PULSE_INTERVAL,
+                        self.request("capabilities", json!({
+                            "subscribeChanges":1, "acceptEditsCapability":1
+                        })),
+                    ).await;
+                    let Ok(health) = health else {
+                        eprintln!("ASAS carrier idle deadline");
+                        return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
+                    };
+                    let caps = health?;
+                    ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
+                        && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]),
+                        "carrier confirmation changed worker");
+                    changes |= self.application.take_changes()
+                        & !novovm_network::native_application::REVERSE_PULSE_LOST;
                 }
                 changes &= !novovm_network::native_application::IDLE_PULSE;
             }
@@ -2654,11 +2715,38 @@ impl<'a> ClientOwnerV1<'a> {
             } else {
                 let original = self.request(&request.operation, params);
                 tokio::pin!(original);
-                tokio::select! {
-                    response = &mut original => response,
-                    candidate = &mut promote, if overlap => {
-                        ready = Some(candidate);
-                        original.await
+                if let Some((spare, _, _)) = standby.as_mut() {
+                    // Keep the standby pump advancing even during slow native
+                    // requests. It never receives a copy of the IPC frame.
+                    let drain = async {
+                        loop {
+                            let now = Instant::now();
+                            let _ = spare.link.poll(wall_ms()?, now, 64)?;
+                            ensure!(spare.application.poll_subscribed(&mut spare.link, now)?.is_none(),
+                                "unexpected standby reply");
+                            tokio::select! {
+                                result = spare.readiness.progress(&mut spare_peek) => result?,
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                            }
+                        }
+                        #[allow(unreachable_code)]
+                        Ok::<(), anyhow::Error>(())
+                    };
+                    tokio::select! {
+                        response = &mut original => response,
+                        _ = drain => {
+                            standby = None;
+                            eprintln!("ASAS standby unavailable during request");
+                            original.await
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        response = &mut original => response,
+                        candidate = &mut promote, if overlap => {
+                            ready = Some(candidate);
+                            original.await
+                        }
                     }
                 }
             };

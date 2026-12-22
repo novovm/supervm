@@ -4,9 +4,10 @@ use crate::{
     novorudp::{
         fragments::{CompletedMessage, FragmentProfile, OutgoingMessage, ReassemblyLimits},
         object_link::{
-            NativeApplicationRole, NativeLaneConfig, NativeObjectLink, NativeSendCancellation,
+            NativeApplicationRole, NativeLaneConfig, NativeLinkPoll, NativeObjectLink, NativeSendCancellation,
             NativeSendLimits, NativeSessionValidity,
         },
+        object_sender::ObjectSendState,
     },
     product_overlay::{peer_id_from_mldsa65_public_key_v1, MLDSA65_PUBLIC_KEY_BYTES},
     service_concurrency::{ServiceConcurrencyV1, ServiceWorkPermitV1},
@@ -690,6 +691,41 @@ pub struct NativeApplicationClientV1 {
     pending: Option<ClientPending>,
     failed: bool,
 }
+
+/// Evidence for one subscribed candidate only. Never count local enqueue,
+/// an unrelated ACK, or a notification from before the trial as connectivity.
+pub struct NativePulseTrial {
+    session: [u8; 16],
+    notice: u64,
+    pending: Option<Arc<OutgoingMessage>>,
+    acknowledged: bool,
+    previous: Option<Instant>,
+    recovering: bool,
+}
+
+impl NativePulseTrial {
+    fn observe(&mut self, report: &NativeLinkPoll, notice: u64, now: Instant) -> bool {
+        if let Some(pending) = &self.pending {
+            if let Some(done) = report.completed.iter().find(|c| Arc::ptr_eq(&c.body, pending)) {
+                self.pending = None;
+                self.acknowledged = done.state == ObjectSendState::Delivered;
+                if !self.acknowledged {
+                    self.previous = None;
+                    self.recovering = true;
+                    self.notice = notice;
+                }
+            }
+        }
+        if !self.acknowledged || notice <= self.notice {
+            return false;
+        }
+        self.acknowledged = false;
+        self.notice = notice;
+        let previous = self.previous.replace(now);
+        !self.recovering || previous.is_some_and(|at| now.saturating_duration_since(at) < PULSE_INTERVAL * 2)
+    }
+}
+
 impl NativeApplicationClientV1 {
     pub fn attach(
         link: &mut NativeObjectLink,
@@ -740,6 +776,42 @@ impl NativeApplicationClientV1 {
     /// Reopen a quiet UDP return path without resending any business frame.
     /// Only inbound authenticated traffic advances the owner's liveness clock.
     pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
+        self.send_pulse(link, now).map(|_| ())
+    }
+
+    pub fn begin_pulse_trial(&self, recovering: bool) -> Result<NativePulseTrial> {
+        ensure!(self.pending.is_none() && self.authenticated_peer()?.authenticated_udp_source().is_some()
+            && self.binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire),
+            "native trial requires an idle negotiated subscription");
+        Ok(NativePulseTrial {
+            session: self.binding.session,
+            notice: self.binding.change_sequence,
+            pending: None,
+            acknowledged: false,
+            previous: None,
+            recovering,
+        })
+    }
+
+    /// Call after poll_subscribed. Its validated sequence advances independently
+    /// of outbound delivery. Leave real change bits queued for the owner.
+    pub fn poll_pulse_trial(&mut self, link: &mut NativeObjectLink, trial: &mut NativePulseTrial,
+        report: &NativeLinkPoll, now: Instant) -> Result<bool> {
+        ensure!(self.pending.is_none() && self.authenticated_peer()?.session_id() == trial.session
+            && link.application_session_id(self.peer) == Some(trial.session), "native trial retired");
+        if trial.observe(report, self.binding.change_sequence, now) {
+            return Ok(true);
+        }
+        if trial.pending.is_none() {
+            if let Some(sent) = self.send_pulse(link, now)? {
+                trial.pending = Some(sent);
+                trial.acknowledged = false;
+            }
+        }
+        Ok(false)
+    }
+
+    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<Option<Arc<OutgoingMessage>>> {
         let binding = &mut self.binding;
         if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
@@ -750,15 +822,16 @@ impl NativeApplicationClientV1 {
             || !link.peer_last_authenticated(self.peer).is_some_and(|last|
                 now.saturating_duration_since(last) < DEADLINE)
         {
-            return Ok(());
+            return Ok(None);
         }
         let notice = encode(CHANGED, binding.session, binding.reverse_sequence, &[IDLE_PULSE], self.domain)?;
         if link.try_send_until(self.peer, self.stream, &notice, now, now + PULSE_INTERVAL)? {
             binding.last_notice = now;
             binding.reverse_sequence = binding.reverse_sequence.checked_add(1)
                 .context("reverse pulse sequence exhausted")?;
+            return Ok(Some(notice));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn begin(&mut self, payload: &[u8], now: Instant) -> Result<()> {
