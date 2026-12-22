@@ -814,7 +814,7 @@ impl UcaGenesisManifestV2 {
 
     // Shared by historical replay and the private-only allocation review.
     // Verification must not materialize legacy balance changes for review.
-    pub(crate) fn verify_allocation_approvals(
+    pub fn verify_allocation_approvals(
         &self,
         version: u32,
         runtime: &AoemExecFacade,

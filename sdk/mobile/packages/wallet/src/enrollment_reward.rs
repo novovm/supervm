@@ -525,9 +525,10 @@ pub fn prove_genesis_issuance(
         native_economics::GENESIS_ALLOCATION_ATOMS, native_query::AccountId,
         uca_spend::spend_key_ref_v1,
     };
+    manifest.verify_allocation_approvals(4, owner, domain, approvals)?;
     ensure!(
-        domain != [0; 32] && manifest.signing_domain_for_version(4)? == domain,
-        "unreviewed H0 domain"
+        owner.capabilities_json()?["compute_zk_nov_genesis_v1"].as_bool() == Some(true),
+        "AOEM H0 issuance support not installed"
     );
     let [founder] = manifest.accounts.as_slice() else {
         anyhow::bail!("missing founder authority")
