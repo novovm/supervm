@@ -235,12 +235,12 @@ fn unrelated_or_expired_completion_never_qualifies_a_candidate() -> Result<()> {
     let other = encode(CHANGED, [1;16], 1, &[IDLE_PULSE], DOMAIN)?;
     let now = Instant::now();
     let mut trial = NativePulseTrial {
-        session: [1;16], notice: 0, pending: Some(body.clone()), acknowledged: false,
+        session: [1;16], notice: 0, pending: Some(body.clone()), acknowledged: None,
         previous: Some(now), recovering: true,
     };
     let mut report = NativeLinkPoll::default();
     report.completed.push(NativeSendCompletion {
-        peer: 0, stream: STREAM, state: ObjectSendState::Delivered, body: other,
+        peer: 0, stream: STREAM, state: ObjectSendState::Delivered, body: other.clone(),
         diagnostic_tag: None, traffic: None,
     });
     assert!(!trial.observe(&report, 1, now));
@@ -248,6 +248,17 @@ fn unrelated_or_expired_completion_never_qualifies_a_candidate() -> Result<()> {
     report.completed[0].state = ObjectSendState::Expired;
     assert!(!trial.observe(&report, 1, now));
     assert!(trial.previous.is_none());
+    trial.pending = Some(other.clone());
+    report.completed[0].body = other.clone();
+    report.completed[0].state = ObjectSendState::Delivered;
+    assert!(!trial.observe(&report, 1, now));
+    report.completed.clear();
+    trial.pending = Some(encode(CHANGED, [1;16], 2, &[IDLE_PULSE], DOMAIN)?);
+    assert!(!trial.observe(&report, 2, now));
+    assert_eq!(trial.previous, Some(now));
+    assert!(trial.acknowledged.is_none());
+    trial.acknowledged = Some(now);
+    assert!(!trial.observe(&report, 3, now + PULSE_INTERVAL));
     Ok(())
 }
 

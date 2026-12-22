@@ -809,10 +809,10 @@ impl NativeApplicationDispatcherV1 {
             {
                 binding.last_reverse = Some(now);
                 binding.reverse_attempted = false;
-                // Respond immediately to the first valid subscription pulse.
-                // Sequence 0 is one-shot, so loss or duplicate packets cannot
+                // Respond to both authenticated qualification rounds immediately.
+                // Sequences 0 and 1 are one-shot, so duplicate packets cannot
                 // repeatedly override the idle cadence.
-                if sequence == 0 || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
+                if sequence <= 1 || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
                     binding.peer.notify_change(IDLE_PULSE);
                 }
             }
@@ -878,7 +878,7 @@ pub struct NativePulseTrial {
     session: [u8; 16],
     notice: u64,
     pending: Option<Arc<OutgoingMessage>>,
-    acknowledged: bool,
+    acknowledged: Option<Instant>,
     previous: Option<Instant>,
     recovering: bool,
 }
@@ -888,18 +888,23 @@ impl NativePulseTrial {
         if let Some(pending) = &self.pending {
             if let Some(done) = report.completed.iter().find(|c| Arc::ptr_eq(&c.body, pending)) {
                 self.pending = None;
-                self.acknowledged = done.state == ObjectSendState::Delivered;
-                if !self.acknowledged {
+                self.acknowledged = (done.state == ObjectSendState::Delivered).then_some(now);
+                if self.acknowledged.is_none() {
                     self.previous = None;
                     self.recovering = true;
                     self.notice = notice;
                 }
             }
         }
-        if !self.acknowledged || notice <= self.notice {
+        // A later send is not evidence that the previous ACK expired.
+        // Pair one fresh delivery with one authenticated forward advance.
+        if self.acknowledged.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL) {
+            self.acknowledged = None;
+        }
+        if self.acknowledged.is_none() || notice <= self.notice {
             return false;
         }
-        self.acknowledged = false;
+        self.acknowledged = None;
         self.notice = notice;
         let previous = self.previous.replace(now);
         !self.recovering || previous.is_some_and(|at| now.saturating_duration_since(at) < PULSE_INTERVAL * 2)
@@ -956,7 +961,7 @@ impl NativeApplicationClientV1 {
     /// Reopen a quiet UDP return path without resending any business frame.
     /// Only inbound authenticated traffic advances the owner's liveness clock.
     pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
-        self.send_pulse(link, now).map(|_| ())
+        self.send_pulse(link, now, false).map(|_| ())
     }
 
     pub fn begin_pulse_trial(&self, recovering: bool) -> Result<NativePulseTrial> {
@@ -967,7 +972,7 @@ impl NativeApplicationClientV1 {
             session: self.binding.session,
             notice: self.binding.change_sequence.saturating_add(self.binding.pulse_sequence),
             pending: None,
-            acknowledged: false,
+            acknowledged: None,
             previous: None,
             recovering,
         })
@@ -984,20 +989,22 @@ impl NativeApplicationClientV1 {
             return Ok(true);
         }
         if trial.pending.is_none() {
-            if let Some(sent) = self.send_pulse(link, now)? {
+            if let Some(sent) = self.send_pulse(link, now, trial.previous.is_some())? {
                 trial.pending = Some(sent);
-                trial.acknowledged = false;
             }
         }
         Ok(false)
     }
 
-    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<Option<Arc<OutgoingMessage>>> {
+    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant, confirmed_round: bool) -> Result<Option<Arc<OutgoingMessage>>> {
         let binding = &mut self.binding;
         if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
             || binding.peer.authenticated_udp_source().is_none()
+            // Only the second qualification round can advance early, and
+            // only after the first proved delivery in both directions.
             || (binding.reverse_sequence != 0
+                && !(confirmed_round && binding.reverse_sequence == 1)
                 && now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL)
             // ACKs and inbound notices do not prove the reverse pulse arrived.
             // Pace independently, but never revive an expired peer.
