@@ -246,43 +246,25 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
         .map_err(|error| InvalidArgument(format!("economic genesis treasury: {error:#}")))?
         .ok_or_else(|| InvalidArgument("missing economic genesis treasury".into()))?;
     let chain = manifest.genesis.chain_id;
-    let device =
-        purpose_keys::read_mldsa_material(&args.device_key_file, PurposeV1::Transport, chain)
-            .map_err(|error| IntegrationFailed(format!("founder device custody: {error:#}")))?;
-    if manifest.genesis.protocol_commitment == phone_recovery_genesis_protocol_commitment()
-        && manifest
-            .founder_transport_public_key()
-            .map_err(|error| InvalidArgument(format!("approved founder transport: {error:#}")))?
-            != Some(device.public_key.as_slice())
+    let device = manifest
+        .founder_transport_public_key()
+        .map_err(|e| InvalidArgument(format!("approved founder transport: {e:#}")))?
+        .ok_or_else(|| InvalidArgument("missing approved transport".into()))?;
+    if manifest.genesis.protocol_commitment != phone_recovery_genesis_protocol_commitment()
+        || device == asset.management_public_key
+        || device == root.identity_public_key
+        || asset.management_public_key == root.identity_public_key
     {
         return Err(InvalidArgument(
-            "V14 founder enrollment must authorize the original validator transport device selected in the approved H0 manifest".into(),
-        ));
-    }
-    let receiving = purpose_keys::read_mldsa_material(
-        &args.receiving_key_file,
-        PurposeV1::AssetManagement,
-        chain,
-    )
-    .map_err(|error| IntegrationFailed(format!("founder receiving custody: {error:#}")))?;
-    if receiving.public_key != asset.management_public_key
-        || device.public_key == receiving.public_key
-        || device.public_key == root.identity_public_key
-    {
-        return Err(InvalidArgument(
-            "device/receiving keys differ from the approved founder key roles".into(),
+            "expected distinct approved V14 founder roles".into(),
         ));
     }
     let reference =
         derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.identity_public_key);
     let identity = UcaIdentityIdV1::new(&root.uca_id)
         .map_err(|error| InvalidArgument(format!("approved founder identity: {error}")))?;
-    let scope = ApplicationGrantSelectorV1::novonet_self_device(
-        chain,
-        domain,
-        identity.clone(),
-        &device.public_key,
-    );
+    let scope =
+        ApplicationGrantSelectorV1::novonet_self_device(chain, domain, identity.clone(), device);
     let mut first = SignedUcaFirstEnrollmentV1 {
         intent: UcaFirstEnrollmentIntentV1 {
             registration: UcaRegistrationIntentV1 {
@@ -300,17 +282,86 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
             expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
         },
         root_public_key: root.identity_public_key.clone(),
-        device_public_key: device.public_key.clone(),
+        device_public_key: device.to_vec(),
         root_signature: Vec::new(),
         device_signature: Vec::new(),
     };
     let enrollment_error =
         |error| IntegrationFailed(format!("original founder enrollment: {error}"));
-    let binding =
-        SignedEconomicEnrollmentV1::binding(&first, &receiving.public_key, Some(receiving_account))
-            .map_err(enrollment_error)?;
+    let binding = SignedEconomicEnrollmentV1::binding(
+        &first,
+        &asset.management_public_key,
+        Some(receiving_account),
+    )
+    .map_err(enrollment_error)?;
     let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)
         .map_err(enrollment_error)?;
+    let signer = runtime
+        .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
+        .map_err(|error| IntegrationFailed(format!("founder signer: {error:#}")))?;
+    // Both owners independently reconstruct the same protocol transcript from
+    // approved H0. Neither accepts arbitrary signing bytes from the other.
+    first.device_signature = match (&args.device_key_file, &args.device_signature) {
+        (Some(path), None) => {
+            let key = purpose_keys::read_mldsa_material(path, PurposeV1::Transport, chain)
+                .map_err(|e| IntegrationFailed(format!("founder device custody: {e:#}")))?;
+            if key.public_key != device {
+                return Err(InvalidArgument("transport differs from approved H0".into()));
+            }
+            signer
+                .sign(
+                    device,
+                    &key.expanded_secret_key,
+                    &message,
+                    FIRST_ENROLLMENT_DEVICE_CONTEXT,
+                )
+                .map_err(|e| IntegrationFailed(format!("founder device signature: {e:#}")))?
+        }
+        (None, Some(path)) if !args.device_only => {
+            super::read_bounded_document_v1(path, 3309, "H1 device signature")?
+        }
+        _ => {
+            return Err(InvalidArgument(
+                "expected exactly one H1 device signature source".into(),
+            ))
+        }
+    };
+    runtime
+        .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)
+        .map_err(|e| IntegrationFailed(format!("H1 device verifier: {e:#}")))?
+        .verify(
+            device,
+            &message,
+            FIRST_ENROLLMENT_DEVICE_CONTEXT,
+            &first.device_signature,
+        )
+        .map_err(|e| IntegrationFailed(format!("invalid H1 device signature: {e:#}")))?;
+    if args.device_only {
+        if file_digest(&library)? != digest {
+            return Err(IntegrationFailed(
+                "AOEM library changed during device signing".into(),
+            ));
+        }
+        write_new_output(&args.output, &first.device_signature, "H1 device signature")?;
+        return Ok(Review {
+            metadata: json!({"action":"founder-device-signature","chain_id":chain,
+                "genesis_config_commitment":hex(&domain),"initial_state_root":hex(&approved.state().root()),
+                "device_signature_sha256":hex(&Sha256::digest(&first.device_signature)),
+                "published":false,"submitted":false,"private_material_exported":false}),
+            review_only_startup_fragment: None,
+        });
+    }
+    let receiving = purpose_keys::read_mldsa_material(
+        args.receiving_key_file
+            .as_deref()
+            .ok_or_else(|| InvalidArgument("missing founder receiving key".into()))?,
+        PurposeV1::AssetManagement,
+        chain,
+    )
+    .map_err(|e| IntegrationFailed(format!("founder receiving custody: {e:#}")))?;
+    if receiving.public_key != asset.management_public_key {
+        return Err(InvalidArgument("wrong founder receiving key".into()));
+    }
     let mut recovery = recovery_session(&runtime)?;
     let seed = read_recovery_seed(args.founder.recovery_file.as_deref())?;
     first.root_signature = sign_root(
@@ -321,17 +372,6 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
         FIRST_ENROLLMENT_ROOT_CONTEXT,
     )?;
     drop(seed);
-    let signer = runtime
-        .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
-        .map_err(|error| IntegrationFailed(format!("founder signer: {error:#}")))?;
-    first.device_signature = signer
-        .sign(
-            &device.public_key,
-            &device.expanded_secret_key,
-            &message,
-            FIRST_ENROLLMENT_DEVICE_CONTEXT,
-        )
-        .map_err(|error| IntegrationFailed(format!("founder device signature: {error:#}")))?;
     let receiving_signature = signer
         .sign(
             &receiving.public_key,

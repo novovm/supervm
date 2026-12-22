@@ -134,12 +134,22 @@ pub struct FounderEnrollmentArgs {
     /// Independently reviewed canonical signing domain.
     #[arg(long)]
     pub expected_domain: String,
-    /// Protected transport-purpose key of the founder's first device.
+    /// Transport owner signs the verified H1 intent only. No founder or asset credentials.
+    #[arg(long, requires = "device_key_file", conflicts_with_all = ["receiving_key_file", "recovery_file", "device_signature"])]
+    pub device_only: bool,
+    /// Protected transport key. Never move it between operating-system accounts.
+    #[arg(
+        long,
+        required_unless_present = "device_signature",
+        conflicts_with = "device_signature"
+    )]
+    pub device_key_file: Option<PathBuf>,
+    /// Detached ML-DSA-65 signature from --device-only for this exact H1.
     #[arg(long)]
-    pub device_key_file: PathBuf,
-    /// Protected asset-management key approved for the default receiving account.
-    #[arg(long)]
-    pub receiving_key_file: PathBuf,
+    pub device_signature: Option<PathBuf>,
+    /// Asset-management key under the founder's custody.
+    #[arg(long, required_unless_present = "device_only")]
+    pub receiving_key_file: Option<PathBuf>,
     #[command(flatten)]
     pub founder: FounderPublicArgs,
     /// Exclusively write the signed enrollment.
