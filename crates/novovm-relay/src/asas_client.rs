@@ -588,6 +588,13 @@ fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
     // Tolerate the existing NOVONET clock skew only on the future plausibility bound.
     now < expires_at && expires_at <= now.saturating_add(30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1)
 }
+
+// The short private address lease is not the authentication RPC budget.
+// Retire an expired path without treating it as a peer rejection. A protocol
+// error, an actual denial or an exhausted RPC must never enter this path.
+fn private_lease_ended(paired: bool, expires: Option<u64>, now: u64, budget: Duration) -> bool {
+    paired && !budget.is_zero() && expires.is_some_and(|until| now >= until)
+}
 // Allow a retransmitted offer a full return trip before changing endpoints.
 // A challenged connection continues under the normal handshake lifetime.
 const CACHED_OFFER_WINDOW: Duration = Duration::from_millis(1200);
@@ -2319,21 +2326,24 @@ impl<'a> ClientOwnerV1<'a> {
                                 // private mapping lifetime. Measure on this same link
                                 // while authenticating, never with a competing reader.
                                 let measurement = private_hint.take().and_then(|(target, sequence, at)| {
-                                    if target != addr || sequence != route.sequence
-                                        || at.elapsed() < Duration::from_secs(5) {
+                                    if target != addr || sequence != route.sequence {
                                         return None;
                                     }
                                     let observed = novovm_network::novorudp::stun::Mapping::default();
                                     direct.link.enable_binding_hints(observed.clone()).ok()?;
-                                    let start = Instant::now();
-                                    Some((observed, start))
+                                    Some((observed, at))
                                 });
                                 // Drive the fresh binding on the login socket. The carrier may
                                 // confirm the same mapping while the native reply is in flight.
                                 // Never restart login, or extend its original RPC deadline.
                                 let health = {
                                     let renew = async {
-                                        let (observed, start) = measurement?;
+                                        let (observed, at) = measurement?;
+                                        // A quick handshake can still have a slow login.
+                                        // No second measurement if login already finished.
+                                        let delay = Duration::from_secs(5).saturating_sub(at.elapsed());
+                                        if !delay.is_zero() { tokio::time::sleep(delay).await; }
+                                        let start = Instant::now();
                                         let own = observed.refresh_local_candidate().await?;
                                         if own.ip() == addr.ip() || !own.is_ipv4() || own.port() < 1024 {
                                             return None;
@@ -2348,13 +2358,21 @@ impl<'a> ClientOwnerV1<'a> {
                                     let mut refreshing = true;
                                     loop {
                                         let budget = deadline.saturating_duration_since(Instant::now());
+                                        let now = wall_ms()?;
+                                        if private_lease_ended(route.paired_lane, route.expires, now, budget) {
+                                            break None;
+                                        }
                                         let remaining = route.expires.map(|until| {
-                                            Duration::from_millis(until.saturating_sub(wall_ms().unwrap_or(u64::MAX)))
+                                            Duration::from_millis(until.saturating_sub(now))
                                         }).unwrap_or(budget).min(budget);
                                         ensure!(!remaining.is_zero(), "candidate expired during login");
                                         tokio::select! {
                                             biased;
                                             _ = tokio::time::sleep(remaining) => {
+                                                if private_lease_ended(route.paired_lane, route.expires, wall_ms()?,
+                                                    deadline.saturating_duration_since(Instant::now())) {
+                                                    break None;
+                                                }
                                                 eprintln!("ASAS native login deadline");
                                                 anyhow::bail!("candidate expired during login");
                                             }
@@ -2367,9 +2385,18 @@ impl<'a> ClientOwnerV1<'a> {
                                                     ).context("changed private binding")?);
                                                 }
                                             }
-                                            result = &mut auth => break result?.context("missing native subscription")?,
+                                            result = &mut auth => break Some(result?.context("missing native subscription")?),
                                         }
                                     }
+                                };
+                                let Some(health) = health else {
+                                    // The old login and challenge die with this link.
+                                    // Only a new live carrier event and a new mapping
+                                    // can start an independent handshake.
+                                    drop(direct);
+                                    route.address = None;
+                                    immediate = true;
+                                    continue;
                                 };
                                 ensure!(
                                     direct.login.as_ref().is_some_and(|new| same_authenticated_binding(login, new)),
@@ -3216,6 +3243,16 @@ mod tests {
         config.validate()?;
         Ok(())
     }
+    #[test]
+    fn private_lease_loss_never_rearms_public_or_expired_login_budget() {
+        let live = Duration::from_secs(1);
+        assert!(private_lease_ended(true, Some(15_000), 15_000, live));
+        assert!(!private_lease_ended(true, Some(15_000), 14_999, live));
+        assert!(!private_lease_ended(true, None, 15_000, live));
+        assert!(!private_lease_ended(false, Some(15_000), 15_001, live));
+        assert!(!private_lease_ended(true, Some(15_000), 15_001, Duration::ZERO));
+    }
+
     #[test]
     fn authentic_challenge_allows_network_clock_skew_but_rejects_expiry() {
         let now = 1_000_000;
