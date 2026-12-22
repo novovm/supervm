@@ -70,10 +70,12 @@ fn approval_version(manifest: &UcaGenesisManifestV2) -> u32 {
 }
 
 fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
-    // Both paths reconstruct the full private issuance on the native verifier.
+    // These paths reconstruct the full private issuance on the native verifier.
     if matches!(
         command,
-        NativeGenesisCommand::VerifyApprovals(_) | NativeGenesisCommand::Initialize(_)
+        NativeGenesisCommand::VerifyApprovals(_)
+            | NativeGenesisCommand::Initialize(_)
+            | NativeGenesisCommand::FounderEnrollment(_)
     ) {
         return std::thread::scope(|scope| {
             std::thread::Builder::new()
