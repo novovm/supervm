@@ -415,6 +415,9 @@ impl RouteDriverV1 {
                     }
                 }
                 if let Some(mut login) = completion {
+                    if work.peer.authenticated_udp_source().is_some() {
+                        value = novovm_network::native_application::native_handoff_receipt(&login, value)?;
+                    }
                     login["initialHealth"] = value;
                     value = login;
                 }

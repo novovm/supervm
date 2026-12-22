@@ -59,6 +59,23 @@ fn transform_login_challenge(value: &mut serde_json::Value, encode: bool) -> Res
     Ok(())
 }
 
+/// The authenticated carrier already delivered the catalog. Handoff requires
+/// fresh device authorization, the same worker and the reverse-pulse contract.
+pub fn native_handoff_receipt(
+    login: &serde_json::Value,
+    mut capabilities: serde_json::Value,
+) -> Result<serde_json::Value> {
+    ensure!(login["status"] == "authenticated"
+        && capabilities.get("ucaLogin") == Some(login)
+        && capabilities["workerNodeId"].is_string()
+        && capabilities["remoteRouteReady"] == true && capabilities["changeStream"] == 1
+        && capabilities["nativeIdlePulse"] == 1, "unconfirmed native handoff");
+    capabilities.as_object_mut().context("invalid capabilities")?.retain(|k, _|
+        matches!(k.as_str(), "workerNodeId" | "remoteRouteReady" | "changeStream"
+            | "nativeIdlePulse" | "nativeReversePulse" | "nativeIdlePulseMs" | "ucaLogin"));
+    Ok(capabilities)
+}
+
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);

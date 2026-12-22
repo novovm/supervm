@@ -2539,6 +2539,21 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn native_handoff_requires_live_binding_without_catalog_retransmission() -> Result<()> {
+        use novovm_network::native_application::native_handoff_receipt;
+        let login = json!({"status":"authenticated","device":"one"});
+        let mut caps = json!({"ucaLogin":login,"changeStream":1,"workerNodeId":"worker",
+            "nativeIdlePulse":1,"nativeReversePulse":1,"nativeIdlePulseMs":1500,
+            "remoteRouteReady":true,"engines":{"catalog":"private"}});
+        let ack = native_handoff_receipt(&login, caps.clone())?;
+        assert!(ack.get("engines").is_none());
+        assert_eq!(ack["nativeReversePulse"], 1);
+        assert_eq!(ack["ucaLogin"], login);
+        caps["ucaLogin"]["device"] = "other".into();
+        assert!(native_handoff_receipt(&login, caps).is_err());
+        Ok(())
+    }
+    #[test]
     fn compact_challenge_preserves_every_signed_field() -> Result<()> {
         use novovm_network::native_application::{compact_login_challenge, decode_login_challenge};
         let challenge: novovm_protocol::asas_login::LoginChallengeV1 = serde_json::from_value(json!({
