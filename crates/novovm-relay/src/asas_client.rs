@@ -2411,7 +2411,6 @@ impl<'a> ClientOwnerV1<'a> {
             };
             let now = Instant::now();
             let wall = wall_ms()?;
-            let mut peer_wake = false;
             let mut standby_pulse = None;
             if let Some((spare, _, _)) = &mut standby {
                 if spare_failed || spare.link.poll(wall, now, 64).is_err()
@@ -2421,7 +2420,6 @@ impl<'a> ClientOwnerV1<'a> {
                 } else {
                     // Same subscription. Only the active transport delivers notices.
                     let notices = spare.application.take_changes();
-                    peer_wake = notices & crate::asas_route::LOCATOR_CHANGE != 0;
                     // Evaluate only after polling the active socket below.
                     standby_pulse = Some((notices, spare.link.peer_last_authenticated(0)));
                 }
@@ -2441,6 +2439,7 @@ impl<'a> ClientOwnerV1<'a> {
                     "unexpected ASAS reply");
             }
             let mut changes = self.application.take_changes();
+            changes &= !novovm_network::native_application::REVERSE_PULSE_LOST;
             if matches!(self.readiness, Readiness::Carrier(_)) {
                 // This loop owns the idle subscription. Never interrupt an IPC
                 // request or retry it on another transport.
@@ -2475,8 +2474,8 @@ impl<'a> ClientOwnerV1<'a> {
                 // A coalesced hint cannot displace a healthy native link by itself.
                 // Require local silence as well, then use the same authenticated
                 // capabilities check and single recovery owner as a local timeout.
-                let corroborated = standby.is_some() && reverse_wake.corroborated(
-                    peer_wake, self.link.peer_last_authenticated(0), now,
+                let corroborated = standby.is_some() && reverse_wake.observe_notices(
+                    standby_pulse.map_or(0, |(bits, _)| bits), self.link.peer_last_authenticated(0), now,
                 );
                 if io_failed || corroborated || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     if corroborated { eprintln!("ASAS native mutual silence"); }

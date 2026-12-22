@@ -82,6 +82,9 @@ pub const DEADLINE: Duration = Duration::from_secs(35);
 // Negotiated only for subscribed UDP clients. A pulse consumes a normal
 // authenticated sequence and its ACK, but never invalidates business state.
 pub const IDLE_PULSE: u8 = 0x80;
+/// Authenticated standby control only. Keep separate from address changes:
+/// a renewed locator says nothing about the live UDP session.
+pub const REVERSE_PULSE_LOST: u8 = 0x20;
 pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Only arm after a negotiated, authenticated pulse. Do not infer loss
@@ -155,6 +158,10 @@ struct RecoveryNotice {
 pub struct ReversePulseWake(Option<Instant>);
 
 impl ReversePulseWake {
+    pub fn observe_notices(&mut self, notices: u8, last: Option<Instant>, now: Instant) -> bool {
+        self.corroborated(notices & REVERSE_PULSE_LOST != 0, last, now)
+    }
+
     pub fn corroborated(&mut self, wake: bool, last: Option<Instant>, now: Instant) -> bool {
         if wake {
             self.0 = last;
@@ -164,6 +171,17 @@ impl ReversePulseWake {
         }
         lost_reverse_pulse(&mut self.0, now)
     }
+}
+
+#[test]
+fn locator_renewal_cannot_report_reverse_loss() {
+    let t = Instant::now();
+    let mut signal = ReversePulseWake::default();
+    let now = t + PULSE_INTERVAL * 2;
+    assert!(!signal.observe_notices(0x40 | IDLE_PULSE | 3, Some(t), now));
+    assert!(!signal.observe_notices(0, Some(t), now));
+    assert!(signal.observe_notices(0x40 | REVERSE_PULSE_LOST, Some(t), now));
+    assert!(!signal.observe_notices(0, Some(t), now));
 }
 
 #[test]

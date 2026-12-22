@@ -382,7 +382,7 @@ impl RouteDriverV1 {
                                 });
                                 if let Some((_, spare, _)) = matching.next() {
                                     if matching.next().is_none() {
-                                        work.peer.signal_loss_via(spare, LOCATOR_CHANGE);
+                                        work.peer.signal_loss_via(spare, novovm_network::native_application::REVERSE_PULSE_LOST);
                                     }
                                 }
                             }
