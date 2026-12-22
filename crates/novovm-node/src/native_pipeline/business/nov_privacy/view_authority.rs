@@ -82,16 +82,18 @@ impl GenesisView {
             },
         })
     }
-    fn verify_claim(&self, d: &Domain, runtime: &AoemExecFacade) -> Result<NodeHash> {
-        let claim = NovViewingKeyClaimV2 {
+    pub(super) fn claim(&self, d: &Domain) -> NovViewingKeyClaimV2 {
+        NovViewingKeyClaimV2 {
             chain_id: d.chain,
             genesis: d.signing_domain,
             account: AccountId::Bytes32(self.account),
             authorization_epoch: 1,
             viewing_public_key: self.viewing_public,
             nullifier_key_commitment: self.nullifier_commitment,
-        };
-        let msg = claim.signing_bytes()?;
+        }
+    }
+    fn verify_claim(&self, d: &Domain, runtime: &AoemExecFacade) -> Result<NodeHash> {
+        let msg = self.claim(d).signing_bytes()?;
         runtime
             .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?
             .verify(

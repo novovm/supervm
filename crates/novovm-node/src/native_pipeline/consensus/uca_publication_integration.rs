@@ -187,6 +187,7 @@ fn actual_mldsa_uca_initialized_spend_respend_journal_recovery() -> Result<()> {
         Account::try_from(vec![12; 20]).unwrap(),
     ];
     let mut manifest = UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: GenesisConfig {
             chain_id: CHAIN,
             validator_epoch: 1,

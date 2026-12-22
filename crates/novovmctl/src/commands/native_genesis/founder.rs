@@ -209,11 +209,17 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
     let (library, digest, runtime) = open_runtime(&args.founder.runtime)?;
     let approvals = UcaInitializationConfigV2::read_approvals_file(&args.approvals)
         .map_err(|error| InvalidArgument(format!("founder genesis approvals: {error:#}")))?;
+    let issuance = super::read_issuance(&args.private_issuance)?;
     let approved = manifest
-        .compile(&runtime, domain, &approvals)
+        .compile_b2(&runtime, domain, &approvals, &issuance)
         .map_err(|error| {
             IntegrationFailed(format!("original economic genesis approvals: {error:#}"))
         })?;
+    if approved.state().root() != parse_digest(&args.expected_initial_root)? {
+        return Err(InvalidArgument(
+            "H0 root differs from the reviewed issuance".into(),
+        ));
+    }
     let [root] = manifest.identities.as_slice() else {
         return Err(InvalidArgument(
             "expected one approved founder identity".into(),

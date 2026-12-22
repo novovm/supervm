@@ -69,7 +69,6 @@ impl EnrollmentRecords {
 #[path = "genesis_control.rs"]
 pub mod control;
 
-#[cfg(feature = "genesis-pair-qualification")]
 #[path = "genesis_pair_public.rs"]
 pub mod public_pair;
 

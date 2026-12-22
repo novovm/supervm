@@ -2,6 +2,7 @@ use super::*;
 
 fn material(manifest: &UcaGenesisManifestV2, version: u32) -> Result<UcaInitializationConfigV2> {
     Ok(UcaInitializationConfigV2 {
+        issuance: None,
         #[cfg(all(test, feature = "genesis-pair-qualification"))]
         qualification_pair: None,
         version,

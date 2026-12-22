@@ -505,3 +505,88 @@ impl EnrollmentRewardRequest<'_> {
         self.prove_and_store(owner, view, |raw| store_windows(path, raw))
     }
 }
+
+/// Issue both fixed genesis shares locally. Only public evidence leaves the wallet.
+#[cfg(feature = "native-client")]
+pub fn prove_genesis_issuance(
+    owner: &novovm_exec::AoemExecFacade,
+    manifest: &novovm_node::native_pipeline::service::config::uca_genesis::UcaGenesisManifestV2,
+    domain: [u8; 32],
+    approvals:&[novovm_node::native_pipeline::service::config::uca_genesis::UcaGenesisApprovalV2],
+    recipients: [SignedNovViewingKey<'_>; 2],
+) -> Result<novovm_node::native_pipeline::service::config::uca_genesis::GenesisIssuance> {
+    use anyhow::Context;
+    use novovm_exec::{nov_payment_proof::NovRewardSession, pq_signature::AoemMldsaParameterSet};
+    use novovm_node::native_pipeline::{
+        business::nov_privacy::note_state::private_allocations::view_authority::GenesisView,
+        service::config::uca_genesis::GenesisIssuance,
+    };
+    use novovm_protocol::{
+        native_economics::GENESIS_ALLOCATION_ATOMS, native_query::AccountId,
+        uca_spend::spend_key_ref_v1,
+    };
+    ensure!(
+        domain != [0; 32] && manifest.signing_domain_for_version(4)? == domain,
+        "unreviewed H0 domain"
+    );
+    let [founder] = manifest.accounts.as_slice() else {
+        anyhow::bail!("missing founder authority")
+    };
+    let accounts = [
+        AccountId::Bytes32(founder.asset_account.as_slice().try_into()?),
+        manifest
+            .genesis
+            .economic_treasury_account()?
+            .context("missing treasury")?,
+    ];
+    let controllers = [
+        &founder.management_public_key,
+        &manifest.treasury_controller,
+    ];
+    let authority = |i: usize| -> Result<ExpectedNovRecipientAuthority<'_>> {
+        Ok(ExpectedNovRecipientAuthority {
+            chain_id: manifest.genesis.chain_id,
+            genesis: &domain,
+            account: &accounts[i],
+            active: true,
+            authorization_epoch: 1,
+            management_key_ref: spend_key_ref_v1(controllers[i])?,
+        })
+    };
+    let authorities = [authority(0)?, authority(1)?];
+    let mut prover = NovRewardSession::new(owner)?;
+    let verifier = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let mut proofs = Vec::with_capacity(2);
+    let notes = prepare_reward_pair(
+        &verifier,
+        std::array::from_fn(|i| (&authorities[i], &recipients[i])),
+        None,
+        [GENESIS_ALLOCATION_ATOMS; 2],
+        |instance, witness| {
+            proofs.push(prover.prove_recovery(instance, witness)?);
+            Ok(())
+        },
+    )?;
+    drop(prover);
+    let view = |i: usize| -> Result<GenesisView> {
+        let r = &recipients[i];
+        Ok(GenesisView {
+            account: accounts[i].as_bytes().try_into()?,
+            controller: r.controller_public_key.to_vec(),
+            viewing_public: r.claim.viewing_public_key,
+            nullifier_commitment: r.claim.nullifier_key_commitment,
+            signature: r.signature.to_vec(),
+        })
+    };
+    GenesisIssuance::prove(
+        owner,
+        manifest,
+        domain,
+        approvals,
+        [view(0)?, view(1)?],
+        [notes[0].witness(), notes[1].witness()],
+        proofs
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("missing H0 delivery"))?,
+    )
+}

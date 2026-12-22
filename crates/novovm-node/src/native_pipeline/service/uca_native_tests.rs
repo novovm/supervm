@@ -833,6 +833,7 @@ fn run_native_uca_service_fixture_with_versioned(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut manifest = UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: GenesisConfig {
             chain_id: 781,
             validator_epoch: 1,
@@ -1022,6 +1023,7 @@ fn run_native_uca_service_fixture_with_versioned(
             manifest.compile(&runtime, domain, &approvals)?
         };
         let material = UcaInitializationConfigV2 {
+            issuance: None,
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: None,
             version,

@@ -435,6 +435,14 @@ fn write_new_output(path: &Path, bytes: &[u8], kind: &str) -> Result<(), CtlErro
     Ok(())
 }
 
+fn read_issuance(
+    file: &Path,
+) -> Result<novovm_node::native_pipeline::service::config::uca_genesis::GenesisIssuance, CtlError> {
+    let bytes = read_bounded_document_v1(file, MAX_DOCUMENT_BYTES, "B2 genesis issuance")?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CtlError::InvalidArgument(format!("invalid B2 issuance: {e}")))
+}
+
 fn verify(
     args: &VerifyArgs,
     manifest: &UcaGenesisManifestV2,
@@ -470,8 +478,22 @@ fn verify(
         .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
     // Original compiler verifies independent identity/asset purpose signatures,
     // policy, initial effects and root. No second encoding/tree implementation.
-    let compile =
-        || manifest.compile_for_version(approval_version(manifest), &runtime, domain, &approvals);
+    let issuance = args
+        .private_issuance
+        .as_deref()
+        .map(read_issuance)
+        .transpose()?;
+    if (approval_version(manifest) == 4) != issuance.is_some() {
+        return Err(CtlError::InvalidArgument(
+            "B2 genesis requires --private-issuance exclusively".into(),
+        ));
+    }
+    let compile = || match issuance.as_ref() {
+        Some(issue) => manifest.compile_b2(&runtime, domain, &approvals, issue),
+        None => {
+            manifest.compile_for_version(approval_version(manifest), &runtime, domain, &approvals)
+        }
+    };
     #[cfg(feature = "consensus-qualification")]
     let result = if approval_version(&manifest) == 3 {
         manifest.verify_identity_only(&runtime, domain, &approvals)
@@ -489,6 +511,7 @@ fn verify(
         ));
     }
     let material = UcaInitializationConfigV2 {
+        issuance,
         version: approval_version(&manifest),
         pages: vec![],
         identities: manifest.identities.clone(),

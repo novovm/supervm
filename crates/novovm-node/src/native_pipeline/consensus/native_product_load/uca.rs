@@ -527,6 +527,7 @@ fn run_native_uca_load_mode(
         )?;
         genesis.genesis_config_commitment = [0; 32];
         let manifest = UcaGenesisManifestV2 {
+            treasury_controller: Vec::new(),
             genesis,
             identities: vec![UcaGenesisIdentityV2 {
                 uca_id: account_name(0),
@@ -560,11 +561,13 @@ fn run_native_uca_load_mode(
         };
         let initial = manifest.compile(&runtime, domain, &approvals)?;
         let UcaGenesisManifestV2 {
+            treasury_controller: _,
             mut genesis,
             identities,
             accounts,
         } = manifest;
         let material = UcaInitializationConfigV2 {
+            issuance: None,
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: None,
             version: 2,

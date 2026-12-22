@@ -119,6 +119,12 @@ pub struct FounderPublicArgs {
 
 #[derive(Debug, Args)]
 pub struct FounderEnrollmentArgs {
+    /// Same verified public H0 evidence used by the four validators.
+    #[arg(long)]
+    pub private_issuance: PathBuf,
+    /// Independently reviewed root from verify-approvals.
+    #[arg(long)]
+    pub expected_initial_root: String,
     /// The reviewed economic genesis manifest.
     #[arg(long)]
     pub manifest: PathBuf,
@@ -194,6 +200,9 @@ pub struct PrepareArgs {
 
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
+    /// Public H0 statement, controller-signed claims, pair and delivery proofs. No secrets.
+    #[arg(long)]
+    pub private_issuance: Option<PathBuf>,
     #[command(flatten)]
     pub input: PrepareArgs,
     /// Public UcaGenesisApprovalV2 signatures for identity, asset management and configured recovery subjects.

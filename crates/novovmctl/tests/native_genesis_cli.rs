@@ -206,6 +206,7 @@ fn manifest() -> Result<UcaGenesisManifestV2, Box<dyn Error>> {
         });
     }
     Ok(UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: GenesisConfig {
             chain_id: 0x00c0_de77,
             validator_epoch: 1,
@@ -389,6 +390,7 @@ fn maximum_shape_pretty_manifest_uses_text_budget_and_preserves_canonical_bound(
         .collect();
     let domain = input.signing_domain()?;
     let initialization = UcaInitializationConfigV2 {
+        issuance: None,
         version: 2,
         pages: vec![],
         identities: input.identities.clone(),
@@ -524,6 +526,7 @@ fn maximum_shape_pretty_manifest_uses_text_budget_and_preserves_canonical_bound(
     let mut hydrated_genesis = hydrated.genesis;
     hydrated_genesis.genesis_config_commitment = [0; 32];
     let hydrated_manifest = UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: hydrated_genesis,
         identities: hydrated_material.identities,
         accounts: hydrated_material.accounts,
@@ -1544,6 +1547,7 @@ fn check_offline_initialization(
     let domain = input.signing_domain()?;
     let verified = input.compile(&runtime, domain, approvals)?;
     let material = UcaInitializationConfigV2 {
+        issuance: None,
         version: 2,
         pages: vec![],
         identities: input.identities.clone(),

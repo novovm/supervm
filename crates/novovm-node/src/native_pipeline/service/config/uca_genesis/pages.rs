@@ -25,6 +25,8 @@ struct InitializationPageV3 {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UcaGenesisManifestPagesV3 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub treasury_controller: Vec<u8>,
     pub version: u8,
     pub genesis: GenesisConfig,
     pub pages: Vec<PathBuf>,
@@ -99,6 +101,7 @@ impl UcaGenesisManifestV2 {
                 "initialization manifest page version"
             );
             let mut material = UcaInitializationConfigV2 {
+                issuance: None,
                 #[cfg(all(test, feature = "genesis-pair-qualification"))]
                 qualification_pair: None,
                 version: 2,
@@ -120,6 +123,7 @@ impl UcaGenesisManifestV2 {
                 "manifest pages must not contain approval artifacts"
             );
             Ok(Self {
+                treasury_controller: header.treasury_controller,
                 genesis,
                 identities: material.identities,
                 accounts: material.accounts,
@@ -136,6 +140,7 @@ impl UcaGenesisManifestV2 {
     ) -> Result<UcaGenesisManifestPagesV3> {
         let mut genesis = self.genesis.clone();
         let header = UcaInitializationConfigV2 {
+            issuance: None,
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: None,
             version: 2,
@@ -149,6 +154,7 @@ impl UcaGenesisManifestV2 {
         }
         .write_pages_with_genesis(&mut genesis, directory, page_records)?;
         Ok(UcaGenesisManifestPagesV3 {
+            treasury_controller: self.treasury_controller.clone(),
             version: PAGE_VERSION,
             genesis,
             pages: header.pages,
@@ -243,6 +249,7 @@ impl UcaInitializationConfigV2 {
         Ok(Self {
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: self.qualification_pair.clone(),
+            issuance: self.issuance.clone(),
             version: self.version,
             identities: vec![],
             accounts: vec![],

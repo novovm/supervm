@@ -128,6 +128,7 @@ impl FounderOperator {
         let command_path = directory.join("founder-h1.nuir");
         let inputs_path = directory.join("public-economic-genesis-inputs.json");
         let inputs = EconomicGenesisInputsV1 {
+            treasury_controller: Vec::new(),
             chain_id: manifest.genesis.chain_id,
             validator_epoch: manifest.genesis.validator_epoch,
             timestamp_unix_ms: manifest.genesis.timestamp_unix_ms,

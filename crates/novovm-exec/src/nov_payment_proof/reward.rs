@@ -80,6 +80,14 @@ impl NovRewardSession {
         Ok(result)
     }
 
+    pub fn prove_genesis(&mut self, public: &[u8; 603], witness: &[u8; 256]) -> Result<Vec<u8>> {
+        self.call(b"AOGP0001", &[public, witness], Some(27968))
+    }
+    pub fn verify_genesis(&mut self, public: &[u8; 603], proof: &[u8; 27968]) -> Result<()> {
+        self.call(b"AOGV0001", &[public, proof], None)?;
+        Ok(())
+    }
+
     pub fn prove_pair(
         &mut self,
         public: &[u8; 647],

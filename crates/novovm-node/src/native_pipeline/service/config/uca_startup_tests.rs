@@ -62,6 +62,7 @@ pub(crate) fn signed_identity_material(
     let reference =
         derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
     let manifest = UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: genesis.clone(),
         accounts: vec![],
         identities: vec![UcaGenesisIdentityV2 {
@@ -83,6 +84,7 @@ pub(crate) fn signed_identity_material(
     }];
     let verified = manifest.verify_identity_only(runtime, plan.domain(), &approvals)?;
     let material = UcaInitializationConfigV2 {
+        issuance: None,
         version: 3,
         identities: manifest.identities.clone(),
         accounts: vec![],
@@ -543,6 +545,7 @@ pub(super) fn private_startup_material(
     use super::uca_genesis::tests::{private_notes_with_views, review_notes};
 
     let manifest = EconomicGenesisInputsV1 {
+        treasury_controller: Vec::new(),
         chain_id: genesis.chain_id,
         validator_epoch: genesis.validator_epoch,
         timestamp_unix_ms: genesis.timestamp_unix_ms,
@@ -669,6 +672,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         }
     };
     let material = UcaInitializationConfigV2 {
+        issuance: None,
         #[cfg(all(test, feature = "genesis-pair-qualification"))]
         qualification_pair: Some(pair),
         version: 2,

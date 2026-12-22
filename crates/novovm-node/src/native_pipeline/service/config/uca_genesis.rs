@@ -89,6 +89,8 @@ pub struct UcaGenesisAccountV2 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UcaGenesisManifestV2 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub treasury_controller: Vec<u8>,
     /// Reuses current chain/validator/economic fields. Its old final commitment
     /// MUST be zero; the v2 initializer derives a distinct domain and final pin.
     pub genesis: GenesisConfig,
@@ -101,6 +103,8 @@ pub struct UcaGenesisManifestV2 {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EconomicGenesisInputsV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub treasury_controller: Vec<u8>,
     pub chain_id: u64,
     pub validator_epoch: u64,
     pub timestamp_unix_ms: u64,
@@ -135,6 +139,7 @@ impl EconomicGenesisInputsV1 {
         })
         .into();
         let manifest = UcaGenesisManifestV2 {
+            treasury_controller: self.treasury_controller,
             genesis: GenesisConfig {
                 chain_id: self.chain_id,
                 validator_epoch: self.validator_epoch,
@@ -241,12 +246,15 @@ pub enum UcaGenesisApprovalSubjectV2 {
     AssetRecovery(Vec<u8>),
 }
 
+pub use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::public_pair::GenesisIssuance;
 /// Operator-pinned new-domain initialization material. These three independent
 /// pins are mandatory; self-supplied management proofs do not authorize changing
 /// an existing chain. Approval artifacts remain in this configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UcaInitializationConfigV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuance: Option<GenesisIssuance>,
     /// Missing versions retain legacy approvals. Only explicit v3 opts into
     /// the composite asset/application profile in a freshly approved domain.
     #[serde(default = "legacy_initialization_version")]
@@ -293,6 +301,10 @@ impl UcaInitializationConfigV2 {
     pub fn validate_manifest(&self, genesis: &GenesisConfig) -> Result<UcaGenesisManifestV2> {
         validate_initialization_version(self.version)?;
         ensure!(
+            (self.version == 4) == self.issuance.is_some(),
+            "B2 genesis requires exactly one private issuance package"
+        );
+        ensure!(
             self.expected_signing_domain != [0; 32]
                 && self.expected_initial_root != [0; 32]
                 && self.expected_final_commitment != [0; 32]
@@ -324,6 +336,7 @@ impl UcaInitializationConfigV2 {
                             .all(|g| g.spend_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES))
                 && self.approvals.len()
                     == self.identities.len()
+                        + usize::from(self.version == 4)
                         + self.accounts.len()
                         + self
                             .accounts
@@ -339,6 +352,11 @@ impl UcaInitializationConfigV2 {
         let mut genesis = genesis.clone();
         genesis.genesis_config_commitment = [0; 32];
         let manifest = UcaGenesisManifestV2 {
+            treasury_controller: self
+                .issuance
+                .as_ref()
+                .map(|p| p.treasury_view.controller.clone())
+                .unwrap_or_default(),
             genesis,
             identities: self.identities.clone(),
             accounts: self.accounts.clone(),
@@ -370,6 +388,20 @@ impl UcaInitializationConfigV2 {
                 verified.state().root() == self.expected_initial_root
                     && verified.final_commitment() == self.expected_final_commitment,
                 "identity qualification root or final pin mismatch"
+            );
+            return Ok(verified);
+        }
+        if let Some(issue) = self.issuance.as_ref() {
+            let verified = manifest.compile_b2(
+                runtime,
+                self.expected_signing_domain,
+                &self.approvals,
+                issue,
+            )?;
+            ensure!(
+                verified.state().root() == self.expected_initial_root
+                    && verified.final_commitment() == self.expected_final_commitment,
+                "B2 initial state or issuance pin mismatch"
             );
             return Ok(verified);
         }
@@ -707,6 +739,10 @@ impl UcaGenesisManifestV2 {
     pub fn canonical_bytes_for_version(&self, version: u32) -> Result<Vec<u8>> {
         validate_initialization_version(version)?;
         ensure!(
+            (version == 4) == !self.treasury_controller.is_empty(),
+            "treasury authorization requires B2 genesis"
+        );
+        ensure!(
             !self.genesis.identity_only() || version == 3,
             "qualification requires NUAP v3"
         );
@@ -724,6 +760,25 @@ impl UcaGenesisManifestV2 {
             use crate::native_pipeline::consensus::business_activation::{
                 private_payment_business_rules, PrivateNovPaymentActivationProfileV1,
             };
+            let key = &self.treasury_controller;
+            ensure!(
+                key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                    && self.accounts.iter().all(|a| &a.management_public_key != key
+                        && a.recovery_public_key.as_ref() != Some(key)
+                        && a.grants.iter().all(|g| &g.spend_public_key != key))
+                    && self
+                        .identities
+                        .iter()
+                        .all(|i| &i.identity_public_key != key)
+                    && self
+                        .genesis
+                        .validators
+                        .iter()
+                        .all(|v| &v.public_key != key && &v.transport_public_key != key),
+                "invalid or reused treasury controller"
+            );
+            self.private_allocation_roles()?;
+            append(&mut out, key)?;
             let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&self.genesis)?;
             let payment = private_payment_business_rules(
                 &profile.payment_rules(&self.genesis.policy)?,
@@ -821,6 +876,23 @@ impl UcaGenesisManifestV2 {
         Ok((founder, treasury.as_slice().try_into()?))
     }
 
+    pub fn compile_b2(
+        &self,
+        runtime: &AoemExecFacade,
+        expected_domain: NodeHash,
+        approvals: &[UcaGenesisApprovalV2],
+        issuance: &GenesisIssuance,
+    ) -> Result<VerifiedUcaGenesisV2> {
+        let signing_domain =
+            self.verify_allocation_approvals(4, runtime, expected_domain, approvals)?;
+        let (final_commitment, state) = issuance.verify(runtime, self, signing_domain)?;
+        Ok(VerifiedUcaGenesisV2 {
+            signing_domain,
+            final_commitment,
+            state,
+        })
+    }
+
     pub fn compile_for_version(
         &self,
         version: u32,
@@ -869,6 +941,14 @@ impl UcaGenesisManifestV2 {
                 keys.insert(
                     UcaGenesisApprovalSubjectV2::AssetRecovery(account.asset_account.clone()),
                     key.clone(),
+                );
+            }
+        }
+        if !self.treasury_controller.is_empty() {
+            if let Ok((_, treasury)) = self.private_allocation_roles() {
+                keys.insert(
+                    UcaGenesisApprovalSubjectV2::AssetManagement(treasury.to_vec()),
+                    self.treasury_controller.clone(),
                 );
             }
         }
@@ -991,6 +1071,7 @@ pub(crate) mod tests {
     pub(crate) fn private_manifest(identity: &[u8], wallet: &[u8]) -> Result<UcaGenesisManifestV2> {
         let config = super::super::tests::genesis();
         EconomicGenesisInputsV1 {
+            treasury_controller: Vec::new(),
             chain_id: config.chain_id,
             validator_epoch: config.validator_epoch,
             timestamp_unix_ms: config.timestamp_unix_ms,
@@ -1034,6 +1115,7 @@ pub(crate) mod tests {
             })
             .collect();
         UcaGenesisManifestV2 {
+            treasury_controller: Vec::new(),
             genesis: GenesisConfig {
                 chain_id: 71,
                 validator_epoch: 1,
@@ -1569,6 +1651,7 @@ pub(crate) mod tests {
     fn paged_initialization_preserves_pins_and_rejects_mixed_or_tampered_material() -> Result<()> {
         let manifest = many_accounts(65);
         let material = UcaInitializationConfigV2 {
+            issuance: None,
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: None,
             version: 2,
@@ -1604,6 +1687,7 @@ pub(crate) mod tests {
             material.expected_signing_domain
         );
         let reconstructed = UcaGenesisManifestV2 {
+            treasury_controller: Vec::new(),
             genesis: manifest.genesis,
             identities: decoded.identities,
             accounts: decoded.accounts,
@@ -1656,6 +1740,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.genesis.allocations.len(), 65);
         assert_eq!(loaded.signing_domain()?, domain);
         let material = UcaInitializationConfigV2 {
+            issuance: None,
             #[cfg(all(test, feature = "genesis-pair-qualification"))]
             qualification_pair: None,
             version: 2,
@@ -1679,6 +1764,7 @@ pub(crate) mod tests {
         assert_eq!(genesis.allocations.len(), 65);
         assert_eq!(material_header.expected_signing_domain, domain);
         let mut changed = UcaGenesisManifestV2 {
+            treasury_controller: Vec::new(),
             genesis,
             identities: material_header.identities,
             accounts: material_header.accounts,

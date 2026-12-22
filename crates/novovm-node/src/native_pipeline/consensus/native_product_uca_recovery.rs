@@ -316,6 +316,7 @@ fn native_uca_process_late_validator_interrupted_catchup_respend_and_cold_recove
     let (mut nodes, set) = setup_with_genesis(&directory, binary, base.clone(), LARGE_BODY_ROWS)?;
     base.genesis_config_commitment = [0; 32];
     let manifest = UcaGenesisManifestV2 {
+        treasury_controller: Vec::new(),
         genesis: base,
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: ID.into(),
@@ -342,6 +343,7 @@ fn native_uca_process_late_validator_interrupted_catchup_respend_and_cold_recove
     let approvals = approve_manifest(&runtime, &manifest, &approval_keys)?;
     let initial = manifest.compile(&runtime, domain, &approvals)?;
     let material = UcaInitializationConfigV2 {
+        issuance: None,
         #[cfg(all(test, feature = "genesis-pair-qualification"))]
         qualification_pair: None,
         version: 2,
