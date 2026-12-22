@@ -2802,18 +2802,7 @@ impl<'a> ClientOwnerV1<'a> {
                         let check = self.request("capabilities", json!({
                             "subscribeChanges":1, "acceptEditsCapability":1, "continuityOnly":1
                         }));
-                        let confirm = async {
-                            use novovm_network::native_application::PULSE_INTERVAL;
-                            tokio::pin!(check);
-                            let first = tokio::time::timeout(PULSE_INTERVAL, &mut check).await;
-                            if first.is_err() && peer.carrier_pulse_pending() {
-                                // A new authenticated notice arrived during the check.
-                                // Finish the very same read within one more interval.
-                                tokio::time::timeout(PULSE_INTERVAL, check).await
-                            } else {
-                                first
-                            }
-                        };
+                        let confirm = novovm_network::native_application::CarrierPulseWatch::confirm(&peer, check);
                         tokio::pin!(confirm);
                         tokio::select! {
                             result = &mut confirm => result,
@@ -2896,11 +2885,8 @@ impl<'a> ClientOwnerV1<'a> {
                         }
                     }
                 }
-                if paired_idle && !(self.link.reverse_offer_received(now)
-                    && native_last.is_some_and(|t| now.saturating_duration_since(t) < timeout)) {
-                    eprintln!("ASAS paired idle deadline");
-                    return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
-                }
+                let confirm_pair = paired_idle && !(self.link.reverse_offer_received(now)
+                    && native_last.is_some_and(|t| now.saturating_duration_since(t) < timeout));
                 if !io_failed && self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     // Optional keepalive cannot take down the authenticated standby.
                     let _ = self.application.probe_idle_subscription(&mut self.link, now);
@@ -2911,7 +2897,7 @@ impl<'a> ClientOwnerV1<'a> {
                 let corroborated = standby.is_some() && reverse_wake.observe_notices(
                     standby_pulse.map_or(0, |(bits, _)| bits), self.link.peer_last_authenticated(0), now,
                 );
-                if io_failed || (corroborated && !paired_idle)
+                if io_failed || confirm_pair || (corroborated && !paired_idle)
                     || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     if corroborated { eprintln!("ASAS native mutual silence"); }
                     else if !io_failed { eprintln!("ASAS native idle deadline"); }
@@ -2923,9 +2909,17 @@ impl<'a> ClientOwnerV1<'a> {
                     // Keep draining the original authenticated socket during
                     // confirmation. A late valid pulse can disprove silence.
                     let caps = {
-                        let check = tokio::time::timeout(timeout, spare.request("capabilities", json!({
-                            "subscribeChanges":1, "acceptEditsCapability":1
-                        })));
+                        let peer = spare.application.authenticated_peer()?.clone();
+                        let check = async {
+                            let read = spare.request("capabilities", json!({
+                                "subscribeChanges":1, "acceptEditsCapability":1, "continuityOnly":1
+                            }));
+                            if confirm_pair {
+                                novovm_network::native_application::CarrierPulseWatch::confirm(&peer, read).await
+                            } else {
+                                tokio::time::timeout(timeout, read).await
+                            }
+                        };
                         tokio::pin!(check);
                         let drain = async {
                             loop {
@@ -2944,15 +2938,15 @@ impl<'a> ClientOwnerV1<'a> {
                         tokio::pin!(drain);
                         tokio::select! {
                             r = &mut check => r,
-                            result = &mut drain, if corroborated && !io_failed => {
+                            result = &mut drain, if (corroborated || confirm_pair) && !io_failed => {
                                 result?;
                                 check.await
                             }
-                        }.context("standby confirmation timeout")??
+                        }.map_err(|_| anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost))??
                     };
                     ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
                         && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "standby worker mismatch");
-                    if corroborated && !io_failed && self.link.peer_last_authenticated(0)
+                    if (corroborated || confirm_pair) && !io_failed && self.link.peer_last_authenticated(0)
                         .is_some_and(|t| t > now && t.elapsed() < pulse) {
                         standby = Some((spare, route, wake));
                         reverse_wake = Default::default();

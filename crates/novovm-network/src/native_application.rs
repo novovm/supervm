@@ -173,6 +173,21 @@ pub struct CarrierPulseWatch {
     armed: bool,
 }
 impl CarrierPulseWatch {
+    /// A pulse gap alone cannot retire a paired session. Drive exactly one
+    /// owner-supplied authenticated control read, including any grace period.
+    pub async fn confirm<T>(
+        peer: &AuthenticatedApplicationPeerV1,
+        check: impl std::future::Future<Output = T>,
+    ) -> Result<T, tokio::time::error::Elapsed> {
+        tokio::pin!(check);
+        let first = tokio::time::timeout(PULSE_INTERVAL, &mut check).await;
+        if first.is_err() && peer.carrier_pulse_pending() && peer.is_current() {
+            tokio::time::timeout(PULSE_INTERVAL, check).await
+        } else {
+            first
+        }
+    }
+
     /// The same authenticated carrier remains subscribed during UDP promotion.
     /// Never retire a healthy native path for a silent standby alone.
     pub fn both_idle(&mut self, changes: u8, carrier: Option<Instant>, native: Option<Instant>, now: Instant) -> bool {
