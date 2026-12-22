@@ -88,6 +88,44 @@ pub const IDLE_PULSE: u8 = 0x80;
 pub const REVERSE_PULSE_LOST: u8 = 0x20;
 pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 
+/// A private mapping can expire without a public locator changing. Only an
+/// authenticated pulse received *after* the backoff can rearm one exchange.
+/// This gate owns no timer and cannot wake an offline or rejected session.
+#[derive(Default)]
+pub struct PairedPathRetry {
+    last: Option<Instant>,
+    delay: Duration,
+}
+impl PairedPathRetry {
+    pub fn attempted(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.delay = self.delay.saturating_mul(2)
+            .clamp(PULSE_INTERVAL * 2, PULSE_INTERVAL * 16);
+    }
+
+    pub fn permits(&self, failed_at: Instant, pulse: Instant) -> bool {
+        pulse > failed_at && self.last.is_none_or(|at|
+            pulse.saturating_duration_since(at) >= self.delay)
+    }
+}
+
+#[test]
+fn paired_repair_consumes_only_a_fresh_live_pulse_after_backoff() {
+    let mut retry = PairedPathRetry::default();
+    let start = Instant::now();
+    assert!(!retry.permits(start, start));
+    assert!(retry.permits(start, start + PULSE_INTERVAL));
+    retry.attempted(start);
+    assert!(!retry.permits(start, start + PULSE_INTERVAL));
+    let second = start + PULSE_INTERVAL * 2;
+    assert!(retry.permits(start, second));
+    retry.attempted(second);
+    assert!(!retry.permits(second, second + PULSE_INTERVAL * 2));
+    assert!(retry.permits(second, second + PULSE_INTERVAL * 4));
+    // A pulse consumed during a challenged flight cannot cause another dial.
+    assert!(!retry.permits(second + PULSE_INTERVAL * 6, second + PULSE_INTERVAL * 5));
+}
+
 /// Only arm after a negotiated, authenticated pulse. Do not infer loss
 /// from a local TCP proxy staying open or from an unconfirmed subscription.
 #[derive(Default)]

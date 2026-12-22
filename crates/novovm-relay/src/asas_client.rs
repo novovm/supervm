@@ -1895,21 +1895,26 @@ impl<'a> ClientOwnerV1<'a> {
     }
     // The real carrier continues serving the workspace while the candidate
     // proves both directions. Use only the already negotiated idle pulses.
-    async fn qualify_native(&mut self, route: NativeRecovery<'_>, recovering: bool) -> Result<()> {
+    async fn qualify_native(&mut self, route: NativeRecovery<'_>, recovering: bool) -> Result<bool> {
         use novovm_network::native_application::PULSE_INTERVAL;
         let mut trial = self.application.begin_pulse_trial(recovering)?;
         let end = Instant::now() + self.pulse_timeout.context("pulse not negotiated")?;
+        let mut rejected = false;
         let mut peek = vec![0; 65536];
         loop {
             let now = Instant::now();
-            ensure!(now < end && route.current()?, "native candidate not stable before deadline");
+            if now >= end || !route.current()? {
+                ensure!(!rejected, "candidate rejected traffic during qualification");
+                return Ok(false);
+            }
             let report = self.link.poll(wall_ms()?, now, 64)?;
+            rejected |= report.rejected != 0;
             ensure!(self.application.poll_subscribed(&mut self.link, now)?.is_none(),
                 "unexpected candidate reply");
             if self.application.poll_pulse_trial(&mut self.link, &mut trial, &report, now)? {
                 ensure!(self.link.peer_last_authenticated(0).is_some_and(|t| t.elapsed() < PULSE_INTERVAL),
                     "stale candidate heartbeat");
-                return Ok(());
+                return Ok(true);
             }
             tokio::select! {
                 result = self.readiness.progress(&mut peek) => result?,
@@ -1960,6 +1965,7 @@ impl<'a> ClientOwnerV1<'a> {
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let (signal_tx, wake) = tokio::sync::watch::channel(());
+        let (pulse_tx, _) = tokio::sync::watch::channel(Instant::now());
         // Serialize the control read with desktop IPC; never create another
         // carrier reader or replay the user's request.
         type Refresh = (SocketAddr, Instant, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
@@ -2000,6 +2006,8 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut flight = RecoveryFlight::default();
                     let mut paired_wake = reuse.is_none();
                     let mut last_exchange = None;
+                    let mut pulses = pulse_tx.subscribe();
+                    let mut repair = novovm_network::native_application::PairedPathRetry::default();
                     let mut private_retry = false;
                     let mut private_hint = None;
                     // A retired peer may continue sending ciphertext. Reserve
@@ -2081,36 +2089,70 @@ impl<'a> ClientOwnerV1<'a> {
                         if route.address.is_none() || !route.current()? {
                             route.address = None;
                             if route.paired_lane {
-                                // One exchange on expiry. Further attempts require an
-                                // authenticated locator event, not a directory timer.
-                                let signalled = std::mem::take(&mut paired_wake);
-                                if private_hint.take().is_none() && !signalled {
-                                    wake.changed().await.context("paired carrier closed")?;
+                                // No public directory is required for an authenticated
+                                // pair. A live pulse can authorize one fresh exchange
+                                // after transport loss, never a replay or a login retry.
+                                route.expires = None;
+                                private_hint = None;
+                                private_retry = false;
+                                if !std::mem::take(&mut paired_wake) {
+                                    let failed_at = Instant::now();
+                                    loop {
+                                        tokio::select! {
+                                            result = wake.changed() => {
+                                                result.context("paired carrier closed")?;
+                                                break;
+                                            }
+                                            result = pulses.changed() => {
+                                                result.context("paired pulse subscription ended")?;
+                                                if repair.permits(failed_at, *pulses.borrow_and_update()) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if let Some(last) = last_exchange {
                                     tokio::time::sleep(Duration::from_secs(2).saturating_sub(
                                         Instant::now().saturating_duration_since(last)
                                     )).await;
                                 }
-                                last_exchange = Some(Instant::now());
-                                if flight.ipv4.is_none() {
+                                let now = Instant::now();
+                                last_exchange = Some(now);
+                                repair.attempted(now);
+                                flight.handoff = None;
+                                // Reserve the previous tuple until the exchange has
+                                // finished. Never feed delayed fragments to a new flight.
+                                let refreshed = if let Some(socket) = flight.ipv4.as_ref()
+                                    .filter(|_| cfg.bind_address.port() == 0 && cfg.bind_address.ip().is_unspecified())
+                                {
+                                    novovm_network::novorudp::stun::replace_paired_path(
+                                        socket, || bind_asas_udp(SocketAddr::from(([0; 4], 0))), &refresh_tx,
+                                    ).await.map(|(fresh, addr, at, handoff)| {
+                                        flight.ipv4 = Some(fresh);
+                                        (addr, at, handoff)
+                                    })
+                                } else {
                                     let bind = cfg.bind_address;
                                     if bind.port() != 0 || (bind.is_ipv6() && !bind.ip().is_unspecified()) {
                                         break;
                                     }
-                                    let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) })?;
-                                    socket.set_nonblocking(true)?;
-                                    flight.ipv4 = Some(socket);
-                                }
-                                let Some(socket) = flight.ipv4.as_ref() else { break };
-                                if let Some((next, at, handoff)) =
+                                    if flight.ipv4.is_none() {
+                                        let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) })?;
+                                        socket.set_nonblocking(true)?;
+                                        flight.ipv4 = Some(socket);
+                                    }
+                                    let Some(socket) = flight.ipv4.as_ref() else { break };
                                     novovm_network::novorudp::stun::refresh_paired_path(socket, &refresh_tx).await
-                                {
+                                };
+                                immediate = true;
+                                if let Some((next, at, handoff)) = refreshed {
                                     flight.handoff = Some(handoff);
                                     let ttl = Duration::from_secs(15).saturating_sub(at.elapsed());
                                     route.address = Some(next);
+                                    private_hint = Some((next, route.sequence, at));
                                     route.expires = Some(wall_ms()?.saturating_add(ttl.as_millis() as u64));
-                                    immediate = true;
+                                    eprintln!("ASAS probe refreshed");
                                 }
                                 continue;
                             }
@@ -2197,7 +2239,6 @@ impl<'a> ClientOwnerV1<'a> {
                                                 socket, || bind_asas_udp(SocketAddr::from(([0; 4], 0))), &refresh_tx,
                                             ).await;
                                             flight.handoff = None;
-                                            flight.ipv4 = None;
                                             new.map(|(fresh, next, at, handoff)| {
                                                 flight.ipv4 = Some(fresh);
                                                 (next, at, handoff)
@@ -2219,6 +2260,13 @@ impl<'a> ClientOwnerV1<'a> {
                                         route.address = None;
                                         private_hint = None;
                                     }
+                                }
+                                if route.paired_lane && (flight.silent || flight.challenged_timeout) {
+                                    // An exhausted private flight must not spend the
+                                    // remaining lease redialling its stale transcript.
+                                    route.address = None;
+                                    immediate = true;
+                                    continue;
                                 }
                                 if route.expires.is_none() {
                                     // A silent local hint cannot pin a carrier-only session.
@@ -2346,9 +2394,15 @@ impl<'a> ClientOwnerV1<'a> {
                                     // A slow initial flight or a return after loss must
                                     // sustain consecutive rounds, not just a single ACK.
                                     let impaired = returning || started.elapsed() >= pulse * 2;
-                                    if direct.qualify_native(route, impaired).await.is_err() {
+                                    let qualified = direct.qualify_native(route, impaired).await;
+                                    if !matches!(qualified, Ok(true)) {
                                         eprintln!("ASAS native candidate unconfirmed; retaining carrier");
                                         drop(direct);
+                                        if route.paired_lane && matches!(qualified, Ok(false)) {
+                                            route.address = None;
+                                            immediate = true;
+                                            continue;
+                                        }
                                         // Rearm only on an authenticated change. No timer
                                         // can retry a rejected session or a stale locator.
                                         route.address = None;
@@ -2521,6 +2575,10 @@ impl<'a> ClientOwnerV1<'a> {
                         "carrier confirmation changed worker");
                     changes |= self.application.take_changes()
                         & !novovm_network::native_application::REVERSE_PULSE_LOST;
+                }
+                if probing && subscribed_worker.is_some()
+                    && changes & novovm_network::native_application::IDLE_PULSE != 0 {
+                    pulse_tx.send_replace(Instant::now());
                 }
                 changes &= !novovm_network::native_application::IDLE_PULSE;
             }
