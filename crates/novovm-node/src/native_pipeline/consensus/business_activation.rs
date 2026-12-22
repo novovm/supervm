@@ -69,6 +69,8 @@ fn check_payment_parent(parent: &BatchContext, policy: &DirectNovFeePolicy) -> R
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrivateNovPaymentActivationProfileV1 {
+    #[serde(default)]
+    pub delegated_b2: bool,
     pub fee_vault: novovm_protocol::native_query::AccountId,
     pub payer_bytes: u8,
     pub recipient_bytes: u8,
@@ -83,7 +85,7 @@ impl PrivateNovPaymentActivationProfileV1 {
             self.fee_vault.as_bytes().iter().any(|byte| *byte != 0),
             "private NOV fee vault must identify an explicit account"
         );
-        PrivateNovPaymentRules::new(
+        let rules = PrivateNovPaymentRules::new(
             policy,
             &self.fee_vault,
             novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry {
@@ -93,7 +95,12 @@ impl PrivateNovPaymentActivationProfileV1 {
                 outputs: self.outputs,
                 controller_depths: self.controller_depths,
             },
-        )
+        )?;
+        if self.delegated_b2 {
+            rules.with_delegated_b2()
+        } else {
+            Ok(rules)
+        }
     }
 }
 

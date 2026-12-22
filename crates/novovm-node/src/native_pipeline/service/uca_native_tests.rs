@@ -1908,6 +1908,7 @@ fn enrollment_fee_policy_matches_private_payment_rules() -> Result<()> {
     use novovm_protocol::{native_economics::NOV_ATOMS_PER_NOV, native_query::AccountId};
     // Fee checks only. No proof geometry is enabled by this test.
     let profile = PrivateNovPaymentActivationProfileV1 {
+        delegated_b2: false,
         fee_vault: AccountId::Bytes32([2; 32]),
         payer_bytes: 32,
         recipient_bytes: 32,
@@ -2016,6 +2017,7 @@ fn economic_payment_replay_requires_exact_approved_parent_and_profile() -> Resul
         timestamp_unix_ms: 8,
     };
     let profile = PrivateNovPaymentActivationProfileV1 {
+        delegated_b2: false,
         fee_vault: AccountId::Bytes32([2; 32]),
         payer_bytes: 32,
         recipient_bytes: 32,

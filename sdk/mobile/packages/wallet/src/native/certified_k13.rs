@@ -215,6 +215,62 @@ pub fn prepare_offline_payment<'a>(
     })
 }
 
+/// Delegate the entire input note to a protected one-time key. This consumes
+/// the review: after the grant finalizes the payment needs a fresh parent.
+/// The wallet must retain the secret opening and the delegated key locally.
+pub fn sign_note_grant(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    prepared: PreparedOfflinePayment<'_>,
+    controller: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    one_time: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    salt: &[u8; 32],
+    authorize: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<novovm_protocol::private_nov_b2::NoteGrant> {
+    use novovm_protocol::{
+        private_nov_b2 as b2,
+        uca_spend::{spend_key_ref_v1, AssetSpendAuthorityV3},
+    };
+    let intent = prepared.intent;
+    intent.validate()?;
+    ensure!(
+        intent.authority == AssetSpendAuthorityV3::Controller
+            && intent.authority_update.is_none()
+            && intent.recipient_creation.is_none()
+            && verifier.parameters() == novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65
+            && spend_key_ref_v1(controller)? == intent.spend_key_ref
+            && one_time.iter().any(|&b| b != 0),
+        "B2 requires a current controller and a distinct delegated key"
+    );
+    let [note] = prepared.witness.payment.consumed else {
+        anyhow::bail!("B2 requires one note")
+    };
+    let key = b2::grant_key(
+        intent,
+        &note.output.note_commitment,
+        &spend_key_ref_v1(one_time)?,
+        salt,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let message = b2::grant_value(intent, &key);
+    let (rules, activation) = prepared.profile;
+    resolver.verify_private_spend_profile(&prepared.public, rules, activation)?;
+    let signature = authorize(controller, b2::APPROVAL_CONTEXT, &message)?;
+    verifier.verify(controller, &message, b2::APPROVAL_CONTEXT, &signature)?;
+    resolver.verify_private_spend_profile(&prepared.public, rules, activation)?;
+    Ok(b2::NoteGrant {
+        payer: intent.payer.as_slice().try_into()?,
+        epoch: intent.authorization_epoch,
+        commitment: key[b2::GRANT_PREFIX.len()..].try_into()?,
+        controller: *controller,
+        signature,
+    })
+}
+
 /// Revalidate against the latest locally certified head. An expired, advanced
 /// or replaced head must fail before either signer runs. No automatic rebase.
 #[allow(clippy::too_many_arguments)]

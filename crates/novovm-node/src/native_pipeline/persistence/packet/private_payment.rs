@@ -131,11 +131,7 @@ impl RecoveredPrivatePaymentArchive {
     ) -> Result<()> {
         for raw in self.0.raw_transactions() {
             let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
-            note_state::verify_private_nov_persisted_writes(
-                archive,
-                self.state_root(),
-                &payment.public,
-            )?;
+            note_state::verify_persisted_payment(archive, self.state_root(), &payment)?;
         }
         Ok(())
     }

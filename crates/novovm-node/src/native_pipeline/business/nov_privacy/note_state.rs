@@ -29,6 +29,7 @@ use novovm_protocol::private_nov::{
     PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1,
     PrivateNovTransactionV1,
 };
+use novovm_protocol::private_nov_b2 as b2;
 use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -53,8 +54,11 @@ pub(crate) fn payment_leaf(ctx: &BatchContext, key: &[u8], value: Option<&[u8]>)
         return false;
     };
     let domain = &ctx.genesis_config_commitment;
-    (private_note_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
-        && value.is_none_or(|v| v.len() == 32 && v != [0; 32]))
+    (b2::used_key_slot(ctx.chain_id, domain, id) == key
+        && *id != [0; 32]
+        && value.is_none_or(|v| v == [1]))
+        || (private_note_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
+            && value.is_none_or(|v| v.len() == 32 && v != [0; 32]))
         || (private_nullifier_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
             && value.is_none_or(|v| v == [1]))
 }
@@ -62,6 +66,7 @@ pub(crate) fn payment_leaf(ctx: &BatchContext, key: &[u8], value: Option<&[u8]>)
 /// Resolved rules for the private payment program. The authenticated execution
 /// context must commit these same rules before any candidate can use them.
 pub struct PrivateNovPaymentRules<'a> {
+    delegated_b2: bool,
     effect_contract: NodeHash,
     fee: PrivateNovFeePolicyV1,
     geometry: NovPaymentVerificationGeometry<'a>,
@@ -120,10 +125,30 @@ impl<'a> PrivateNovPaymentRules<'a> {
             digest.update(depth.to_be_bytes());
         }
         Ok(Self {
+            delegated_b2: false,
             effect_contract: digest.finalize().into(),
             fee,
             geometry,
         })
+    }
+
+    pub(crate) fn with_delegated_b2(mut self) -> Result<Self> {
+        ensure!(
+            self.geometry.input_path_depths == [5]
+                && self.geometry.controller_depths == [5, 5]
+                && self.geometry.outputs == 3,
+            "full B2 requires the fixed one-input UCA32 profile"
+        );
+        // Never interpret an already signed generic activation as authorizing B2.
+        self.effect_contract = Sha256::new()
+            .chain_update(self.effect_contract)
+            .chain_update(b"AONB0001")
+            .chain_update(b2::SPEND_CONTEXT)
+            .chain_update(b2::APPROVAL_CONTEXT)
+            .finalize()
+            .into();
+        self.delegated_b2 = true;
+        Ok(self)
     }
 
     pub fn effect_contract(&self) -> NodeHash {
@@ -152,6 +177,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
         context: BatchContext,
     ) -> Result<BoundPrivateNovPaymentRules> {
         Ok(BoundPrivateNovPaymentRules {
+            delegated_b2: self.delegated_b2,
             fee_digest: self.fee_digest_for(&context)?,
             context,
             payer_bytes: self.geometry.payer_bytes,
@@ -177,6 +203,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
 /// Owned profile resolved against the exact certified execution context.
 pub(crate) struct BoundPrivateNovPaymentRules {
+    delegated_b2: bool,
     context: BatchContext,
     fee_digest: NodeHash,
     payer_bytes: u8,
@@ -209,6 +236,50 @@ impl ExecutedPrivatePayments {
     pub(crate) fn parts(&self) -> (&UnpublishedBatchEffects, &[NodeHash]) {
         (&self.effects, &self.payment_receipts)
     }
+}
+
+/// Authenticate an insertion against the exact parent. The caller must still
+/// reserve the key once per batch and stage the change atomically.
+pub fn verify_note_grant(
+    reader: &dyn StateNodeReader,
+    context: &BatchContext,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    grant: &novovm_protocol::private_nov_b2::NoteGrant,
+) -> Result<StateChange> {
+    use novovm_protocol::uca_spend::spend_key_ref_v1;
+    ensure!(
+        is_payment_profile(context)
+            && verifier.parameters() == novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65,
+        "B2 grant domain or signature profile differs"
+    );
+    let domain = &context.genesis_config_commitment;
+    let root = context.parent_state_root;
+    let controller = spend_key_ref_v1(&grant.controller)?;
+    super::super::uca_spend_state::controller_membership(
+        reader,
+        root,
+        context.chain_id,
+        domain,
+        &grant.payer,
+        grant.epoch,
+        controller,
+    )?;
+    let key = grant.key();
+    let (prior, _) = read_state_value_with_path(reader, root, &key)?;
+    ensure!(prior.is_none(), "B2 delegation already exists");
+    let value = grant
+        .issuer_message(context.chain_id, domain)
+        .map_err(anyhow::Error::msg)?;
+    verifier.verify(
+        &grant.controller,
+        &value,
+        b2::APPROVAL_CONTEXT,
+        &grant.signature,
+    )?;
+    Ok(StateChange::Put {
+        key,
+        value: value.to_vec(),
+    })
 }
 
 /// Confirm that the declared public identifiers and new commitments are free
@@ -287,6 +358,25 @@ fn private_nov_state_values(
             .iter()
             .map(|output| output.recovery_ciphertext_digest.to_vec()),
     )
+}
+
+pub(crate) fn verify_persisted_payment(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    tx: &PrivateNovTransactionV1<'_>,
+) -> Result<()> {
+    verify_private_nov_persisted_writes(reader, root, &tx.public)?;
+    if tx.proof.starts_with(b2::ENVELOPE) {
+        let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
+        let id = novovm_protocol::uca_spend::spend_key_ref_v1(auth.public_key)?;
+        let slot = b2::used_key_slot(tx.public.chain_id, &tx.public.genesis, &id);
+        let (marker, _) = read_state_value_with_path(reader, root, &slot)?;
+        ensure!(
+            marker.as_deref() == Some(&[1][..]),
+            "missing B2 one-time key marker"
+        );
+    }
+    Ok(())
 }
 
 /// Read the replay exclusion markers and new notes at a recovered poststate.
@@ -383,6 +473,7 @@ pub struct PrivateNovBatchStatePlan {
 }
 
 struct PlannedPayment {
+    delegated_key: Option<NodeHash>,
     digest: NodeHash,
     proof_offset: usize,
     inputs: usize,
@@ -414,7 +505,27 @@ impl PrivateNovBatchStatePlan {
             let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
             let payment = &transaction.public;
             let keys = reserve_payment(&context, payment, &mut taken, budget.access_keys)?;
+            let delegated_key = if transaction.proof.starts_with(b2::ENVELOPE) {
+                let auth =
+                    b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    auth.receipt.len() == b2::PROOF_BYTES && taken.len() < budget.access_keys,
+                    "invalid B2 proof or access budget"
+                );
+                let id = novovm_protocol::uca_spend::spend_key_ref_v1(auth.public_key)?;
+                let key =
+                    b2::used_key_slot(context.chain_id, &context.genesis_config_commitment, &id);
+                reserve_fresh(&mut taken, &key)?;
+                writes.push(StateChange::Put {
+                    key,
+                    value: vec![1],
+                });
+                Some(id)
+            } else {
+                None
+            };
             payments.push(PlannedPayment {
+                delegated_key,
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
@@ -451,7 +562,14 @@ impl PrivateNovBatchStatePlan {
     ) -> Result<ExecutedPrivatePayments> {
         let fee_digest = rules.fee_digest_for(input.plan().context())?;
         // Detached archive replay independently reconstructs the committed root.
-        self.verify_and_stage_with(input, verifier, &rules.geometry, fee_digest, None)
+        self.verify_and_stage_with(
+            input,
+            verifier,
+            &rules.geometry,
+            fee_digest,
+            rules.delegated_b2,
+            None,
+        )
     }
 
     pub(crate) fn verify_and_stage_bound(
@@ -470,6 +588,7 @@ impl PrivateNovBatchStatePlan {
             verifier,
             &rules.geometry(),
             rules.fee_digest,
+            rules.delegated_b2,
             Some(runtime),
         )
     }
@@ -480,6 +599,7 @@ impl PrivateNovBatchStatePlan {
         verifier: &mut NovPaymentProofSession,
         geometry: &NovPaymentVerificationGeometry<'_>,
         fee_digest: NodeHash,
+        delegated_b2: bool,
         runtime: Option<&novovm_exec::AoemExecFacade>,
     ) -> Result<ExecutedPrivatePayments> {
         ensure!(
@@ -504,19 +624,39 @@ impl PrivateNovBatchStatePlan {
             .plan()
             .raw_transactions_if_materialized()
             .context("private NOV capture requires its immutable raw transaction rows")?;
-        let proofs = self
-            .payments
-            .iter()
-            .enumerate()
-            .map(|(index, payment)| {
-                let raw = rows.get(index).context("private NOV proof row missing")?;
-                let proof = raw
-                    .get(payment.proof_offset..)
-                    .context("private NOV proof outside the captured transaction")?;
-                Ok((payment.digest, proof))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        verifier.verify_batch(geometry, fee_digest, &proofs)?;
+        ensure!(
+            rows.len() == self.payments.len()
+                && self
+                    .payments
+                    .iter()
+                    .all(|payment| payment.delegated_key.is_some() == delegated_b2),
+            "payment authorization differs from certified rules"
+        );
+        if delegated_b2 {
+            for (payment, raw) in self.payments.iter().zip(rows.iter()) {
+                let tx = PrivateNovTransactionV1::decode(raw, raw.len())?;
+                ensure!(
+                    tx.public.digest()? == payment.digest
+                        && Some(verifier.verify_b2_delegated(&tx, &fee_digest)?)
+                            == payment.delegated_key,
+                    "B2 payment or reserved key differs"
+                );
+            }
+        } else {
+            let proofs = self
+                .payments
+                .iter()
+                .enumerate()
+                .map(|(index, payment)| {
+                    let raw = rows.get(index).context("private NOV proof row missing")?;
+                    let proof = raw
+                        .get(payment.proof_offset..)
+                        .context("private NOV proof outside the captured transaction")?;
+                    Ok((payment.digest, proof))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            verifier.verify_batch(geometry, fee_digest, &proofs)?;
+        }
         let effects = input.stage_with(&self.writes, runtime)?;
         Ok(ExecutedPrivatePayments {
             effects,

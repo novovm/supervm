@@ -6,7 +6,7 @@ use super::{
     DetachedCandidateArchive, InstalledNovRecipientState, NovPaymentProofSession, PacketBudget,
     ParentPoint, PrivateNovPaymentRules, StorageDomain,
 };
-use crate::native_pipeline::business::nov_privacy::note_state::verify_private_nov_persisted_writes;
+use crate::native_pipeline::business::nov_privacy::note_state::verify_persisted_payment;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
@@ -191,7 +191,7 @@ impl InstalledNovRecipientState {
         )?;
         candidate.verify_persisted_writes(&store, packet_budget)?;
         // The selected transaction's insert-only writes must survive at the tip.
-        verify_private_nov_persisted_writes(&self.nodes, self.tip.state_root, public)?;
+        verify_persisted_payment(&self.nodes, self.tip.state_root, &payment)?;
         Ok((header.point(), packet))
     }
 }

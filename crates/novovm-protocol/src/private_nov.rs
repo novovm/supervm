@@ -68,6 +68,8 @@ pub fn is_private_account_state_key(key: &[u8]) -> bool {
 pub fn is_private_nov_state_key(key: &[u8]) -> bool {
     key.starts_with(NOTE_STATE_KEY_V1)
         || key.starts_with(SPENT_STATE_KEY_V1)
+        || key.starts_with(crate::private_nov_b2::GRANT_PREFIX)
+        || key.starts_with(crate::private_nov_b2::USED_PREFIX)
         || is_private_account_state_key(key)
 }
 

@@ -6,16 +6,13 @@ type Hash = [u8; 32];
 pub const PROOF_BYTES: usize = 28_736;
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const APPROVAL_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-delegation/v1";
-const ENVELOPE: &[u8] = b"NVXAUTH1";
+pub const ENVELOPE: &[u8] = b"NVXAUTH1";
+
+pub const GRANT_PREFIX: &[u8] = b"novovm/asset/private-note-delegation/v1/";
+pub const USED_PREFIX: &[u8] = b"novovm/asset/private-spend-key-used/v1/";
 
 pub fn used_key_slot(chain_id: u64, genesis: &Hash, key_ref: &Hash) -> Vec<u8> {
-    [
-        b"novovm/asset/private-spend-key-used/v1/".as_slice(),
-        &chain_id.to_be_bytes(),
-        genesis,
-        key_ref,
-    ]
-    .concat()
+    [USED_PREFIX, &chain_id.to_be_bytes(), genesis, key_ref].concat()
 }
 
 /// Salt prevents a public scan from linking a revealed one-time key or guessed
@@ -42,27 +39,77 @@ pub fn grant_key(
         .chain_update(salt)
         .finalize()
         .into();
-    Ok([
-        b"novovm/asset/private-note-delegation/v1/".as_slice(),
-        &commitment,
-    ]
-    .concat())
+    Ok([GRANT_PREFIX, &commitment].concat())
 }
 
 /// Grant admission derives this value from its authenticated issuer. A
 /// different controller cannot insert a usable grant under a copied key.
 pub fn grant_value(intent: &AssetSpendIntentV3, key: &[u8]) -> Hash {
+    issuer_value(
+        intent.chain_id,
+        &intent.genesis,
+        &intent.payer,
+        intent.authorization_epoch,
+        &intent.spend_key_ref,
+        key,
+    )
+}
+
+fn issuer_value(
+    chain: u64,
+    genesis: &Hash,
+    payer: &[u8],
+    epoch: u64,
+    controller: &Hash,
+    key: &[u8],
+) -> Hash {
     Sha256::new()
         .chain_update(b"NOVOVM/asset/NOV-note-grant-issuer/v1\0")
-        .chain_update(intent.chain_id.to_be_bytes())
-        .chain_update(intent.genesis)
-        .chain_update((intent.payer.len() as u64).to_be_bytes())
-        .chain_update(&intent.payer)
-        .chain_update(intent.authorization_epoch.to_be_bytes())
-        .chain_update(intent.spend_key_ref)
+        .chain_update(chain.to_be_bytes())
+        .chain_update(genesis)
+        .chain_update((payer.len() as u64).to_be_bytes())
+        .chain_update(payer)
+        .chain_update(epoch.to_be_bytes())
+        .chain_update(controller)
         .chain_update(key)
         .finalize()
         .into()
+}
+
+/// A note delegation, not approval of an amount or a payment. Neither the
+/// note identifier, opening salt nor the delegated key is sent to the issuer registry.
+pub struct NoteGrant {
+    pub payer: Hash,
+    pub epoch: u64,
+    pub commitment: Hash,
+    pub controller: [u8; MLDSA65_PUBLIC_KEY_BYTES],
+    pub signature: [u8; MLDSA65_SIGNATURE_BYTES],
+}
+
+impl NoteGrant {
+    pub fn key(&self) -> Vec<u8> {
+        [GRANT_PREFIX, &self.commitment].concat()
+    }
+    pub fn issuer_message(&self, chain: u64, genesis: &Hash) -> Result<Hash, &'static str> {
+        if self.payer == [0; 32]
+            || self.epoch == 0
+            || self.commitment == [0; 32]
+            || chain == 0
+            || *genesis == [0; 32]
+        {
+            return Err("invalid B2 issuer");
+        }
+        let controller = crate::uca_spend::spend_key_ref_v1(&self.controller)
+            .map_err(|_| "invalid controller")?;
+        Ok(issuer_value(
+            chain,
+            genesis,
+            &self.payer,
+            self.epoch,
+            &controller,
+            &self.key(),
+        ))
+    }
 }
 
 pub struct Authorization<'a> {
@@ -101,4 +148,49 @@ impl<'a> Authorization<'a> {
         }
         Ok([ENVELOPE, self.public_key, self.signature, self.receipt].concat())
     }
+}
+
+#[test]
+fn b2_grant_matches_private_opening_and_separates_issuers() {
+    use crate::uca_spend::{spend_key_ref_v1, AssetSpendAuthorityV3, NATIVE_NOV_ASSET};
+    let controller = [3; MLDSA65_PUBLIC_KEY_BYTES];
+    let intent = AssetSpendIntentV3 {
+        authority: AssetSpendAuthorityV3::Controller,
+        chain_id: 97,
+        genesis: [1; 32],
+        payer: vec![2; 32],
+        authorization_epoch: 1,
+        spend_key_ref: spend_key_ref_v1(&controller).unwrap(),
+        recipient: vec![4; 32],
+        asset: NATIVE_NOV_ASSET,
+        amount: 1,
+        max_fee: 1,
+        nonce: 0,
+        not_before_height: 1,
+        expires_at_height: 2,
+        authority_update: None,
+        recipient_creation: None,
+    };
+    let key = grant_key(&intent, &[5; 32], &[6; 32], &[7; 32]).unwrap();
+    let value = grant_value(&intent, &key);
+    let mut grant = NoteGrant {
+        payer: [2; 32],
+        epoch: 1,
+        commitment: key[GRANT_PREFIX.len()..].try_into().unwrap(),
+        controller,
+        signature: [0; MLDSA65_SIGNATURE_BYTES],
+    };
+    assert_eq!(grant.key(), key);
+    assert_eq!(grant.issuer_message(97, &intent.genesis), Ok(value));
+    assert_ne!(grant.issuer_message(98, &intent.genesis), Ok(value));
+    assert_ne!(grant.issuer_message(97, &[8; 32]), Ok(value));
+    grant.epoch += 1;
+    assert_ne!(grant.issuer_message(97, &intent.genesis), Ok(value));
+    grant.epoch = 1;
+    grant.controller[0] ^= 1;
+    assert_ne!(grant.issuer_message(97, &intent.genesis), Ok(value));
+    assert!(crate::private_nov::is_private_nov_state_key(&key));
+    assert!(crate::private_nov::is_private_nov_state_key(
+        &used_key_slot(97, &intent.genesis, &[6; 32])
+    ));
 }
