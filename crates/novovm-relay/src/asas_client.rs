@@ -2302,6 +2302,7 @@ impl<'a> ClientOwnerV1<'a> {
         let mut previous = None;
         let mut standby: Option<(Self, NativeRecovery<'_>, tokio::sync::watch::Receiver<()>)> = None;
         let mut spare_peek = vec![0; 65536];
+        let mut reverse_wake = novovm_network::native_application::ReversePulseWake::default();
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let mut transport_error = None;
@@ -2341,6 +2342,7 @@ impl<'a> ClientOwnerV1<'a> {
                         readiness: Readiness::Udp(socket), pulse_timeout: direct.pulse_timeout,
                     };
                     standby = Some((std::mem::replace(self, native), route, wake));
+                    reverse_wake = Default::default();
                     if let Some(route) = recovery {
                         remember_direct(route.config, route.identity.public_key(), addr);
                     }
@@ -2414,8 +2416,9 @@ impl<'a> ClientOwnerV1<'a> {
                 // A coalesced hint cannot displace a healthy native link by itself.
                 // Require local silence as well, then use the same authenticated
                 // capabilities check and single recovery owner as a local timeout.
-                let corroborated = peer_wake && self.link.peer_last_authenticated(0)
-                    .is_some_and(|last| last.elapsed() >= novovm_network::native_application::PULSE_INTERVAL * 2);
+                let corroborated = standby.is_some() && reverse_wake.corroborated(
+                    peer_wake, self.link.peer_last_authenticated(0), now,
+                );
                 if io_failed || corroborated || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     if corroborated { eprintln!("ASAS native mutual silence"); }
                     else if !io_failed { eprintln!("ASAS native idle deadline"); }

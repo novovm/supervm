@@ -107,6 +107,34 @@ struct RecoveryNotice {
     bit: u8,
 }
 
+/// Keep a one-shot standby wake across scheduler ticks, but only for the
+/// uninterrupted silence in which it arrived. Never carry it across paths.
+#[derive(Default)]
+pub struct ReversePulseWake(Option<Instant>);
+
+impl ReversePulseWake {
+    pub fn corroborated(&mut self, wake: bool, last: Option<Instant>, now: Instant) -> bool {
+        if wake {
+            self.0 = last;
+        }
+        if self.0 != last {
+            self.0 = None;
+        }
+        lost_reverse_pulse(&mut self.0, now)
+    }
+}
+
+#[test]
+fn reverse_wake_survives_only_uninterrupted_silence() {
+    let t = Instant::now();
+    let mut signal = ReversePulseWake::default();
+    assert!(!signal.corroborated(true, Some(t), t + PULSE_INTERVAL));
+    assert!(signal.corroborated(false, Some(t), t + PULSE_INTERVAL * 2));
+    assert!(!signal.corroborated(false, Some(t), t + PULSE_INTERVAL * 3));
+    assert!(!signal.corroborated(true, Some(t), t + PULSE_INTERVAL));
+    assert!(!signal.corroborated(false, Some(t + PULSE_INTERVAL), t + PULSE_INTERVAL * 4));
+}
+
 fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
     if last.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2) {
         // Rearm only on receipt of a newer authenticated reverse pulse.
