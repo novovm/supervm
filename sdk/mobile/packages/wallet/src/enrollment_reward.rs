@@ -591,3 +591,41 @@ pub fn prove_genesis_issuance(
             .map_err(|_| anyhow::anyhow!("missing H0 delivery"))?,
     )
 }
+
+/// Bind the DPAPI record to the reviewed domain and role account. Only the
+/// viewing key is restored here. This never grants a management signature.
+#[cfg(all(windows, feature = "genesis-custody"))]
+pub fn genesis_view_windows(
+    path: &std::path::Path,
+    domain: [u8; 32],
+    account: [u8; 32],
+    create: bool,
+) -> Result<crate::NovNoteViewingKeyV1> {
+    ensure!(
+        domain != [0; 32] && account != [0; 32],
+        "missing H0 binding"
+    );
+    let mut prefix = b"NOV/H0/view/v1".to_vec();
+    prefix.extend(domain);
+    prefix.extend(account);
+    check_private_path(path)?;
+    let stored = if create {
+        ensure!(!path.try_exists()?, "view already exists; use reopen-view");
+        let view = crate::NovNoteViewingKeyV1::generate()?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(prefix.len() + 32));
+        bytes.extend_from_slice(&prefix);
+        bytes.extend_from_slice(view.protected_seed().as_ref());
+        let read = store_windows(path, &bytes)?;
+        ensure!(*read == *bytes, "view readback mismatch");
+        read
+    } else {
+        read_protected_packet(path)?
+    };
+    ensure!(
+        stored.len() == prefix.len() + 32 && stored.starts_with(&prefix),
+        "view domain or account mismatch"
+    );
+    let mut seed = Zeroizing::new([0; 32]);
+    seed.copy_from_slice(&stored[prefix.len()..]);
+    crate::NovNoteViewingKeyV1::restore(seed)
+}

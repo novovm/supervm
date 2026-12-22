@@ -11,6 +11,7 @@ path = "src/bin/novovm-genesis-issue.rs"
 required-features = ["native-client", "sha2"]
 
 [features]
+genesis-custody = ["native-client", "sha2", "dep:novovm-relay"]
 sha2 = ["dep:sha2"]
 payment-delivery-qualification = ["dep:sha2"]
 k13-uca32-six-research = ["k13-uca32", "novovm-protocol/k13-uca32-six-research", "novovm-exec/k13-uca32-six-research"]
@@ -41,6 +42,7 @@ x25519-dalek = { version = "=3.0.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
+novovm-relay = { path = "../../../../crates/novovm-relay", optional = true }
 
 [dev-dependencies]
 novovm-wallet-cold = { path = "../wallet-cold" }
