@@ -1954,12 +1954,19 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut last_exchange = None;
                     let mut private_retry = false;
                     let mut private_hint = None;
-                    // Re-measure on the exact socket that just lost its pulse.
-                    // One authenticated exchange, no stale private mapping.
+                    // A retired peer may continue sending ciphertext. Reserve
+                    // its tuple through STUN and the authenticated exchange.
                     if let Some(socket) = reuse {
                         route.address = None;
                         route.expires = None;
-                        if let Some((addr, at, handoff)) =
+                        if cfg.bind_address.port() == 0 && cfg.bind_address.ip().is_unspecified() {
+                            let replacement = novovm_network::novorudp::stun::replace_paired_path(
+                                &socket, || bind_asas_udp(SocketAddr::from(([0; 4], 0))), &refresh_tx,
+                            ).await;
+                            if let Some(candidate) = replacement {
+                                *private.lock().expect("private candidate") = Some(candidate);
+                            }
+                        } else if let Some((addr, at, handoff)) =
                             novovm_network::novorudp::stun::refresh_paired_path(&socket, &refresh_tx).await
                         {
                             *private.lock().expect("private candidate") = Some((socket, addr, at, handoff));
@@ -2135,21 +2142,22 @@ impl<'a> ClientOwnerV1<'a> {
                                     // Its delayed challenges must not enter the new
                                     // transcript. Bind before dropping the old socket,
                                     // then measure and dial on that same fresh socket.
-                                    if cfg.bind_address.port() == 0 {
-                                        if flight.ipv4.is_some() && cfg.bind_address.ip().is_unspecified() {
-                                            let bind = SocketAddr::from(([0; 4], 0));
-                                            if let Ok(fresh) = bind_asas_udp(bind) {
-                                                fresh.set_nonblocking(true)?;
-                                                flight.ipv4 = Some(fresh);
-                                                flight.handoff = None;
-                                            }
-                                        }
-                                    }
                                     if let Some(socket) = flight.ipv4.as_ref() {
                                         tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
-                                        if let Some((next, at, handoff)) =
+                                        let refreshed = if cfg.bind_address.port() == 0 && cfg.bind_address.ip().is_unspecified() {
+                                            let new = novovm_network::novorudp::stun::replace_paired_path(
+                                                socket, || bind_asas_udp(SocketAddr::from(([0; 4], 0))), &refresh_tx,
+                                            ).await;
+                                            flight.handoff = None;
+                                            flight.ipv4 = None;
+                                            new.map(|(fresh, next, at, handoff)| {
+                                                flight.ipv4 = Some(fresh);
+                                                (next, at, handoff)
+                                            })
+                                        } else {
                                             novovm_network::novorudp::stun::refresh_paired_path(socket, &refresh_tx).await
-                                        {
+                                        };
+                                        if let Some((next, at, handoff)) = refreshed {
                                             flight.handoff = Some(handoff);
                                             let left = Duration::from_secs(15).saturating_sub(at.elapsed());
                                             route.address = Some(next);

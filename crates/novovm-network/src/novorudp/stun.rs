@@ -382,6 +382,24 @@ impl Bindings {
     }
 }
 
+/// Keep the retired socket bound while negotiating a replacement. A delayed
+/// packet for the old session must never enter the new unauthenticated flight.
+/// The caller supplies the platform-specific physical interface binding.
+pub async fn replace_paired_path(
+    retired: &std::net::UdpSocket,
+    bind: impl FnOnce() -> std::io::Result<std::net::UdpSocket>,
+    control: &tokio::sync::mpsc::Sender<(SocketAddr, Instant, oneshot::Sender<Option<SocketAddr>>)>,
+) -> Option<(std::net::UdpSocket, SocketAddr, Instant, Handoff)> {
+    let fresh = bind().ok()?;
+    let local = fresh.local_addr().ok()?;
+    if !local.is_ipv4() || local.port() == retired.local_addr().ok()?.port() {
+        return None;
+    }
+    fresh.set_nonblocking(true).ok()?;
+    let (peer, at, handoff) = refresh_paired_path(&fresh, control).await?;
+    Some((fresh, peer, at, handoff))
+}
+
 /// Exchange a fresh private tuple on an already authenticated stream.
 /// Neither a directory lookup nor an old mapping can satisfy this handoff.
 pub async fn refresh_paired_path(
@@ -438,6 +456,14 @@ pub async fn before_handshake_with_handoff(socket: &std::net::UdpSocket) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn replacement_rejects_retired_socket_before_sending() {
+        let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(replace_paired_path(&old, || old.try_clone(), &tx).await.is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(std::net::UdpSocket::bind(old.local_addr().unwrap()).is_err());
+    }
     #[tokio::test]
     async fn stun_refresh_requires_a_fresh_reply_and_rate_limits_duplicate_requests() {
         let mapping = Mapping::default();
