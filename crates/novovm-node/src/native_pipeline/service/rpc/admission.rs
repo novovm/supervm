@@ -1094,13 +1094,13 @@ impl RpcLifecycle {
         Ok(())
     }
 
-    fn b2_active(&self) -> bool {
-        cfg!(feature = "iroh-transport")
-            && crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
-                &self
-                    .node
-                    .business_context(self.node.controller.context().height),
-            )
+    pub(super) fn b2_active(&self) -> bool {
+        self.node
+            .pipeline
+            .business_schedule
+            .as_ref()
+            .and_then(|s| s.genesis_payment_at(self.node.controller.context().height))
+            .is_some()
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -1125,9 +1125,20 @@ impl RpcLifecycle {
             "B2 requires current available proposer"
         );
         anyhow::ensure!(rows.len() <= self.batch_size, "B2 batch exceeds capacity");
-        let context = self
+        let mut context = self
             .proposal_context(position)?
             .context("B2 proposal parent not ready")?;
+        let payment = self
+            .node
+            .pipeline
+            .business_schedule
+            .as_ref()
+            .and_then(|s| s.genesis_payment_at(position.height))
+            .context("B2 unavailable in this domain")?;
+        context.business_program = payment.program;
+        context.semantic_version = payment.semantic_version;
+        context.effect_contract = payment.effects;
+        context.receipt_codec = payment.receipts;
         let digest = crate::native_pipeline::consensus::native::check_b2_input(
             rows,
             context.chain_id,
@@ -1217,7 +1228,7 @@ impl RpcLifecycle {
                         }
                         bytes += raw.len();
                         #[cfg(feature="iroh-transport")]
-                        if self.b2_active() || novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(&raw) {
+                        if novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(&raw) {
                             let reply=match self.offer_b2(std::slice::from_ref(&raw)){
                                 Ok(digest) => json!({"jsonrpc":"2.0","id":id,"result":{"status":"queued_for_verification","receipt_digest":hex(&digest)}}),
                                 Err(err)=>error(id,&err.to_string()),

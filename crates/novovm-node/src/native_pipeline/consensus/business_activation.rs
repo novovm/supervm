@@ -79,7 +79,80 @@ pub struct PrivateNovPaymentActivationProfileV1 {
     pub controller_depths: [u16; 2],
 }
 
+/// The local manifest is not itself authority. Its canonical domain must
+/// equal the installed, independently verified chain before using these rules.
+pub struct GenesisB2 {
+    pub(crate) chain: u64,
+    pub(crate) domain: [u8; 32],
+    pub(crate) protocol: [u8; 32],
+    pub(crate) profile: PrivateNovPaymentActivationProfileV1,
+    policy: DirectNovFeePolicy,
+}
+impl GenesisB2 {
+    pub fn from_manifest(
+        manifest: &crate::native_pipeline::service::config::uca_genesis::UcaGenesisManifestV2,
+    ) -> Result<Self> {
+        let g = &manifest.genesis;
+        let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(g)?;
+        Ok(Self {
+            chain: g.chain_id,
+            domain: manifest.signing_domain_for_version(4)?,
+            protocol: g.protocol_commitment,
+            profile,
+            policy: g.policy.clone(),
+        })
+    }
+    pub fn payment_rules(&self) -> Result<PrivateNovPaymentRules<'_>> {
+        self.profile.payment_rules(&self.policy)
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::GenesisB2 {}
+    impl Sealed for super::BusinessActivationConfig {}
+}
+
+pub trait PaymentAuthority: sealed::Sealed + Send + Sync {
+    fn genesis_b2(&self) -> Option<&GenesisB2> {
+        None
+    }
+    fn certificate(&self) -> Option<&BusinessActivationConfig> {
+        None
+    }
+}
+impl PaymentAuthority for GenesisB2 {
+    fn genesis_b2(&self) -> Option<&GenesisB2> {
+        Some(self)
+    }
+}
+impl PaymentAuthority for BusinessActivationConfig {
+    fn certificate(&self) -> Option<&BusinessActivationConfig> {
+        Some(self)
+    }
+}
+
 impl PrivateNovPaymentActivationProfileV1 {
+    /// Both the manifest signer and every execution host derive this exact profile.
+    pub(crate) fn genesis_b2(
+        g: &crate::native_pipeline::service::config::GenesisConfig,
+    ) -> Result<Self> {
+        use novovm_protocol::native_query::AccountId;
+        ensure!(g.protocol_commitment==crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),"B2 genesis requires economic V14");
+        let Some(fee_vault @ AccountId::Bytes32(_)) = g.economic_treasury_account()? else {
+            anyhow::bail!("B2 genesis requires UCA32 treasury")
+        };
+        Ok(Self {
+            delegated_b2: true,
+            fee_vault,
+            payer_bytes: 32,
+            recipient_bytes: 32,
+            input_path_depths: vec![5],
+            outputs: 3,
+            controller_depths: [5, 5],
+        })
+    }
+
     pub fn payment_rules(&self, policy: &DirectNovFeePolicy) -> Result<PrivateNovPaymentRules<'_>> {
         ensure!(
             self.fee_vault.as_bytes().iter().any(|byte| *byte != 0),
@@ -405,6 +478,7 @@ pub(crate) struct BusinessSchedule {
     b2: Option<ResidentB2>,
     pub(in crate::native_pipeline) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
+    genesis_payment: Option<BusinessRules>,
     boundaries: Vec<VerifiedBusinessActivation>,
 }
 
@@ -419,20 +493,52 @@ pub(crate) fn rules(context: &BatchContext) -> BusinessRules {
 
 impl BusinessSchedule {
     #[cfg(feature = "iroh-transport")]
-    pub(crate) fn resident_b2(
-        config: &BusinessActivationConfig,
+    pub(crate) fn genesis_b2(
+        config: &crate::native_pipeline::service::config::ResidentConfig,
         genesis: &BatchContext,
-        policy: &DirectNovFeePolicy,
-        validators: &ValidatorSet,
-        library: &std::path::Path,
-    ) -> Result<Self> {
-        let profile = config
-            .private_payment_profile
+    ) -> Result<(Self, PrivateNovPaymentActivationProfileV1)> {
+        let init = config
+            .uca_initialization
             .as_ref()
-            .filter(|p| p.delegated_b2)
-            .ok_or_else(|| anyhow::anyhow!("missing delegated B2 activation"))?;
-        let mut schedule =
-            Self::verify_for_execution_follower(config, genesis, policy, validators)?;
+            .ok_or_else(|| anyhow::anyhow!("missing B2 initialization"))?;
+        ensure!(
+            init.version == 4
+                && config.business_activation.is_none()
+                && genesis.genesis_config_commitment == init.expected_signing_domain
+                && genesis.protocol_commitment == config.genesis.protocol_commitment,
+            "wrong B2 genesis domain"
+        );
+        init.validate_manifest(&config.genesis)?;
+        check_payment_parent(genesis, &config.genesis.policy)?;
+        let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis)?;
+        let next = private_payment_business_rules(
+            &profile.payment_rules(&config.genesis.policy)?,
+            genesis.protocol_commitment,
+        );
+        Ok((
+            Self {
+                b2: None,
+                genesis_timestamp_ms: genesis.timestamp_unix_ms,
+                genesis_rules: rules(genesis),
+                genesis_payment: Some(next),
+                boundaries: Vec::new(),
+            },
+            profile,
+        ))
+    }
+
+    pub(crate) fn genesis_payment_at(&self, height: u64) -> Option<BusinessRules> {
+        // H1 remains founder enrollment and H2 the first ordinary enrollment.
+        self.genesis_payment.filter(|_| height > 2)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn resident_b2(
+        config: &crate::native_pipeline::service::config::ResidentConfig,
+        genesis: &BatchContext,
+    ) -> Result<Self> {
+        let (mut schedule, profile) = Self::genesis_b2(config, genesis)?;
+        let library = &config.library;
         // The pin comes from the operator, never the peer or the library itself.
         let library_sha256 = std::env::var("NOVOVM_B2_AOEM_SHA256")
             .map_err(|_| anyhow::anyhow!("missing resident B2 AOEM pin"))?
@@ -442,7 +548,7 @@ impl BusinessSchedule {
             &library_sha256,
         )?;
         schedule.b2 = Some(ResidentB2 {
-            profile: profile.clone(),
+            profile,
             facade: std::sync::Arc::new(facade),
             library_sha256,
         });
@@ -463,9 +569,7 @@ impl BusinessSchedule {
         let payment = b2.profile.payment_rules(policy)?;
         let next = private_payment_business_rules(&payment, ctx.protocol_commitment);
         ensure!(
-            self.active_boundary(ctx.height)
-                .is_some_and(|a| a.next == next)
-                && rules(ctx) == next,
+            self.genesis_payment_at(ctx.height) == Some(next) && rules(ctx) == next,
             "B2 activation mismatch"
         );
         let verification =
@@ -625,6 +729,7 @@ impl BusinessSchedule {
             b2: None,
             genesis_timestamp_ms: domain.timestamp_unix_ms,
             genesis_rules,
+            genesis_payment: None,
             boundaries,
         })
     }
@@ -637,7 +742,10 @@ impl BusinessSchedule {
     ) -> bool {
         let height = context.height;
         let Some(activation) = self.active_boundary(height) else {
-            return candidate.height == height && rules(candidate) == self.genesis_rules;
+            return candidate.height == height
+                && (rules(candidate) == self.genesis_rules
+                    || (parent.height.checked_add(1) == Some(height)
+                        && self.genesis_payment_at(height) == Some(rules(candidate))));
         };
         let boundary = activation.context.height;
         if height == boundary

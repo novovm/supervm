@@ -1,8 +1,7 @@
 //! Read-only pins for the isolated UCA payment verifiers. No payment input,
 //! account lookup, activation write, key file, RPC, or authorization decision.
 use super::{
-    state_tip_readiness, wall_ms, BusinessActivationConfig, DirectNovFeePolicy,
-    InstalledNovRecipientState,
+    state_tip_readiness, wall_ms, DirectNovFeePolicy, InstalledNovRecipientState, PaymentAuthority,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::private_nov::PrivateNovFeePolicyV1;
@@ -22,7 +21,7 @@ impl InstalledNovRecipientState {
     pub fn read_uca32_verifier_pins(
         &mut self,
         policy: &DirectNovFeePolicy,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<CertifiedUca32Pins> {
         self.read_profile_pins(policy, activation, 5)
     }
@@ -32,7 +31,7 @@ impl InstalledNovRecipientState {
     pub fn read_six_research_verifier_pins(
         &mut self,
         policy: &DirectNovFeePolicy,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<CertifiedUca32Pins> {
         self.read_profile_pins(policy, activation, 6)
     }
@@ -40,14 +39,15 @@ impl InstalledNovRecipientState {
     fn read_profile_pins(
         &mut self,
         policy: &DirectNovFeePolicy,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
         slots: u16,
     ) -> Result<CertifiedUca32Pins> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         let profile = activation
-            .private_payment_profile
-            .as_ref()
+            .genesis_b2()
+            .map(|g| &g.profile)
+            .or_else(|| activation.certificate()?.private_payment_profile.as_ref())
             .context("missing private payment profile")?;
         ensure!(
             profile.payer_bytes == 32

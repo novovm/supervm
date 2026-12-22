@@ -2,9 +2,9 @@
 //! recovery digest. The full ordered ciphertexts live in NVNPAY archive rows.
 //! No signed issuance archive exists in the private economic preview.
 use super::{
-    is_payment_profile, state_tip_readiness, wall_ms, BusinessActivationConfig, CaptureBudget,
-    DetachedCandidateArchive, InstalledNovRecipientState, NovPaymentProofSession, PacketBudget,
-    ParentPoint, PrivateNovPaymentRules, StorageDomain,
+    is_payment_profile, state_tip_readiness, wall_ms, CaptureBudget, DetachedCandidateArchive,
+    InstalledNovRecipientState, NovPaymentProofSession, PacketBudget, ParentPoint,
+    PaymentAuthority, PrivateNovPaymentRules, StorageDomain,
 };
 use crate::native_pipeline::business::nov_privacy::note_state::verify_persisted_payment;
 use anyhow::{ensure, Context, Result};
@@ -46,7 +46,7 @@ impl InstalledNovRecipientState {
         reviewed: &ParentPoint,
         expected_hash: [u8; 32],
         index: usize,
-        profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
     ) -> Result<ParentPoint> {
         ensure!(expected_hash != [0; 32], "missing private payment hash");
@@ -75,7 +75,7 @@ impl InstalledNovRecipientState {
         height: u64,
         index: usize,
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
         packet_budget: PacketBudget,
     ) -> Result<Vec<u8>> {
         let (_, packet) = self.replay_archive_slot(
@@ -92,7 +92,7 @@ impl InstalledNovRecipientState {
         &mut self,
         archive_path: &Path,
         (height, index): (u64, usize),
-        (rules, activation): (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+        (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
         review: Option<(&ParentPoint, [u8; 32])>,
     ) -> Result<(ParentPoint, Vec<u8>)> {
@@ -100,7 +100,9 @@ impl InstalledNovRecipientState {
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         check_height(
             self.anchor.height,
-            activation.activation.context.height,
+            activation
+                .certificate()
+                .map_or(3, |cert| cert.activation.context.height),
             height,
             self.tip.height,
         )?;

@@ -54,7 +54,7 @@ fn legacy_initialization_version() -> u32 {
 
 fn validate_initialization_version(version: u32) -> Result<()> {
     ensure!(
-        matches!(version, 2 | 3),
+        matches!(version, 2..=4),
         "unsupported UCA initialization version"
     );
     Ok(())
@@ -287,7 +287,7 @@ pub mod identity_only;
 
 impl UcaInitializationConfigV2 {
     pub fn application_authority_enabled(&self) -> bool {
-        self.version == 3
+        matches!(self.version, 3 | 4)
     }
 
     pub fn validate_manifest(&self, genesis: &GenesisConfig) -> Result<UcaGenesisManifestV2> {
@@ -720,6 +720,20 @@ impl UcaGenesisManifestV2 {
         out.extend_from_slice(&application_program_id_v1());
         out.extend_from_slice(&application_receipt_codec_v1());
         out.extend_from_slice(&application_effect_contract_v1(&self.genesis.policy)?);
+        if version == 4 {
+            use crate::native_pipeline::consensus::business_activation::{
+                private_payment_business_rules, PrivateNovPaymentActivationProfileV1,
+            };
+            let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&self.genesis)?;
+            let payment = private_payment_business_rules(
+                &profile.payment_rules(&self.genesis.policy)?,
+                self.genesis.protocol_commitment,
+            );
+            out.extend_from_slice(&payment.program);
+            out.extend_from_slice(&payment.semantic_version.to_be_bytes());
+            out.extend_from_slice(&payment.effects);
+            out.extend_from_slice(&payment.receipts);
+        }
         append(&mut out, &legacy)?;
         Ok(out)
     }
@@ -872,7 +886,7 @@ pub struct UcaGenesisApprovalPlanV3 {
 
 impl UcaGenesisApprovalPlanV3 {
     pub fn signing_context(&self) -> &'static [u8] {
-        if self.version == 3 {
+        if matches!(self.version, 3 | 4) {
             INITIALIZATION_CONTEXT_V3
         } else {
             INITIALIZATION_CONTEXT_V2
@@ -894,7 +908,7 @@ impl UcaGenesisApprovalPlanV3 {
             self.subjects.contains_key(subject),
             "unknown identity/asset approval subject"
         );
-        let mut bytes = if self.version == 3 {
+        let mut bytes = if matches!(self.version, 3 | 4) {
             b"NOVOVM/identity-and-asset/approval/v4\0".to_vec()
         } else {
             b"NOVOVM/identity-and-asset/approval/v3\0".to_vec()

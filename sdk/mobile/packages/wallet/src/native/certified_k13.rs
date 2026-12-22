@@ -82,7 +82,7 @@ pub fn export_from_installed_state(
     sessions: PrivatePaymentProofSessions<'_>,
     verifier: &MldsaRuntime,
     public: PrivateNovPublicInputsV1,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     approval: &PrivateNovPaymentApproval<'_>,
     recipient: &CertifiedRecipientNote,
     witness: &LocalPrivateNovWitness<'_>,
@@ -118,7 +118,7 @@ pub fn export_with_signers(
     sessions: PrivatePaymentProofSessions<'_>,
     verifier: &MldsaRuntime,
     public: PrivateNovPublicInputsV1,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     intent: &AssetSpendIntentV3,
     controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
     recipient: &CertifiedRecipientNote,
@@ -154,7 +154,7 @@ pub fn export_with_signers(
 /// is obtained during prefetch.
 pub struct PreparedOfflinePayment<'a> {
     public: PrivateNovPublicInputsV1,
-    profile: (&'a PrivateNovPaymentRules<'a>, &'a BusinessActivationConfig),
+    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
     intent: &'a AssetSpendIntentV3,
     witness: &'a LocalPrivateNovWitness<'a>,
     request: Zeroizing<Vec<u8>>,
@@ -174,7 +174,7 @@ fn require_offline_shape(input_count: usize, output_count: usize) -> Result<()> 
 pub fn prepare_offline_payment<'a>(
     resolver: &mut InstalledNovRecipientState,
     public: PrivateNovPublicInputsV1,
-    profile: (&'a PrivateNovPaymentRules<'a>, &'a BusinessActivationConfig),
+    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
     intent: &'a AssetSpendIntentV3,
     recipient: &CertifiedRecipientNote,
     witness: &'a LocalPrivateNovWitness<'a>,

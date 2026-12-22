@@ -389,7 +389,7 @@ pub fn recover_existing_archive_slot(
     local: &ExistingAccountView<'_>,
     archive: &std::path::Path,
     position: (u64, usize, usize),
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
 ) -> Result<RecoveredHolding> {
     let (height, transaction, output) = position;
     ensure!(

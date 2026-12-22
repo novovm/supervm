@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_node::native_pipeline::{
     business::nov_privacy::note_state::PrivateNovPaymentRules,
-    consensus::business_activation::BusinessActivationConfig, persistence::PacketBudget,
+    consensus::business_activation::PaymentAuthority, persistence::PacketBudget,
 };
 use novovm_protocol::native_query::{AccountId, Query};
 use novovm_protocol::private_nov::{PrivateNovPublicInputsV1, PrivateNovTransactionV1};
@@ -149,7 +149,7 @@ pub fn prepare_private_payment_submission(
     client: &mut NativeApplicationClient,
     resolver: &mut InstalledNovRecipientState,
     raw: Vec<u8>,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
 ) -> Result<PreparedPrivatePayment> {
     let payment =
         PrivateNovTransactionV1::decode(&raw, PacketBudget::default().max_transaction_bytes)?;
@@ -249,7 +249,7 @@ pub fn finish_approved_private_payment(
     resolver: &mut InstalledNovRecipientState,
     sessions: PrivatePaymentProofSessions<'_>,
     public: PrivateNovPublicInputsV1,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     approved: ApprovedPayment,
     witness: &LocalPrivateNovWitness<'_>,
     sign: impl FnOnce(
@@ -322,7 +322,7 @@ pub fn verify_local_private_spend_from_installed_state(
     resolver: &mut InstalledNovRecipientState,
     verifier: &novovm_exec::pq_signature::MldsaRuntime,
     public: &PrivateNovPublicInputsV1,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     approval: &PrivateNovPaymentApproval<'_>,
     witness: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
 ) -> Result<()> {
@@ -344,7 +344,7 @@ pub fn prove_private_payment_from_installed_state(
     resolver: &mut InstalledNovRecipientState,
     prover: &mut NovPaymentProofSession,
     public: &PrivateNovPublicInputsV1,
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     approval: &PrivateNovPaymentApproval<'_>,
     witness: &LocalPrivateNovWitness<'_>,
     column_bytes: NonZeroUsize,

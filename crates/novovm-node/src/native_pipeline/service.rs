@@ -854,6 +854,20 @@ fn native_business_schedule(
     template: &BatchContext,
     validators: &ValidatorSet,
 ) -> Result<Option<Arc<super::consensus::business_activation::BusinessSchedule>>> {
+    if config
+        .uca_initialization
+        .as_ref()
+        .is_some_and(|i| i.version == 4)
+    {
+        #[cfg(feature = "iroh-transport")]
+        return super::consensus::business_activation::BusinessSchedule::resident_b2(
+            config, template,
+        )
+        .map(Arc::new)
+        .map(Some);
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("B2 initialization requires the resident verification runtime");
+    }
     config
         .business_activation
         .as_ref()
@@ -862,20 +876,6 @@ fn native_business_schedule(
                 mode == StartMode::Existing && config.uca_initialization.is_some(),
                 "business activation requires the existing UCA chain database"
             );
-            #[cfg(feature = "iroh-transport")]
-            if activation
-                .private_payment_profile
-                .as_ref()
-                .is_some_and(|p| p.delegated_b2)
-            {
-                return super::consensus::business_activation::BusinessSchedule::resident_b2(
-                    activation,
-                    template,
-                    &config.genesis.policy,
-                    validators,
-                    &config.library,
-                );
-            }
             super::consensus::business_activation::BusinessSchedule::verify(
                 activation,
                 template,

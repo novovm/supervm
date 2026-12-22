@@ -1307,6 +1307,7 @@ impl RpcLifecycle {
         // Registration and asset packets can share NUAP's activation profile.
         // Keep their original reader when the typed application view is absent.
         let warm = packet.is_some()
+            && !self.b2_active()
             && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
                 &self.node.business_context(head.height),
             )

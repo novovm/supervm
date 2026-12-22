@@ -93,22 +93,32 @@ impl ExecutionFollower {
         } else {
             OpenMode::CreateNew
         };
-        let schedule = config
-            .business_activation
+        let (schedule, private_payment_profile) = if config
+            .uca_initialization
             .as_ref()
-            .map(|activation| {
-                BusinessSchedule::verify_for_execution_follower(
-                    activation,
-                    &template,
-                    &config.genesis.policy,
-                    &validators,
-                )
-            })
-            .transpose()?;
-        let private_payment_profile = config
-            .business_activation
-            .as_ref()
-            .and_then(|activation| activation.private_payment_profile.clone());
+            .is_some_and(|i| i.version == 4)
+        {
+            let (schedule, profile) = BusinessSchedule::genesis_b2(&config, &template)?;
+            (Some(schedule), Some(profile))
+        } else {
+            let schedule = config
+                .business_activation
+                .as_ref()
+                .map(|activation| {
+                    BusinessSchedule::verify_for_execution_follower(
+                        activation,
+                        &template,
+                        &config.genesis.policy,
+                        &validators,
+                    )
+                })
+                .transpose()?;
+            let private_payment_profile = config
+                .business_activation
+                .as_ref()
+                .and_then(|activation| activation.private_payment_profile.clone());
+            (schedule, private_payment_profile)
+        };
         let cache_root = chain.root.join("state-nodes");
         let cache = StateCache::open(cache_root.clone())?;
         for (hash, bytes) in initial.nodes() {

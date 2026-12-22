@@ -22,8 +22,7 @@ use crate::native_pipeline::{
     },
     consensus::{
         business_activation::{
-            private_payment_business_rules, rules as committed_business_rules,
-            BusinessActivationConfig,
+            private_payment_business_rules, rules as committed_business_rules, PaymentAuthority,
         },
         proposal_time,
         statement::finalized_header,
@@ -502,7 +501,7 @@ impl InstalledNovRecipientState {
         intent: &AssetSpendIntentV3,
         consumed: &[PrivateNovNoteWitnessV1<'_>],
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<CertifiedNovSpendPaths> {
         self.verify_private_spend_profile(public, rules, activation)?;
         let (geometry, _) = rules.wallet_parameters(public)?;
@@ -516,7 +515,7 @@ impl InstalledNovRecipientState {
         note: &[u8; 32],
         one_time: &[u8; 32],
         salt: &[u8; 32],
-        profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     ) -> Result<Vec<Option<novovm_exec::nov_payment_proof::NovWalletPathBranch>>> {
         ensure!(
             profile.0.requires_b2_grant()
@@ -541,7 +540,7 @@ impl InstalledNovRecipientState {
         &mut self,
         public: &PrivateNovPublicInputsV1,
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<()> {
         self.refresh_private_spend_anchor(public)?;
         rules.wallet_parameters(public)?;
@@ -551,8 +550,25 @@ impl InstalledNovRecipientState {
     fn verify_private_payment_activation(
         &mut self,
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<()> {
+        if let Some(genesis) = activation.genesis_b2() {
+            let parent = self.tip_execution.context("B2 needs a verified parent")?;
+            ensure!(
+                self.tip.height >= 2
+                    && parent.height == self.tip.height
+                    && self.chain_id == genesis.chain
+                    && self.genesis == genesis.domain
+                    && self.protocol_commitment == genesis.protocol
+                    && rules.requires_b2_grant()
+                    && rules.effect_contract() == genesis.payment_rules()?.effect_contract(),
+                "B2 genesis or wallet anchor mismatch"
+            );
+            return Ok(());
+        }
+        let activation = activation
+            .certificate()
+            .context("missing payment authority")?;
         let subject = activation.activation;
         let next = subject.next;
         ensure!(
@@ -619,7 +635,7 @@ impl InstalledNovRecipientState {
         transactions: Vec<Vec<u8>>,
         policy: &DirectNovFeePolicy,
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<PreparedPrivatePaymentProposal> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
@@ -630,7 +646,7 @@ impl InstalledNovRecipientState {
         let context = private_payment_proposal_context(
             self.tip,
             parent_execution,
-            activation.activation.next,
+            private_payment_business_rules(rules, self.protocol_commitment),
         )?;
         let limits = finalized_header::private_payment_body_limits();
         let message = transport::Message::Body {
@@ -779,7 +795,7 @@ impl InstalledNovRecipientState {
         signature: &[u8; novovm_protocol::uca_spend::MLDSA65_SIGNATURE_BYTES],
         payment: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
         rules: &PrivateNovPaymentRules<'_>,
-        activation: &BusinessActivationConfig,
+        activation: &dyn PaymentAuthority,
     ) -> Result<()> {
         use novovm_protocol::private_nov::{independent::Parent, PrivateNovTransactionV1};
         let limit =
