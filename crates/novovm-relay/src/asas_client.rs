@@ -381,6 +381,12 @@ struct Startup {
     announced: bool,
     health: Option<Value>,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum LoginPath {
+    Initial,
+    Native,
+    NativeWithCarrierKey,
+}
 enum Readiness<'a> {
     Udp(tokio::net::UdpSocket),
     Carrier(ScopedCarrierPump<'a>),
@@ -1309,7 +1315,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     eprintln!("ASAS discovery ready v1");
                                 }
                                 let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping),
-                                    startup.announced.then_some(&mut stdin), false);
+                                    startup.announced.then_some(&mut stdin), LoginPath::Initial);
                                 tokio::pin!(login);
                                 startup.health = tokio::select! {
                                     biased;
@@ -1777,7 +1783,7 @@ impl<'a> ClientOwnerV1<'a> {
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
     ) -> Result<()> {
-        self.login_with_mapping(config, uca, key, None, None, false).await.map(|_| ())
+        self.login_with_mapping(config, uca, key, None, None, LoginPath::Initial).await.map(|_| ())
     }
     async fn login_with_mapping(
         &mut self,
@@ -1786,14 +1792,20 @@ impl<'a> ClientOwnerV1<'a> {
         key: &novovm_network::product_overlay::TransportIdentity,
         mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
         stdin: Option<&mut BufReader<tokio::io::Stdin>>,
-        native_subscription: bool,
+        path: LoginPath,
     ) -> Result<Option<Value>> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         use novovm_protocol::asas_login::{application_id, LoginChallengeV1, CONTEXT};
         let number = uca.uca_number.as_deref().context("numeric UCA required")?;
         novovm_protocol::uca_number::parse_identity_number(number)?;
-        let begin =
-            json!({"identity":uca.identity,"public_key":STANDARD.encode(key.public_key()),"uca_number":number, "compactChallenge":1});
+        let native_subscription = path != LoginPath::Initial;
+        let mut begin = json!({"identity":uca.identity,"uca_number":number,"compactChallenge":1});
+        if path == LoginPath::NativeWithCarrierKey {
+            ensure!(matches!(self.readiness, Readiness::Udp(_)), "expected native handoff");
+            begin["carrierDevice"] = json!(crate::asas_route::auth::key_ref(key.public_key())?);
+        } else {
+            begin["public_key"] = STANDARD.encode(key.public_key()).into();
+        }
         let (reply, initial) = {
             let login = self.request("login_begin", begin);
             tokio::pin!(login);
@@ -2039,6 +2051,13 @@ impl<'a> ClientOwnerV1<'a> {
                     && addr.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(*addr)
             }));
         let can_overlap = early.is_some();
+        let handoff_login = if matches!(self.readiness, Readiness::Carrier(_))
+            && startup.health.as_mut().and_then(Value::as_object_mut)
+                .and_then(|health| health.remove("carrierDeviceReference")) == Some(1.into()) {
+            LoginPath::NativeWithCarrierKey
+        } else {
+            LoginPath::Native
+        };
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let (signal_tx, wake) = tokio::sync::watch::channel(());
@@ -2446,7 +2465,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         refresh_tx.try_send((own, start, reply)).ok()?;
                                         Some((answer.await.ok()??, start))
                                     };
-                                    let auth = direct.login_with_mapping(cfg, uca, key, None, None, true);
+                                    let auth = direct.login_with_mapping(cfg, uca, key, None, None, handoff_login);
                                     tokio::pin!(auth, renew);
                                     let deadline = Instant::now() + DEADLINE;
                                     let mut refreshing = true;
@@ -2661,7 +2680,7 @@ impl<'a> ClientOwnerV1<'a> {
                     }
                     let exchange = self.request("capabilities", json!({
                         "subscribeChanges":1, "acceptEditsCapability":1,
-                        "privateBinding":own.to_string(), "refreshPrivateBinding":1
+                        "privateBinding":own.to_string(), "refreshPrivateBinding":1, "continuityOnly":1
                     }));
                     // A renewal can coincide with native authentication. Never
                     // starve the UDP reader/repair pump for a whole relay RTT.
@@ -2726,12 +2745,35 @@ impl<'a> ClientOwnerV1<'a> {
                     // Two missing notices are suspicion, not a service restart.
                     // Give the existing authenticated worker one control-only
                     // round trip. Never retry a user operation or trust a TCP ACK.
-                    let health = tokio::time::timeout(
-                        novovm_network::native_application::PULSE_INTERVAL,
-                        self.request("capabilities", json!({
-                            "subscribeChanges":1, "acceptEditsCapability":1
-                        })),
-                    ).await;
+                    let peer = self.application.authenticated_peer()?.clone();
+                    let health = {
+                        // Keep pumping the native login while this same-session
+                        // control reply is in flight. Do not issue a second read.
+                        let check = self.request("capabilities", json!({
+                            "subscribeChanges":1, "acceptEditsCapability":1, "continuityOnly":1
+                        }));
+                        let confirm = async {
+                            use novovm_network::native_application::PULSE_INTERVAL;
+                            tokio::pin!(check);
+                            let first = tokio::time::timeout(PULSE_INTERVAL, &mut check).await;
+                            if first.is_err() && peer.carrier_pulse_pending() {
+                                // A new authenticated notice arrived during the check.
+                                // Finish the very same read within one more interval.
+                                tokio::time::timeout(PULSE_INTERVAL, check).await
+                            } else {
+                                first
+                            }
+                        };
+                        tokio::pin!(confirm);
+                        tokio::select! {
+                            result = &mut confirm => result,
+                            candidate = &mut promote, if probing && ready.is_none()
+                                && subscribed_worker.is_some() => {
+                                ready = Some(candidate);
+                                confirm.await
+                            }
+                        }
+                    };
                     let Ok(health) = health else {
                         eprintln!("ASAS carrier idle deadline");
                         return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
@@ -2784,7 +2826,7 @@ impl<'a> ClientOwnerV1<'a> {
                             self.login = None;
                             let cfg = route.config;
                             let health = self.login_with_mapping(cfg, cfg.uca.as_ref().context("missing UCA")?,
-                                route.identity, None, None, true).await?.context("missing reverse health")?;
+                                route.identity, None, None, LoginPath::Native).await?.context("missing reverse health")?;
                             ensure!(expected.as_ref().zip(self.login.as_ref()).is_some_and(|(old,new)|
                                 same_authenticated_binding(old, new))
                                 && health.get("ucaLogin") == self.login.as_ref()
@@ -3037,6 +3079,26 @@ mod tests {
         assert_eq!(ack["ucaLogin"], login);
         caps["ucaLogin"]["device"] = "other".into();
         assert!(native_handoff_receipt(&login, caps).is_err());
+        Ok(())
+    }
+    #[test]
+    fn relay_confirmation_preserves_authority_and_discards_catalog() -> Result<()> {
+        use novovm_network::native_application::carrier_continuity_receipt;
+        let mut caps = json!({"workerNodeId":"node","remoteRouteReady":true,"changeStream":1,
+            "nativeIdlePulse":1,"privateBinding":"test","engines":{"catalog":"ignored"},
+            "ucaLogin":{"status":"authenticated","device":[1,2,3],"revision":"1"}});
+        let reply = carrier_continuity_receipt(caps.clone())?;
+        assert_eq!(reply["ucaLogin"], caps["ucaLogin"]);
+        assert_eq!(reply["privateBinding"], caps["privateBinding"]);
+        assert_eq!(reply["workerNodeId"], caps["workerNodeId"]);
+        assert!(reply.get("engines").is_none());
+        for field in ["workerNodeId","remoteRouteReady","changeStream","nativeIdlePulse"] {
+            let mut invalid = caps.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(carrier_continuity_receipt(invalid).is_err());
+        }
+        caps["ucaLogin"]["status"] = "login_required".into();
+        assert!(carrier_continuity_receipt(caps).is_err());
         Ok(())
     }
     #[test]

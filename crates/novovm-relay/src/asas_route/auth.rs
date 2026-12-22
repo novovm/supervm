@@ -312,6 +312,9 @@ struct Session {
     challenge: LoginChallengeV1,
     number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
+    // Only the already verified public bytes. A UDP handoff still needs its
+    // own current grant, one-use challenge, signature and new session.
+    public_key: Vec<u8>,
 }
 pub(super) struct LoginGate {
     authority: Box<dyn PublishedGrants>,
@@ -371,6 +374,21 @@ impl LoginGate {
                 uca_number: Option<String>,
             }
             let mut fields = input.clone();
+            if let Some(reference) = fields.as_object_mut().and_then(|v| v.remove("carrierDevice")) {
+                ensure!(peer.authenticated_udp_source().is_some() && fields.get("public_key").is_none(),
+                    "invalid handoff key reference");
+                let device: [u8; 32] = serde_json::from_value(reference)?;
+                let source = self.sessions.values().find(|s|
+                    s.peer.is_current() && s.peer.authenticated_udp_source().is_none()
+                    && s.peer.id() == peer.id() && s.peer.session_id() != peer.session_id()
+                    && s.challenge.selector.device == device
+                    && s.number.as_deref() == fields["uca_number"].as_str()
+                    && fields["identity"] == json!(s.challenge.selector.identity)
+                ).context("missing live carrier device")?;
+                ensure!(peer.authenticates_mldsa65_key(&source.public_key)
+                    && key_ref(&source.public_key)? == device, "handoff device mismatch");
+                fields["public_key"] = json!(source.public_key);
+            }
             if let Some(text) = fields["public_key"].as_str() {
                 fields["public_key"] = json!(decode_login_bytes(text, MLDSA65_PUBLIC_KEY_BYTES)?);
             }
@@ -484,6 +502,7 @@ impl LoginGate {
                     challenge: proof.challenge,
                     number: pending.number,
                     peer: peer.clone(),
+                    public_key: proof.public_key,
                 },
             );
             return Ok(Some(response));

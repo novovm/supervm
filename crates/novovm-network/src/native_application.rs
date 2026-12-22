@@ -77,6 +77,19 @@ pub fn native_handoff_receipt(
     Ok(capabilities)
 }
 
+/// Control replies on an existing authenticated subscription. The initial
+/// subscription and ordinary catalog reads must still return the full result.
+pub fn carrier_continuity_receipt(mut caps: serde_json::Value) -> Result<serde_json::Value> {
+    ensure!(caps["ucaLogin"]["status"] == "authenticated"
+        && caps["workerNodeId"].is_string() && caps["remoteRouteReady"] == true
+        && caps["changeStream"] == 1 && caps["nativeIdlePulse"] == 1,
+        "unconfirmed carrier subscription");
+    caps.as_object_mut().context("invalid continuity reply")?.retain(|k, _|
+        matches!(k.as_str(), "workerNodeId" | "remoteRouteReady" | "changeStream"
+            | "ucaLogin" | "privateBinding" | "nativeIdlePulse" | "nativeIdlePulseMs"));
+    Ok(caps)
+}
+
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);
@@ -323,6 +336,12 @@ impl AuthenticatedApplicationPeerV1 {
     }
     pub fn session_id(&self) -> [u8; 16] {
         self.session
+    }
+    /// The caller already drained changes before starting its confirmation.
+    /// Observe, but never consume, the new authenticated subscription pulse.
+    pub fn carrier_pulse_pending(&self) -> bool {
+        self.source.is_none() && self.is_current()
+            && self.changes.load(std::sync::atomic::Ordering::Acquire) & IDLE_PULSE != 0
     }
     pub fn id(&self) -> &str {
         &self.id

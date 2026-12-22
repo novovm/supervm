@@ -264,6 +264,12 @@ impl RouteDriverV1 {
             let mut input = work.request.input;
             let compact = operation == "login_begin"
                 && input.as_object_mut().and_then(|v| v.remove("compactChallenge")) == Some(1.into());
+            let continuity = operation == "capabilities"
+                && input.as_object_mut().and_then(|v| v.remove("continuityOnly")) == Some(1.into())
+                && work.peer.authenticated_udp_source().is_none() && self.login.is_some()
+                && input["subscribeChanges"] == 1
+                && subscriptions.get(&work.peer.session_id()).is_some_and(|(principal, peer, _)|
+                    principal == &work.principal && peer.id() == work.peer.id() && peer.is_current());
             // Only the fixed read-only subscription may accompany a device proof.
             // Never take an operation, principal or worker input from this flag.
             let initial = operation == "login_complete"
@@ -435,9 +441,14 @@ impl RouteDriverV1 {
                         }
                     }
                 }
+                if continuity {
+                    value = novovm_network::native_application::carrier_continuity_receipt(value)?;
+                }
                 if let Some(mut login) = completion {
                     if work.peer.authenticated_udp_source().is_some() {
                         value = novovm_network::native_application::native_handoff_receipt(&login, value)?;
+                    } else if value["changeStream"] == 1 {
+                        value["carrierDeviceReference"] = 1.into();
                     }
                     login["initialHealth"] = value;
                     value = login;

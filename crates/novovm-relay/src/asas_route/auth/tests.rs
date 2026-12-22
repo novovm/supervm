@@ -222,6 +222,14 @@ async fn exercise(
     assert!(gate.request(&peer, "login_complete", &compact).await?.is_some());
     assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
     assert_eq!(gate.status(&peer)["uca_number"].as_str(), number);
+    // The login here was on UDP. Its public bytes cannot stand in for a
+    // distinct live carrier subscription, even with an exact device ref.
+    let mut by_ref = json!({"identity":"uca:owner","uca_number":number,
+        "carrierDevice":key_ref(b.public_key())?});
+    assert!(gate.request(&peer, "login_begin", &by_ref).await.is_err());
+    assert!(gate.request(&new_peer, "login_begin", &by_ref).await.is_err());
+    by_ref["public_key"] = STANDARD.encode(b.public_key()).into();
+    assert!(gate.request(&peer, "login_begin", &by_ref).await.is_err());
     assert!(gate.request(&peer, "events", &Value::Null).await?.is_none());
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
     view.lock().unwrap().revision += 1;
