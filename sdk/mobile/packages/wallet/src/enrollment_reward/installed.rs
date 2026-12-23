@@ -1,0 +1,168 @@
+//! Windows enrollment for a single app-owned, chain-scoped registration directory.
+//! The owner must reserve this directory and retain the original reviewed NUIR06.
+//! No key, credential or opening is serialized into the transport file.
+use super::{check_private_path, reopen_windows_enrollment, EnrollmentRewardRequest};
+use crate::NovNoteViewingKeyV1;
+use anyhow::{ensure, Context, Result};
+use novovm_exec::AoemExecFacade;
+use novovm_node::native_pipeline::service::network::{
+    run_installed_uca_registration, InstalledUcaAuthority,
+};
+use sha2::{Digest, Sha256};
+use std::{fs::OpenOptions, io::Write, path::Path};
+
+pub struct InstalledEnrollment<'a> {
+    pub profile: &'a Path,
+    pub profile_sha256: &'a str,
+    pub directory: &'a Path,
+    pub reviewed_request: &'a [u8],
+    pub view: &'a NovNoteViewingKeyV1,
+}
+
+impl InstalledEnrollment<'_> {
+    fn reserve(&self) -> Result<std::fs::File> {
+        let name = self.directory.join("enrollment.lock");
+        check_private_path(&name)?;
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(name)?;
+        guard.try_lock().context("enrollment already in progress")?;
+        Ok(guard)
+    }
+
+    /// Construct the proof only when no protected packet or delivery marker exists.
+    /// Reopening a retained packet must not invoke the prover, even after a crash.
+    pub fn prepare(
+        &self,
+        owner: &AoemExecFacade,
+        request: EnrollmentRewardRequest<'_>,
+    ) -> Result<[u8; 32]> {
+        let _guard = self.reserve()?;
+        ensure!(
+            request.request == self.reviewed_request,
+            "different reviewed request"
+        );
+        let path = self.directory.join("enrollment.sealed");
+        check_private_path(&path)?;
+        let marker = self.directory.join("enrollment.delivery");
+        check_private_path(&marker)?;
+        if !path.try_exists()? {
+            ensure!(
+                !marker.try_exists()?,
+                "restore the original enrollment packet"
+            );
+            request.prove_and_store_windows(owner, self.view, &path)?;
+        }
+        let raw = reopen_windows_enrollment(&path, self.reviewed_request, self.view)?;
+        let digest: [u8; 32] = Sha256::digest(&*raw).into();
+        if marker.try_exists()? {
+            check_delivery(&marker, digest)?;
+        } else {
+            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+                .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
+        }
+        Ok(digest)
+    }
+
+    /// A caller may request a write only on explicit confirmation of the
+    /// displayed packet digest. The returned network observation is not finality.
+    pub fn check_or_submit(
+        &self,
+        reviewed_digest: [u8; 32],
+        submit: bool,
+    ) -> Result<serde_json::Value> {
+        let _guard = self.reserve()?;
+        let marker = self.directory.join("enrollment.delivery");
+        check_private_path(&marker)?;
+        let raw = reopen_windows_enrollment(
+            &self.directory.join("enrollment.sealed"),
+            self.reviewed_request,
+            self.view,
+        )?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&*raw)) == reviewed_digest,
+            "enrollment digest changed"
+        );
+        let sent = marker.try_exists()?;
+        if sent {
+            check_delivery(&marker, reviewed_digest)?;
+        }
+        // Keep a read-only handle denying writes/deletion for both route lookup
+        // and submission. The SDK operator reopens this file for each read.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut stage = tempfile::Builder::new()
+            .prefix(".nuir-")
+            .tempfile_in(self.directory)?;
+        stage.write_all(&raw)?;
+        stage.flush()?;
+        let file = stage.into_temp_path();
+        let held = OpenOptions::new().read(true).share_mode(1).open(&file)?;
+        ensure!(
+            std::fs::metadata(&file)?.len() == raw.len() as u64,
+            "enrollment transport size changed"
+        );
+        use std::io::Read;
+        let mut reader = &held;
+        let mut actual = Sha256::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            actual.update(&chunk[..n]);
+        }
+        ensure!(
+            <[u8; 32]>::from(actual.finalize()) == reviewed_digest,
+            "enrollment transport changed"
+        );
+        let run =
+            |write| run_installed_uca_registration(self.profile, self.profile_sha256, &file, write);
+        let observed = run(false)?;
+        if sent {
+            return Ok(observed);
+        }
+        let status = observed
+            .pointer("/result/answer/UcaRegistration")
+            .context("missing registration status")?;
+        if status.as_str() == Some("NotRecent") {
+            if !submit {
+                return Ok(observed);
+            }
+            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+                .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
+        } else if !matches!(
+            status.as_str(),
+            Some("Received" | "Verified" | "IdentityAlreadyRegistered")
+        ) && status.get("Finalized").is_none()
+        {
+            return Ok(observed);
+        }
+        // A crash after this point always selects status-only on restart.
+        let mut journal = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)?;
+        journal.write_all(&reviewed_digest)?;
+        journal.sync_all()?;
+        if status.as_str() != Some("NotRecent") {
+            return Ok(observed);
+        }
+        run(true)
+    }
+}
+
+fn check_delivery(path: &Path, digest: [u8; 32]) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut saved = [0u8; 32];
+    file.read_exact(&mut saved)?;
+    ensure!(
+        file.metadata()?.len() == 32 && saved == digest,
+        "restore the original enrollment journal"
+    );
+    Ok(())
+}

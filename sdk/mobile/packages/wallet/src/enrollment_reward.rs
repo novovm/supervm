@@ -506,6 +506,9 @@ impl EnrollmentRewardRequest<'_> {
     }
 }
 
+#[cfg(all(windows, feature = "native-client", feature = "sha2"))]
+pub mod installed;
+
 /// Issue both fixed genesis shares locally. Only public evidence leaves the wallet.
 #[cfg(feature = "native-client")]
 pub fn prove_genesis_issuance(
