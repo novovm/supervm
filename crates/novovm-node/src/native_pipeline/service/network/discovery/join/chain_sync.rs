@@ -380,6 +380,43 @@ async fn sync_installed_in(
         .context("missing NOVONET endpoint owner")?;
     let borrow_only = existing_owner.is_some();
     let result = async {
+        // Only an installed, digest-pinned profile can opt into direct reads.
+        // The address selects a route, never a finality or state trust root.
+        if profile_sha256.is_some() && !profile.native_query_peers.is_empty() {
+            let pins = profile
+                .verification
+                .as_ref()
+                .context("missing validator pins")?;
+            let cap = reopened_height.saturating_add(MAX_HEADERS_PER_PASS);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for peer in &profile.native_query_peers {
+                if !pins
+                    .validators
+                    .iter()
+                    .any(|v| v.transport_public_key == peer.transport_key)
+                    || pinned_source
+                        .as_ref()
+                        .is_some_and(|key| key != &peer.transport_key)
+                    || Instant::now() >= deadline
+                {
+                    continue;
+                }
+                let node = novovm_network::novorudp::endpoint::NativePeer {
+                    key: peer.transport_key.clone(),
+                    address: peer.address,
+                };
+                let Ok(session) =
+                    QuerySession::connect_native(identity.clone(), node, domain.clone())
+                else {
+                    continue;
+                };
+                let budget = deadline.saturating_duration_since(Instant::now());
+                let attempt = sync_session(session, &mut chain, cap, cache.as_mut());
+                if let Ok(Ok((height, state))) = tokio::time::timeout(budget, attempt).await {
+                    return Ok((chain.tip, Some(height), state));
+                }
+            }
+        }
         recovery::mark("discovery_start");
         let (report, early) = if let Some(key) = context {
             let probe_identity = identity.clone();
@@ -614,7 +651,16 @@ async fn sync_peer(
         recovery::mark,
     )
     .await?;
-    let mut session = QuerySession::attach(&mut stream, channel, domain)?;
+    let session = QuerySession::attach(&mut stream, channel, domain)?;
+    sync_session(session, chain, cap, cache).await
+}
+
+async fn sync_session(
+    mut session: QuerySession<'_>,
+    chain: &mut VerifiedHeaders,
+    cap: u64,
+    cache: Option<&mut StateCache>,
+) -> Result<(u64, Option<StateProgress>)> {
     let advertised = peer_status(&mut session, chain.tip).await?;
     recovery::mark("status_received");
     sync_headers(&mut session, chain, cap, &advertised).await?;
