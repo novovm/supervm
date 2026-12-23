@@ -88,6 +88,77 @@ impl InstalledNovRecipientState {
         Ok(packet)
     }
 
+    /// Read only the local follower archive, never query a peer by recipient.
+    /// This returns public evidence, not authority to spend or a current view key.
+    pub fn read_included_enrollment_packet(
+        &mut self,
+        at: &super::CertifiedNovRecipientAuthority,
+        position: novovm_protocol::uca_number::ProofPositionV2,
+    ) -> Result<Vec<u8>> {
+        use novovm_protocol::uca_number::ProofPositionV2;
+        self.check_issuance_head(at)?;
+        let height = position.block_height;
+        ensure!(
+            position.proof_index == ProofPositionV2::RECEIVING
+                && position.transaction_index == 0
+                && height >= 2
+                && height > self.anchor.height
+                && height <= at.height,
+            "invalid paid receiving position"
+        );
+        let (_, header) = self.archive_header(height)?;
+        ensure!(
+            header.transaction_count() == 1,
+            "expected a single enrollment"
+        );
+        let domain = StorageDomain {
+            chain_id: self.chain_id,
+            genesis_config_commitment: self.genesis,
+            protocol_commitment: self.protocol_commitment,
+        };
+        let archive =
+            DetachedCandidateArchive::open(&self.headers.join("executed-candidates"), domain)?;
+        let stored = archive
+            .read_finalized_body(header.candidate_id(), header.execution_context())?
+            .context("certified enrollment body unavailable")?;
+        header.check_recovered_candidate(&stored)?;
+        let raw = stored
+            .raw_transactions()
+            .first()
+            .context("missing applicant envelope")?;
+        let (_, prefix) = self.read_local_enrollment_reward(at, raw)?;
+        ensure!(
+            prefix.checked_add(2) == Some(height),
+            "wrong receiving height"
+        );
+        Ok(raw.clone())
+    }
+
+    fn archive_header(
+        &self,
+        height: u64,
+    ) -> Result<(ParentPoint, super::finalized_header::VerifiedHeader)> {
+        // Re-verify the path through the resident tip. A detached fork must not
+        // replace our observed certified parent, even if heights coincide.
+        let mut parent = self.anchor;
+        let mut selected = None;
+        while parent.height < self.tip.height {
+            let next = parent.height.checked_add(1).context("height overflow")?;
+            let header = self.cached_execution_header(next, &parent)?;
+            let previous = parent;
+            parent = header.point();
+            ensure!(parent.height == next, "non-contiguous archive header");
+            if next == height {
+                selected = Some((previous, header));
+            }
+        }
+        ensure!(
+            parent == self.tip,
+            "archive cache differs from installed tip"
+        );
+        selected.context("archive header unavailable")
+    }
+
     fn replay_archive_slot(
         &mut self,
         archive_path: &Path,
@@ -108,28 +179,7 @@ impl InstalledNovRecipientState {
         )?;
         self.verify_private_payment_activation(rules, activation)?;
 
-        // Re-verify the path through the resident tip. A detached fork must not
-        // replace our observed certified parent, even if heights coincide.
-        let mut parent = self.anchor;
-        let mut selected = None;
-        while parent.height < self.tip.height {
-            let next = parent.height.checked_add(1).context("height overflow")?;
-            let header = self.cached_execution_header(next, &parent)?;
-            let previous = parent;
-            parent = header.point();
-            ensure!(
-                parent.height == next,
-                "non-contiguous private payment header"
-            );
-            if next == height {
-                selected = Some((previous, header));
-            }
-        }
-        ensure!(
-            parent == self.tip,
-            "private payment cache differs from installed tip"
-        );
-        let (previous, header) = selected.context("private payment header unavailable")?;
+        let (previous, header) = self.archive_header(height)?;
         ensure!(
             is_payment_profile(header.execution_context())
                 && header.execution_context().effect_contract == rules.effect_contract(),
