@@ -964,7 +964,8 @@ async fn query(
     let started = observation.started;
     // Keep the original single eight-second deadline, including every RPC.
     // The phase survives cancellation so timeout does not erase the actual boundary.
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let result = tokio::time::timeout_at(deadline, async {
         let stream = scope
             .connect_observed(&candidate.route, |progress| {
                 if matches!(
@@ -1003,6 +1004,7 @@ async fn query(
             pins,
             exchange,
             lookups,
+            deadline,
             |phase| observation.stage(phase),
         )
         .await
@@ -1372,6 +1374,7 @@ async fn begin_locator_exchange<'a, 'scope>(
 /// for connect + RPC. This standalone RPC closes its stream,
 /// so this must never borrow a carrier already handed to the object pump.
 /// The directory signing key is pinned independently of the carrier endpoint.
+#[allow(clippy::too_many_arguments)]
 async fn exchange_on_carrier(
     mut stream: CarrierStreamV1<'_>,
     identity: TransportIdentity,
@@ -1379,6 +1382,7 @@ async fn exchange_on_carrier(
     pins: Pins,
     exchange: Exchange,
     lookups: Vec<Vec<u8>>,
+    deadline: tokio::time::Instant,
     stage: impl Fn(&'static str),
 ) -> Result<LookupResult> {
     stage("entry write");
@@ -1408,6 +1412,10 @@ async fn exchange_on_carrier(
         |name| stage(name),
     )
     .await?;
+    let published = matches!(
+        &exchange,
+        Exchange::Publisher(_) | Exchange::UcaPublisher { .. } | Exchange::PublicReader(_)
+    );
     match exchange {
         Exchange::Publisher(LocalLocators {
             read_service: Some(read),
@@ -1524,8 +1532,34 @@ async fn exchange_on_carrier(
         _ => {}
     }
     stage("close");
-    client.close().await.context("discovery close")?;
+    finish_directory_close(
+        client.close(),
+        deadline,
+        published || !found.records.is_empty(),
+    )
+    .await?;
     Ok(found)
+}
+
+// Only standalone streams reach here. Every required PUT receipt and signed
+// record has already been checked. Keep explicit CLOSE errors and empty reads
+// strict. A slow teardown cannot undo a completed operation.
+async fn finish_directory_close(
+    close: impl std::future::Future<Output = Result<()>>,
+    deadline: tokio::time::Instant,
+    completed: bool,
+) -> Result<()> {
+    if !completed {
+        return close.await.context("discovery close");
+    }
+    let grace = Duration::from_millis(100);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Ok(result) =
+        tokio::time::timeout(remaining.saturating_sub(grace).min(grace), close).await
+    {
+        result.context("discovery close")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -1813,6 +1847,26 @@ async fn select(
 mod tests {
     use super::*;
     use crate::native_pipeline::consensus::native::tests::separated_material;
+
+    #[test]
+    fn standalone_close_only_tolerates_timeout_after_verified_work() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let deadline = tokio::time::Instant::now();
+                finish_directory_close(std::future::pending(), deadline, true).await?;
+                for completed in [false, true] {
+                    let bad = async { anyhow::bail!("invalid discovery close") };
+                    assert!(finish_directory_close(bad, deadline, completed)
+                        .await
+                        .is_err());
+                }
+                let empty = finish_directory_close(std::future::pending(), deadline, false);
+                assert!(tokio::time::timeout_at(deadline, empty).await.is_err());
+                Ok(())
+            })
+    }
 
     #[test]
     fn rotated_discovery_store_uses_time_sampled_after_its_lock() -> Result<()> {

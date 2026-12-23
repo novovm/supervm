@@ -386,6 +386,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                         } else {
                             vec![publisher.public_key().to_vec()]
                         },
+                        tokio::time::Instant::now() + Duration::from_secs(8),
                         |_| {},
                     )
                     .await
