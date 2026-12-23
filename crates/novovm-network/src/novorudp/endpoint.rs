@@ -1073,6 +1073,18 @@ impl NativeEndpoint {
             .iter()
             .filter_map(|(&index, peer)| (!peer.observation_only).then_some(index))
     }
+    /// A listener can expire a first offer without retiring a live session.
+    /// Register its identity with object lanes only on authenticated activation.
+    /// Configured peers and outbound clients retain their pre-handshake slots.
+    pub(super) fn object_peer_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.peers.iter().filter_map(|(&index, peer)| {
+            let pending = self.open.is_some()
+                && peer.configured_key.is_none()
+                && peer.session.is_none()
+                && peer.reconnect.is_some();
+            (!peer.observation_only && !pending).then_some(index)
+        })
+    }
     pub(crate) fn update_client_capacity(&mut self, capacity: usize) -> Result<bool> {
         ensure!(capacity > 0, "zero native client capacity");
         let Some(open) = self.open.as_mut() else {

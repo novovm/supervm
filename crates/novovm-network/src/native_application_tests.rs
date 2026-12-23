@@ -136,6 +136,64 @@ async fn receive(
     .await?
 }
 #[tokio::test]
+async fn expired_first_offer_does_not_steal_authenticated_reply_slot() -> Result<()> {
+    let service = crate::test_identity::key(125);
+    let user = crate::test_identity::key(126);
+    let id = peer_id_from_mldsa65_public_key_v1(user.public_key());
+    let budget = || NativeHandshakeBudget {
+        lifetime: Duration::from_secs(2),
+        retry: Duration::from_millis(10),
+    };
+    let link = |endpoint| NativeObjectLink::new(
+        endpoint, vec![lane(STREAM, DOMAIN, MAX_WIRE_BYTES * 2)?],
+        NativeSendPolicy {
+            window: NovoRudpWindowConfig::default(),
+            pacing: NovoRudpPacingProfile::default(),
+            ttl: DEADLINE,
+        },
+    );
+    let mut endpoint = NativeEndpoint::listen_clients(
+        UdpSocket::bind("127.0.0.1:0")?, service.clone(), 1, vec![STREAM], budget(),
+    )?;
+    endpoint.enable_client_reconnect_v1()?;
+    let remote = NativePeer { key: service.public_key().to_vec(), address: endpoint.local_addr()? };
+    let mut server = link(endpoint)?;
+    let open = || link(NativeEndpoint::connect_client(
+        UdpSocket::bind("127.0.0.1:0")?, user.clone(), remote.clone(), budget(), 1000, Instant::now(),
+    )?);
+    let start = Instant::now();
+    server.retire_idle_clients(start, DEADLINE, &Default::default(), 1)?;
+    let mut first = open()?;
+    while server.peer_count() == 0 {
+        ensure!(start.elapsed() < budget().lifetime, "offer not seen");
+        let _ = first.poll(1000, Instant::now(), 64)?;
+        let _ = server.poll(1000, Instant::now(), 64)?;
+        tokio::task::yield_now().await;
+    }
+    assert!(server.session_id(0).is_none());
+    // Keep the old port bound but never confirm that handshake.
+    tokio::time::sleep(budget().lifetime + budget().retry).await;
+    let _ = server.poll(1000, Instant::now(), 64)?;
+    assert_eq!(server.peer_count(), 0);
+    let mut next = open()?;
+    let begin = Instant::now();
+    while next.session_id(0).is_none() {
+        ensure!(begin.elapsed() < budget().lifetime, "replacement handshake");
+        let _ = next.poll(1000, Instant::now(), 64)?;
+        let _ = server.poll(1000, Instant::now(), 64)?;
+        tokio::task::yield_now().await;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut route = dispatcher(id.clone(), calls.clone());
+    let mut request = NativeApplicationClientV1::attach(&mut next, 0, STREAM, DOMAIN)?;
+    request.begin(b"current", Instant::now())?;
+    assert_eq!(receive(&mut server, &mut next, &mut route, &mut request).await?, b"current");
+    assert_eq!(server.peer_index(&id), Some(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn new_authenticated_port_can_dispatch_after_a_retired_unanswered_request() -> Result<()> {
     let service = crate::test_identity::key(121);
     let user = crate::test_identity::key(122);

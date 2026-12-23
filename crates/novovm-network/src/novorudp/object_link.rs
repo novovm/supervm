@@ -297,7 +297,7 @@ impl NativeObjectLink {
         );
         ensure!(!policy.ttl.is_zero(), "zero native send TTL");
         let peers = endpoint
-            .peer_indices()
+            .object_peer_indices()
             .map(|i| Ok((endpoint.peer_id(i)?.to_owned(), i)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let ids = peers.keys().cloned().collect::<Vec<_>>();
@@ -335,9 +335,9 @@ impl NativeObjectLink {
                     durability: None,
                     send_durability: None,
                     usage: Usage::default(),
-                    peers: endpoint
-                        .peer_indices()
-                        .map(|peer| (peer, Usage::default()))
+                    peers: peers
+                        .values()
+                        .map(|&peer| (peer, Usage::default()))
                         .collect(),
                     feedback: VecDeque::new(),
                     queued: BTreeSet::new(),
@@ -1129,7 +1129,7 @@ impl NativeObjectLink {
         // Handles are monotonic and never rebound; sparse retired identities
         // consume no per-peer state. Pending fresh-secret confirmations cannot
         // submit objects until the endpoint activates their authenticated session.
-        for index in self.endpoint.peer_indices() {
+        for index in self.endpoint.object_peer_indices() {
             let id = self.endpoint.peer_id(index)?.to_owned();
             if !self.peers.contains_key(&id) {
                 for lane in self.lanes.values_mut() {
