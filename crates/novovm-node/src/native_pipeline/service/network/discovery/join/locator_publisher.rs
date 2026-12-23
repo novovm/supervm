@@ -250,11 +250,24 @@ pub(in crate::native_pipeline::service::network) fn sign_uca_node_coordinates(
 ) -> Result<PeerSignedRelayRecordV1> {
     let qualified = qualified.filter(|address| address.expires_at_ms > wall);
     let (endpoints, expires_at_ms) = if let Some(address) = qualified {
-        let carrier = IrohServiceEndpointV1::from_record(ordinary)?;
-        let endpoint = novovm_network::discovery_control::native_chain_query_endpoint(
-            &carrier,
-            address.address,
-        )?;
+        use novovm_network::discovery_control::{
+            native_chain_query_endpoint, MAX_UCA_QUERY_URI_BYTES,
+        };
+        let mut carrier = IrohServiceEndpointV1::from_record(ordinary)?;
+        let mut endpoint = native_chain_query_endpoint(&carrier, address.address)?;
+        if endpoint.uri.len() > MAX_UCA_QUERY_URI_BYTES {
+            // Preserve the witnessed interface and approved relays. Never edit
+            // the signed ordinary locator or replace the witnessed UDP port.
+            carrier
+                .address
+                .direct
+                .retain(|route| route.ip() == address.address.ip());
+            endpoint = native_chain_query_endpoint(&carrier, address.address)?;
+            ensure!(
+                endpoint.uri.len() <= MAX_UCA_QUERY_URI_BYTES,
+                "UCA query route exceeds discovery budget"
+            );
+        }
         (
             vec![endpoint],
             ordinary.expires_at_ms.min(address.expires_at_ms),
@@ -385,6 +398,32 @@ mod tests {
         assert_eq!(native_chain_query_address(&native)?, Some(verified));
         assert_eq!(native.expires_at_ms, 50);
         verify_relay_record_authenticity_v1(&native, identity)?;
+        let mut multi = carrier.clone();
+        let local = "192.168.71.58:52399".parse()?;
+        multi.address.direct.push(local);
+        for i in 1..=5 {
+            multi
+                .address
+                .direct
+                .push(format!("[2001:db8:ffff:ffff:ffff:ffff:ffff:{i}]:52399").parse()?);
+        }
+        let route = native_chain_query_endpoint(&multi, verified)?;
+        assert!(route.uri.len() > novovm_network::discovery_control::MAX_UCA_QUERY_URI_BYTES);
+        let wide = sign_relay_record_v1(
+            identity,
+            native_locator_id_v1(pins),
+            vec![route],
+            10,
+            100,
+            2,
+        )?;
+        let compact = sign_uca_node_coordinates(identity, kind.clone(), &wide, Some(witness), 20)?;
+        encode_uca_node_locator_v2(&compact, pins, position)?;
+        verify_relay_record_authenticity_v1(&compact, identity)?;
+        assert_eq!(native_chain_query_address(&compact)?, Some(verified));
+        let kept = IrohServiceEndpointV1::from_record(&compact)?;
+        assert_eq!(kept.address.direct, vec![local]);
+        assert_eq!(kept.address.relays, multi.address.relays);
         let expired = sign_uca_node_coordinates(identity, kind, &ordinary, Some(witness), 50)?;
         assert_eq!(native_chain_query_address(&expired)?, None);
         Ok(())

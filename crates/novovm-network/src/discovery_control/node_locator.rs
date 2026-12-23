@@ -31,6 +31,9 @@ const V1_RELAY_BYTES_PER_MINUTE: u64 = 64 * 1024;
 /// signed field; changing the implicit V1 value would invalidate old records.
 pub const NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE: u64 = 128 * 1024;
 const HEADER: usize = 8 + 3 * 8 + 2;
+/// Signed V3 UCA locators carry one verbatim URI inside the discovery RPC.
+pub const MAX_UCA_QUERY_URI_BYTES: usize =
+    super::MAX_PUBLIC_READ_BODY - HEADER - MLDSA65_SIGNATURE_BYTES;
 type Pins = (u64, [u8; 32], [u8; 32]);
 
 pub(super) fn issuance_wait(bytes: &[u8], now: u64, budget: std::time::Duration) -> Option<std::time::Duration> {
