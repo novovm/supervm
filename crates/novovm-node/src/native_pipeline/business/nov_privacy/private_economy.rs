@@ -383,11 +383,11 @@ fn reward_transcript(
 ) -> Result<(Supply, AssetAccountAuthorityV2, NodeHash)> {
     let ctx = &packet.context;
     ensure!(
-        ctx.prior_count.checked_add(2) == Some(ctx.position.height)
+        ctx.position.height.checked_sub(2).is_some_and(|max| ctx.prior_count <= max)
             && ctx.position.index == 0
             && request != [0; 32]
             && packet.recovery_proofs.is_some(),
-        "expected consecutive reward after H1"
+        "invalid enrollment reward position after H1"
     );
     // Prepare derives the proposed prefix without replaying enrollment history.
     // Execute checks its count, issuance, fees and contribution at the parent.
@@ -460,7 +460,7 @@ pub fn read_first_reward(
     )
 }
 
-/// Match a consecutive enrollment to its independently selected position.
+/// Match an enrollment to its independently selected position.
 /// Only the certified recipient record is evidence of issuance. This does
 /// not establish current spend authority or a Classic ring position.
 pub(crate) fn read_enrollment_reward_at(
@@ -476,8 +476,8 @@ pub(crate) fn read_enrollment_reward_at(
     let packet = packet::decode(raw)?;
     let ctx = &packet.context;
     ensure!(
-        ctx.position == position && ctx.prior_count.checked_add(2) == Some(position.height),
-        "wrong enrollment reward position or prefix"
+        ctx.position == position,
+        "wrong enrollment reward position"
     );
     ensure!(
         ctx.chain == chain && ctx.genesis == genesis && packet.claims[0].account == *account,

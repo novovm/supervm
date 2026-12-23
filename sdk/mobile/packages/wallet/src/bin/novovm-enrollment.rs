@@ -170,6 +170,11 @@ fn run() -> anyhow::Result<serde_json::Value> {
         view: &view,
     };
     match input.action.as_str() {
+        "verify-retained" => {
+            ensure!(sealed && retained && input.digest.is_none(), "missing original packet");
+            let (digest, delivery) = owner.verify_retained()?;
+            Ok(json!({"digest":digest,"delivery":delivery}))
+        }
         "prove" => {
             let claim = NovViewingKeyClaimV2 {
                 chain_id: binding.chain_id,

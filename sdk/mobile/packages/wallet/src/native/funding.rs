@@ -473,7 +473,7 @@ impl<'a> LocalRecoveryBody<'a> {
         ensure!(
             parsed.recovery_proofs.is_some()
                 && parsed.context.prior_count == prior_count
-                && prior_count.checked_add(2) == Some(parsed.context.position.height)
+                && parsed.context.position.height.checked_sub(2).is_some_and(|max| prior_count <= max)
                 && parsed.context.position.index == 0,
             "expected enrollment prefix and recovery proofs"
         );

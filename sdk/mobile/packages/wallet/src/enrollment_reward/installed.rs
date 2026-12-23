@@ -184,6 +184,17 @@ impl InstalledEnrollment<'_> {
         self.recheck(&path, &marker)
     }
 
+    /// Resume a completed seal without any key creation, proof generation or delivery.
+    pub fn verify_retained(&self) -> Result<([u8; 32], bool)> {
+        let _guard = self.reserve()?;
+        let path = self.directory.join("enrollment.sealed");
+        let marker = self.directory.join("enrollment.delivery");
+        check_private_path(&path)?;
+        check_private_path(&marker)?;
+        let digest = self.recheck(&path, &marker)?;
+        Ok((digest, marker.try_exists()?))
+    }
+
     fn recheck(&self, path: &Path, marker: &Path) -> Result<[u8; 32]> {
         let raw = reopen_windows_enrollment(path, self.reviewed_request, self.view)?;
         let digest: [u8; 32] = Sha256::digest(&*raw).into();

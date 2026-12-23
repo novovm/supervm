@@ -82,8 +82,7 @@ impl PaidEnrollment {
                 && (c.chain, c.genesis) == domain
                 && c.parent == parent
                 && parent_height.checked_add(1) == Some(c.position.height)
-                && c.position.index == 0
-                && c.prior_count.checked_add(1) == Some(parent_height),
+                && c.position.index == 0,
             "reward differs from reviewed enrollment or parent"
         );
         let signed = SignedEconomicEnrollmentV1::decode(reviewed_request)?;
@@ -96,6 +95,8 @@ impl PaidEnrollment {
             owner.verify_paid_first_enrollment(&signed, domain.0, domain.1, c.position.height)?;
         let payment = Self::verify(owner, signed, &first, binding)?;
         payment.check_reward_signatures(owner, &packet)?;
+        // A device grant advances height without issuing a reward. Compare prior_count
+        // to the certified supply in authenticated_instances, never to block height.
         let instances = payment.authenticated_instances(domain.0, domain.1, &packet, &mut read)?;
         ensure!(
             instances[0][0] == u128::from(domain.0)
@@ -118,8 +119,15 @@ impl PaidEnrollment {
             self.sponsor.is_none(),
             "sponsor cannot claim an enrollment reward"
         );
-        let prefix = height.checked_sub(2).context("reward before H2")?;
-        let instances = packet.recovery_instances(prefix)?;
+        let max_prior = height.checked_sub(2).context("reward before H2")?;
+        let ctx = &packet.context;
+        ensure!(
+            ctx.position.height == height && ctx.position.index == 0 && ctx.prior_count <= max_prior,
+            "invalid enrollment reward position"
+        );
+        // Prepare only binds the proposed prefix. Execution independently reads
+        // verified_supply at the certified parent and compares the instances.
+        let instances = packet.recovery_instances(ctx.prior_count)?;
         Self::verify_reward_proofs(owner, packet, &instances)?;
         self.verified_deliveries = Some(Box::new(instances));
         Ok(())
