@@ -203,6 +203,21 @@ impl InstalledEnrollment<'_> {
         reviewed_digest: [u8; 32],
         submit: bool,
     ) -> Result<serde_json::Value> {
+        self.exchange(reviewed_digest, submit, false)
+    }
+
+    /// Explicit continuation after a validator rejection. Only the original
+    /// packet is eligible and a second durable fence precedes any write.
+    pub fn resume_rejected(&self, reviewed_digest: [u8; 32]) -> Result<serde_json::Value> {
+        self.exchange(reviewed_digest, true, true)
+    }
+
+    fn exchange(
+        &self,
+        reviewed_digest: [u8; 32],
+        submit: bool,
+        resume: bool,
+    ) -> Result<serde_json::Value> {
         let _guard = self.reserve()?;
         let marker = self.directory.join("enrollment.delivery");
         check_private_path(&marker)?;
@@ -219,6 +234,28 @@ impl InstalledEnrollment<'_> {
         if sent {
             check_delivery(&marker, reviewed_digest)?;
         }
+        let rejected = self.directory.join("enrollment.rejected");
+        let continued = self.directory.join("enrollment.continued");
+        check_private_path(&rejected)?;
+        check_private_path(&continued)?;
+        let retried = continued.try_exists()?;
+        if retried {
+            ensure!(sent, "missing original delivery");
+            check_delivery(&continued, reviewed_digest)?;
+        }
+        let prior_rejection = rejected.try_exists()?;
+        if prior_rejection {
+            ensure!(sent, "missing original delivery");
+            check_delivery(&rejected, reviewed_digest)?;
+        }
+        if resume {
+            ensure!(
+                sent && prior_rejection && !retried,
+                "continuation unavailable"
+            );
+        }
+        let dispatch = submit && (!sent || resume);
+        let target = if resume { continued } else { marker.clone() };
         // Keep a read-only handle denying writes/deletion for both route lookup
         // and submission. The SDK operator reopens this file for each read.
         use std::os::windows::fs::OpenOptionsExt;
@@ -252,17 +289,17 @@ impl InstalledEnrollment<'_> {
             let mut journal = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&marker)?;
+                .open(&target)?;
             journal.write_all(&reviewed_digest)?;
             journal.sync_all()?;
             Ok(())
         };
-        if submit && !sent {
+        if dispatch {
             InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
                 .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
         }
         let fence = self.directory.join("enrollment.delivery");
-        let observed = if submit && !sent {
+        let observed = if dispatch {
             submit_reviewed_registration(self.profile, self.profile_sha256, &file, commit)
         } else {
             run_installed_uca_registration(self.profile, self.profile_sha256, &file, false)
@@ -284,6 +321,23 @@ impl InstalledEnrollment<'_> {
                 journal.write_all(&reviewed_digest)?;
                 journal.sync_all()?;
             }
+        }
+        // Only an authenticated status for a previously fenced request
+        // can establish a rejection. Never infer it from NotRecent or I/O.
+        if sent
+            && !retried
+            && !prior_rejection
+            && observed
+                .pointer("/result/answer/UcaRegistration")
+                .and_then(|v| v.as_str())
+                == Some("RetryVerification")
+        {
+            let mut journal = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(rejected)?;
+            journal.write_all(&reviewed_digest)?;
+            journal.sync_all()?;
         }
         Ok(observed)
     }

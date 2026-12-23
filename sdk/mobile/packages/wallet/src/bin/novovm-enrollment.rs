@@ -228,6 +228,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 "chain":binding.chain_id,"genesis":binding.genesis}),
             )
         }
+        "resume-rejected" => owner.resume_rejected(input.digest.context("missing packet digest")?),
         "check" | "submit" => owner.check_or_submit(
             input.digest.context("missing packet digest")?,
             input.action == "submit",
