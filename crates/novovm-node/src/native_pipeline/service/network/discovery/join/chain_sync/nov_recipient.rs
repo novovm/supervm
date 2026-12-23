@@ -761,6 +761,37 @@ impl InstalledNovRecipientState {
         )
     }
 
+    /// The envelope supplies only a lookup hint. The certified credential
+    /// binds its exact digest and position, and the issuance record binds
+    /// the output and its original recovery ciphertext at the same root.
+    pub fn read_local_enrollment_reward(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        raw: &[u8],
+    ) -> Result<(
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput,
+        u64,
+    )> {
+        use novovm_protocol::native_economics::reward::packet;
+        self.check_issuance_head(at)?;
+        ensure!(
+            packet::is_packet(raw) && packet::bounded_wire(raw),
+            "invalid enrollment envelope"
+        );
+        let parsed = packet::decode(raw)?;
+        let ctx = &parsed.context;
+        ensure!(
+            parsed.recovery_proofs.is_some()
+                && ctx.position.index == 0
+                && ctx.position.height <= at.height,
+            "unconfirmed enrollment position or missing recovery proofs"
+        );
+        let item = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_enrollment_reward_at(
+            &self.nodes, at.state_root, at.chain_id, at.genesis, &at.account, ctx.position, raw,
+        )?;
+        Ok((item, ctx.prior_count))
+    }
+
     /// Local inventory only. The caller must still decrypt and verify the
     /// owner, opening and unspent path at this very same certified head.
     pub fn read_local_issuance_body(

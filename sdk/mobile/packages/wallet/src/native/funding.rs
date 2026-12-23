@@ -335,9 +335,22 @@ pub fn recover_enrollment_reward(
     local: &ExistingAccountView<'_>,
     packet: &[u8],
 ) -> Result<RecoveredHolding> {
+    recover_paid_enrollment(resolver, verifier, local, packet, Some(0))
+}
+
+fn recover_paid_enrollment(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    packet: &[u8],
+    expected_prefix: Option<u64>,
+) -> Result<RecoveredHolding> {
     use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
     let at = checked_existing_view(resolver, verifier, local)?;
-    let item = resolver.read_local_first_reward(&at, packet)?;
+    let (item, prior_count) = resolver.read_local_enrollment_reward(&at, packet)?;
+    if let Some(expected) = expected_prefix {
+        ensure!(prior_count == expected, "wrong enrollment prefix");
+    }
     let holding = recover_at_head(
         resolver,
         at,
@@ -346,7 +359,7 @@ pub fn recover_enrollment_reward(
         item.output,
         &item.recovery_ciphertext,
     )?;
-    let expected = enrollment_amounts(0, EnrollmentFeeSource::Reward)?;
+    let expected = enrollment_amounts(prior_count, EnrollmentFeeSource::Reward)?;
     ensure!(
         holding.note.opening().amount == expected.recipient_atoms,
         "wrong enrollment reward"
@@ -424,8 +437,7 @@ pub fn recover_existing_archive_slot(
 /// the caller supplies only material already available in its local wallet.
 pub struct LocalRecoveryBody<'a> {
     pub output: novovm_protocol::private_nov::PrivateNovOutputV1,
-    /// A detached recovery ciphertext or the complete first enrollment
-    /// envelope constructed by first_reward. Never truncate an envelope.
+    /// Detached recovery ciphertext or a complete paid enrollment envelope.
     pub ciphertext: &'a [u8],
 }
 
@@ -433,6 +445,12 @@ impl<'a> LocalRecoveryBody<'a> {
     /// Select the applicant slot locally. Only the certified inventory read
     /// below can establish its provenance, opening and unspent status.
     pub fn first_reward(raw: &'a [u8]) -> Result<Self> {
+        Self::enrollment_reward(raw, 0)
+    }
+
+    /// Select the original applicant output at the expected paid prefix.
+    /// Inventory reads still require a matching certified issuance record.
+    pub fn enrollment_reward(raw: &'a [u8], prior_count: u64) -> Result<Self> {
         use novovm_protocol::native_economics::reward::packet;
         ensure!(
             packet::is_packet(raw) && packet::bounded_wire(raw),
@@ -441,10 +459,10 @@ impl<'a> LocalRecoveryBody<'a> {
         let parsed = packet::decode(raw)?;
         ensure!(
             parsed.recovery_proofs.is_some()
-                && parsed.context.prior_count == 0
-                && parsed.context.position.height == 2
+                && parsed.context.prior_count == prior_count
+                && prior_count.checked_add(2) == Some(parsed.context.position.height)
                 && parsed.context.position.index == 0,
-            "expected first enrollment with recovery proofs"
+            "expected enrollment prefix and recovery proofs"
         );
         Ok(Self {
             output: parsed.outputs[0],
@@ -533,7 +551,7 @@ pub fn view_existing_inventory(
             );
         }
         // No fallback to detached recovery if the issuance check fails.
-        let holding = recover_enrollment_reward(resolver, verifier, local, body.ciphertext)?;
+        let holding = recover_paid_enrollment(resolver, verifier, local, body.ciphertext, None)?;
         ensure!(
             holding.note.output == body.output,
             "reward envelope was relabelled"
