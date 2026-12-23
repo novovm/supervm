@@ -1,6 +1,7 @@
 //! Opaque off-chain application RPC on an owner's existing authenticated link.
 //! No socket, identity, encryption, discovery or transport retry is created here.
 pub mod recovery;
+pub mod paired;
 use crate::{
     novorudp::{
         fragments::{CompletedMessage, FragmentProfile, OutgoingMessage, ReassemblyLimits},
