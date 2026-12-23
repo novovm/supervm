@@ -61,6 +61,18 @@ impl PaidEnrollment {
         reviewed_request: &[u8],
         domain: (u64, NodeHash),
         parent: NodeHash,
+        read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        Self::verify_reward_at(owner, raw, reviewed_request, domain, parent, 1, read)
+    }
+
+    pub(crate) fn verify_reward_at(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        reviewed_request: &[u8],
+        domain: (u64, NodeHash),
+        parent: NodeHash,
+        parent_height: u64,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<()> {
         let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
@@ -69,10 +81,10 @@ impl PaidEnrollment {
             packet.request == reviewed_request
                 && (c.chain, c.genesis) == domain
                 && c.parent == parent
-                && c.position.height == 2
+                && parent_height.checked_add(1) == Some(c.position.height)
                 && c.position.index == 0
-                && c.prior_count == 0,
-            "first reward differs from reviewed enrollment or H1"
+                && c.prior_count.checked_add(1) == Some(parent_height),
+            "reward differs from reviewed enrollment or parent"
         );
         let signed = SignedEconomicEnrollmentV1::decode(reviewed_request)?;
         ensure!(

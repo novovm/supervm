@@ -230,20 +230,54 @@ impl InstalledUcaAuthority {
     /// Check the exact wallet envelope against this installed certified H1.
     /// A successful check does not enable a rule, reserve a position or submit.
     pub fn verify_first_reward_envelope(&self, reviewed_request: &[u8], raw: &[u8]) -> Result<()> {
+        self.check_reward_envelope(reviewed_request, raw, true)
+    }
+
+    /// Check a consecutive paid registration against the installed certified
+    /// parent. Both the position and supply prefix are independently checked.
+    pub fn verify_enrollment_reward_envelope(
+        &self,
+        reviewed_request: &[u8],
+        raw: &[u8],
+    ) -> Result<()> {
+        self.check_reward_envelope(reviewed_request, raw, false)
+    }
+
+    fn check_reward_envelope(
+        &self,
+        reviewed_request: &[u8],
+        raw: &[u8],
+        first_only: bool,
+    ) -> Result<()> {
         let (head, nodes) = self.current_economic_state()?;
         ensure!(
-            head.first_enrollment && head.point.height == 1,
-            "requires certified H1 enrollment state"
+            head.first_enrollment
+                && head.point.height >= 1
+                && (!first_only || head.point.height == 1),
+            "requires matching certified enrollment state"
         );
         let parent = head.point.state_root;
-        paid_enrollment::PaidEnrollment::verify_first_reward_at(
-            &self.facade,
-            raw,
-            reviewed_request,
-            self.domain,
-            parent,
-            |key| read_state_value(&nodes, parent, key),
-        )?;
+        let read = |key: &[u8]| read_state_value(&nodes, parent, key);
+        if first_only {
+            paid_enrollment::PaidEnrollment::verify_first_reward_at(
+                &self.facade,
+                raw,
+                reviewed_request,
+                self.domain,
+                parent,
+                read,
+            )?;
+        } else {
+            paid_enrollment::PaidEnrollment::verify_reward_at(
+                &self.facade,
+                raw,
+                reviewed_request,
+                self.domain,
+                parent,
+                head.point.height,
+                read,
+            )?;
+        }
         ensure!(
             self.current_economic_state()?.0.point == head.point,
             "certified parent changed during verification"
