@@ -335,7 +335,20 @@ pub fn recover_enrollment_reward(
     local: &ExistingAccountView<'_>,
     packet: &[u8],
 ) -> Result<RecoveredHolding> {
-    recover_paid_enrollment(resolver, verifier, local, packet, Some(0))
+    recover_enrollment_reward_at(resolver, verifier, local, packet, 0)
+}
+
+/// Recover the original applicant note at a reviewed enrollment prefix.
+/// The certified issuance record, viewing key, amount and unspent path must
+/// all match. Payment still requires current controller and note authority.
+pub fn recover_enrollment_reward_at(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    packet: &[u8],
+    prior_count: u64,
+) -> Result<RecoveredHolding> {
+    recover_paid_enrollment(resolver, verifier, local, packet, Some(prior_count))
 }
 
 fn recover_paid_enrollment(
