@@ -28,6 +28,11 @@ pub enum NativeNodeEnrollmentMode {
     Sign(Option<SignedEnrollmentSponsorV1>),
 }
 
+enum Root<'a> {
+    Local(&'a Path),
+    Isolated(&'a [u8], &'a [u8]),
+}
+
 #[derive(Serialize)]
 pub struct NativeNodeEnrollment {
     pub identity: UcaIdentityIdV1,
@@ -38,17 +43,106 @@ pub struct NativeNodeEnrollment {
     pub verified_height: u64,
     pub verified_state_root: [u8; 32],
     pub reward_covers_fee: bool,
+    #[serde(skip)]
+    economic_pin: [u8; 32],
+    #[serde(skip)]
+    prior_count: u64,
     pub aoem_library_sha256: String,
     #[serde(skip)]
     pub signed: Option<Vec<u8>>,
 }
 
 impl InstalledUcaAuthority {
+    /// Public portion of the two independent, local enrollment keys. Never
+    /// regenerate a missing key when resuming an existing approval.
+    #[cfg(windows)]
+    pub fn enrollment_public_keys(
+        &self,
+        device: &Path,
+        receiving: &Path,
+        create: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        use novovm_relay::purpose_keys::{generate_mldsa, load_mldsa, PurposeKeyMaterialV3};
+        let (head, _) = self.current_economic_state()?;
+        ensure!(
+            head.first_enrollment && head.point.height > 0,
+            "activation pending"
+        );
+        let signer = self
+            .facade
+            .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        let key = |path: &Path, purpose: PurposeV1| -> Result<Vec<u8>> {
+            let check = |public: &[u8], secret: &[u8], challenge: &[u8]| {
+                let proof = signer.sign(public, secret, challenge, purpose.pair_context())?;
+                signer.verify(public, challenge, purpose.pair_context(), &proof)?;
+                Ok(())
+            };
+            if create && !path.try_exists()? {
+                generate_mldsa(
+                    path,
+                    purpose,
+                    self.domain.0,
+                    || {
+                        let key = signer.generate_keypair()?;
+                        PurposeKeyMaterialV3::new(key.public_key, key.expanded_secret_key)
+                    },
+                    check,
+                )?;
+            }
+            Ok(load_mldsa(path, purpose, self.domain.0, check)?.public_key)
+        };
+        let pair = (
+            key(device, PurposeV1::Transport)?,
+            key(receiving, PurposeV1::AssetManagement)?,
+        );
+        ensure!(pair.0 != pair.1, "device and receiving keys must differ");
+        Ok(pair)
+    }
+
     /// Return public sponsor material or sign the original atomic request. This
     /// operates on a synchronized local cache and never submits a transaction.
     pub fn prepare_native_node_enrollment(
         &self,
         custody: NativeNodeEnrollmentCustody<'_>,
+        treasury_account: [u8; 32],
+        requested_height: Option<u64>,
+        mode: NativeNodeEnrollmentMode,
+    ) -> Result<NativeNodeEnrollment> {
+        self.prepare_bound_enrollment(
+            Root::Local(custody.identity),
+            custody.device,
+            custody.receiving,
+            treasury_account,
+            requested_height,
+            mode,
+        )
+    }
+
+    /// Assemble only the reward-funded application approved inside AppContainer.
+    pub fn complete_isolated_enrollment(
+        &self,
+        public: &[u8],
+        signature: &[u8],
+        device: &Path,
+        receiving: &Path,
+        treasury: [u8; 32],
+        valid_from: u64,
+    ) -> Result<NativeNodeEnrollment> {
+        self.prepare_bound_enrollment(
+            Root::Isolated(public, signature),
+            device,
+            receiving,
+            treasury,
+            Some(valid_from),
+            NativeNodeEnrollmentMode::Sign(None),
+        )
+    }
+
+    fn prepare_bound_enrollment(
+        &self,
+        root: Root<'_>,
+        device_path: &Path,
+        receiving_path: &Path,
         treasury_account: [u8; 32],
         requested_height: Option<u64>,
         mode: NativeNodeEnrollmentMode,
@@ -101,16 +195,29 @@ impl InstalledUcaAuthority {
         };
 
         let (chain, genesis) = self.domain;
-        let root = read_mldsa_material(custody.identity, PurposeV1::Identity, chain)?;
-        let device = read_mldsa_material(custody.device, PurposeV1::Transport, chain)?;
-        let receiving = read_mldsa_material(custody.receiving, PurposeV1::AssetManagement, chain)?;
+        let (public, secret, detached) = match root {
+            Root::Local(path) => {
+                let key = read_mldsa_material(path, PurposeV1::Identity, chain)?;
+                (key.public_key, Some(key.expanded_secret_key), None)
+            }
+            Root::Isolated(key, signature) => {
+                ensure!(
+                    key.len() == novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES
+                        && signature.len() == novovm_protocol::uca_spend::MLDSA65_SIGNATURE_BYTES,
+                    "invalid isolated approval"
+                );
+                (key.to_vec(), None, Some(signature))
+            }
+        };
+        let device = read_mldsa_material(device_path, PurposeV1::Transport, chain)?;
+        let receiving = read_mldsa_material(receiving_path, PurposeV1::AssetManagement, chain)?;
         ensure!(
-            root.public_key != device.public_key
-                && root.public_key != receiving.public_key
+            public != device.public_key
+                && public != receiving.public_key
                 && device.public_key != receiving.public_key,
             "node identity, device and receiving keys must be independent"
         );
-        let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
+        let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &public);
         let identity = UcaIdentityIdV1::new(&registration_identity_from_key_ref(&key_ref))
             .map_err(anyhow::Error::msg)?;
         let identity_key = identity_origin_key(chain, &genesis, identity.as_str())?;
@@ -137,7 +244,7 @@ impl InstalledUcaAuthority {
                 device_scope,
                 expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
             },
-            root_public_key: root.public_key,
+            root_public_key: public,
             device_public_key: device.public_key,
             root_signature: Vec::new(),
             device_signature: Vec::new(),
@@ -152,6 +259,8 @@ impl InstalledUcaAuthority {
             verified_height: head.point.height,
             verified_state_root: head.point.state_root,
             reward_covers_fee: covered,
+            economic_pin: pin,
+            prior_count: ledger.nonfounder_count,
             aoem_library_sha256: self.profile.library_sha256.clone(),
             signed: None,
         };
@@ -184,12 +293,24 @@ impl InstalledUcaAuthority {
         let signer = self
             .facade
             .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
-        first.root_signature = signer.sign(
-            &first.root_public_key,
-            &root.expanded_secret_key,
-            &message,
-            FIRST_ENROLLMENT_ROOT_CONTEXT,
-        )?;
+        first.root_signature = if let Some(signature) = detached {
+            self.facade
+                .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?
+                .verify(
+                    &first.root_public_key,
+                    &message,
+                    FIRST_ENROLLMENT_ROOT_CONTEXT,
+                    signature,
+                )?;
+            signature.to_vec()
+        } else {
+            signer.sign(
+                &first.root_public_key,
+                &secret.context("missing root custody")?,
+                &message,
+                FIRST_ENROLLMENT_ROOT_CONTEXT,
+            )?
+        };
         first.device_signature = signer.sign(
             &first.device_public_key,
             &device.expanded_secret_key,
@@ -223,6 +344,105 @@ impl InstalledUcaAuthority {
         );
         result.signed = Some(raw);
         Ok(result)
+    }
+
+    /// Resolve the reward for the first command of the next block. A wallet
+    /// cannot choose an arbitrary parent, ordinal or treasury controller.
+    pub fn with_reviewed_enrollment_reward<T>(
+        &self,
+        device_path: &Path,
+        receiving_path: &Path,
+        reviewed: &[u8],
+        claim: &novovm_protocol::private_nov::NovViewingKeyClaimV2,
+        issue: impl FnOnce(
+            &novovm_exec::AoemExecFacade,
+            &novovm_protocol::native_economics::reward::RewardContext,
+            [u8; 32],
+            &[u8],
+            u64,
+            [u8; 32],
+        ) -> Result<T>,
+    ) -> Result<T> {
+        use novovm_protocol::{
+            native_economics::reward::RewardContext, private_nov::NOV_VIEWING_KEY_CONTEXT_V2,
+            uca_number::UcaOriginV1,
+        };
+        let signed = SignedEconomicEnrollmentV1::decode(reviewed)?;
+        let (first, binding) = signed.check_shape()?;
+        let quote = self.prepare_bound_enrollment(
+            Root::Isolated(&first.root_public_key, &first.root_signature),
+            device_path,
+            receiving_path,
+            signed.treasury_account.as_bytes().try_into()?,
+            Some(first.intent.registration.valid_from_height),
+            NativeNodeEnrollmentMode::Review,
+        )?;
+        let (chain, genesis) = self.domain;
+        ensure!(
+            quote.reward_covers_fee
+                && signed.sponsor.is_none()
+                && signed.founder_asset_account.is_none()
+                && binding == quote.binding
+                && claim.chain_id == chain
+                && claim.genesis == genesis
+                && claim.account == binding.receiving_account()?
+                && claim.authorization_epoch == 1,
+            "reviewed reward enrollment changed"
+        );
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(
+            head.point.height == quote.verified_height
+                && head.point.state_root == quote.verified_state_root,
+            "certified enrollment parent changed"
+        );
+        let height = head
+            .point
+            .height
+            .checked_add(1)
+            .context("enrollment height overflow")?;
+        paid_enrollment::PaidEnrollment::verify_for_export(
+            &self.facade,
+            reviewed,
+            binding,
+            height,
+        )?;
+        let treasury = quote.treasury_account;
+        let account = Account::try_from(treasury.as_bytes()).map_err(anyhow::Error::msg)?;
+        let controller = read_account_authority_with(chain, &genesis, &account, |key| {
+            read_state_value(&nodes, head.point.state_root, key)
+        })?;
+        ensure!(controller.active, "inactive treasury controller");
+        let receiving = read_mldsa_material(receiving_path, PurposeV1::AssetManagement, chain)?;
+        ensure!(
+            receiving.public_key == signed.receiving_public_key,
+            "receiving key changed"
+        );
+        let signature = self
+            .facade
+            .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?
+            .sign(
+                &receiving.public_key,
+                &receiving.expanded_secret_key,
+                &claim.signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+            )?;
+        drop(receiving);
+        let context = RewardContext {
+            chain,
+            genesis,
+            parent: head.point.state_root,
+            position: UcaOriginV1 { height, index: 0 },
+            prior_count: quote.prior_count,
+            treasury,
+        };
+        issue(
+            &self.facade,
+            &context,
+            quote.economic_pin,
+            &signature,
+            controller.current_spend_epoch,
+            controller.management_key_ref,
+        )
     }
 }
 

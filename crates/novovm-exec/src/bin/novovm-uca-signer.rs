@@ -44,6 +44,32 @@ mod signer {
         recovery_identity: Option<String>,
         review: Option<Review>,
         device_review: Option<DeviceReview>,
+        enrollment_review: Option<EnrollmentReview>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EnrollmentReview {
+        intent: UcaRegistrationIntentV1,
+        device_hex: String,
+        receiving_hex: String,
+        treasury: [u8; 32],
+    }
+
+    fn enrollment_key(value: &str) -> Result<Vec<u8>> {
+        ensure!(
+            value.len() == PUBLIC_BYTES * 2 && value.is_ascii(),
+            "invalid enrollment key"
+        );
+        let bytes = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(
+            hex(&bytes) == value && bytes.iter().any(|v| *v != 0),
+            "invalid enrollment key"
+        );
+        Ok(bytes)
     }
 
     #[derive(Deserialize)]
@@ -145,6 +171,16 @@ mod signer {
 
         // Keep the recovered key in zeroizing memory. No secret leaves the worker.
         let recovering = request.recovery_identity.as_deref();
+        if request.enrollment_review.is_some() {
+            ensure!(
+                !request.confirm_backup
+                    && recovering.is_none()
+                    && request.review.is_none()
+                    && request.device_review.is_none()
+                    && key_path.try_exists()?,
+                "enrollment requires an existing isolated identity"
+            );
+        }
         ensure!(
             recovering.is_none() || (request.review.is_none() && request.device_review.is_none()),
             "recovery cannot request a signature"
@@ -256,6 +292,67 @@ mod signer {
             !imported || recovering.is_some() || request.device_review.is_some(),
             "restored identity cannot register"
         );
+        if let Some(review) = request.enrollment_review {
+            use novovm_protocol::{
+                native_economics::SignedEconomicEnrollmentV1,
+                native_query::AccountId,
+                uca_application::APPLICATION_GRANT_NO_EXPIRY,
+                uca_enrollment::{
+                    SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1,
+                    FIRST_ENROLLMENT_ROOT_CONTEXT,
+                },
+                uca_registration::UCA_REGISTRATION_MAX_WINDOW,
+            };
+            let intent = review.intent;
+            let device = enrollment_key(&review.device_hex)?;
+            let receiving = enrollment_key(&review.receiving_hex)?;
+            ensure!(
+                intent.chain_id == request.chain_id
+                    && intent.genesis == request.genesis
+                    && intent.identity.as_str() == identity
+                    && intent.primary_key_ref.as_slice() == fingerprint.as_slice()
+                    && intent.valid_from_height > 1
+                    && intent
+                        .valid_from_height
+                        .checked_add(UCA_REGISTRATION_MAX_WINDOW)
+                        == Some(intent.valid_until_height)
+                    && device != public
+                    && receiving != public
+                    && receiving != device
+                    && review.treasury != [0; 32],
+                "enrollment differs from isolated identity or device scope"
+            );
+            let device_scope = ApplicationGrantSelectorV1::novonet_self_device(
+                request.chain_id,
+                request.genesis,
+                intent.identity.clone(),
+                &device,
+            );
+            let first = SignedUcaFirstEnrollmentV1 {
+                intent: UcaFirstEnrollmentIntentV1 {
+                    registration: intent,
+                    device_scope,
+                    expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+                },
+                root_public_key: public.to_vec(),
+                device_public_key: device,
+                root_signature: Vec::new(),
+                device_signature: Vec::new(),
+            };
+            let binding = SignedEconomicEnrollmentV1::binding(&first, &receiving, None)?;
+            let treasury = AccountId::Bytes32(review.treasury);
+            binding.check_asset_roles(treasury, None)?;
+            let message =
+                SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+            let signature = sign(secret, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+            runtime
+                .verify(public, &message, FIRST_ENROLLMENT_ROOT_CONTEXT, &signature)
+                .map_err(|error| anyhow!("{error}"))?;
+            return Ok(
+                json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,
+                "appcontainer":true,"network_blocked":true,"enrollment_signature_hex":hex(&signature)}),
+            );
+        }
         if let Some(review) = request.review {
             ensure!(
                 review.version == 1 && review.intent.identity.as_str() == identity,

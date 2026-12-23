@@ -11,6 +11,51 @@ use novovm_node::native_pipeline::service::network::{
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Write, path::Path};
 
+/// The Windows viewing seed stays protected, including across proof retries.
+pub fn enrollment_view(directory: &Path, create: bool) -> Result<NovNoteViewingKeyV1> {
+    let path = directory.join("enrollment.view");
+    check_private_path(&path)?;
+    let raw = if create && !path.try_exists()? {
+        ensure!(
+            !directory.join("enrollment.sealed").try_exists()?
+                && !directory.join("enrollment.delivery").try_exists()?,
+            "missing original view"
+        );
+        let view = NovNoteViewingKeyV1::generate()?;
+        let mut record = zeroize::Zeroizing::new(Vec::with_capacity(40));
+        record.extend_from_slice(b"NUVIEW01");
+        record.extend_from_slice(view.protected_seed().as_ref());
+        super::store_windows(&path, &record)?
+    } else {
+        super::read_protected_packet(&path)?
+    };
+    ensure!(
+        raw.len() == 40 && raw.starts_with(b"NUVIEW01"),
+        "invalid enrollment view"
+    );
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    seed.copy_from_slice(&raw[8..]);
+    NovNoteViewingKeyV1::restore(seed)
+}
+
+pub fn retain_reviewed(
+    directory: &Path,
+    request: Option<&[u8]>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let path = directory.join("enrollment.review");
+    if let Some(raw) = request {
+        novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(raw)?;
+        let stored = super::store_windows(&path, raw)?;
+        ensure!(
+            stored.as_slice() == raw,
+            "different enrollment already retained"
+        );
+        Ok(stored)
+    } else {
+        super::read_protected_packet(&path)
+    }
+}
+
 pub struct InstalledEnrollment<'a> {
     pub profile: &'a Path,
     pub profile_sha256: &'a str,
@@ -20,6 +65,86 @@ pub struct InstalledEnrollment<'a> {
 }
 
 impl InstalledEnrollment<'_> {
+    /// Windows app host entry. The treasury certificate is public. Its key
+    /// and epoch are checked against the same parent as the enrollment.
+    pub fn prepare_reviewed(
+        &self,
+        device: &Path,
+        receiving: &Path,
+        vault: crate::SignedNovViewingKey<'_>,
+    ) -> Result<[u8; 32]> {
+        use crate::{ExpectedNovRecipientAuthority, NovViewingKeyClaimV2, SignedNovViewingKey};
+        use novovm_protocol::native_economics::SignedEconomicEnrollmentV1;
+        let _guard = self.reserve()?;
+        let path = self.directory.join("enrollment.sealed");
+        check_private_path(&path)?;
+        let marker = self.directory.join("enrollment.delivery");
+        check_private_path(&marker)?;
+        if path.try_exists()? {
+            return self.recheck(&path, &marker);
+        }
+        ensure!(
+            !marker.try_exists()?,
+            "restore the original enrollment packet"
+        );
+        let signed = SignedEconomicEnrollmentV1::decode(self.reviewed_request)?;
+        let (_, binding) = signed.check_shape()?;
+        let account = binding.receiving_account()?;
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: binding.chain_id,
+            genesis: binding.genesis,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: self.view.public_key(),
+            nullifier_key_commitment: self.view.nullifier_key_commitment(
+                binding.chain_id,
+                &binding.genesis,
+                &account,
+            )?,
+        };
+        InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+            .with_reviewed_enrollment_reward(
+                device,
+                receiving,
+                self.reviewed_request,
+                &claim,
+                |owner, context, economic_pin, signature, epoch, controller| {
+                    let user = ExpectedNovRecipientAuthority {
+                        chain_id: context.chain,
+                        genesis: &context.genesis,
+                        account: &account,
+                        active: true,
+                        authorization_epoch: 1,
+                        management_key_ref: binding.receiving_key_ref,
+                    };
+                    let treasury = ExpectedNovRecipientAuthority {
+                        chain_id: context.chain,
+                        genesis: &context.genesis,
+                        account: &context.treasury,
+                        active: true,
+                        authorization_epoch: epoch,
+                        management_key_ref: controller,
+                    };
+                    EnrollmentRewardRequest {
+                        request: self.reviewed_request,
+                        context,
+                        economic_pin,
+                        authorities: [&user, &treasury],
+                        recipients: [
+                            SignedNovViewingKey {
+                                claim: &claim,
+                                controller_public_key: &signed.receiving_public_key,
+                                signature,
+                            },
+                            vault,
+                        ],
+                    }
+                    .prove_and_store_windows(owner, self.view, &path)?;
+                    Ok(())
+                },
+            )?;
+        self.recheck(&path, &marker)
+    }
     fn reserve(&self) -> Result<std::fs::File> {
         let name = self.directory.join("enrollment.lock");
         check_private_path(&name)?;
@@ -56,10 +181,14 @@ impl InstalledEnrollment<'_> {
             );
             request.prove_and_store_windows(owner, self.view, &path)?;
         }
-        let raw = reopen_windows_enrollment(&path, self.reviewed_request, self.view)?;
+        self.recheck(&path, &marker)
+    }
+
+    fn recheck(&self, path: &Path, marker: &Path) -> Result<[u8; 32]> {
+        let raw = reopen_windows_enrollment(path, self.reviewed_request, self.view)?;
         let digest: [u8; 32] = Sha256::digest(&*raw).into();
         if marker.try_exists()? {
-            check_delivery(&marker, digest)?;
+            check_delivery(marker, digest)?;
         } else {
             InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
                 .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;

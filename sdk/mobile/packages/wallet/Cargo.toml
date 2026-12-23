@@ -6,6 +6,11 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [[bin]]
+name = "novovm-enrollment"
+path = "src/bin/novovm-enrollment.rs"
+required-features = ["native-client", "sha2"]
+
+[[bin]]
 name = "novovm-genesis-issue"
 path = "src/bin/novovm-genesis-issue.rs"
 required-features = ["native-client", "sha2"]
