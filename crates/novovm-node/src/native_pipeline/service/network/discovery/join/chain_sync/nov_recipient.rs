@@ -479,6 +479,16 @@ impl InstalledNovRecipientState {
         read_private_nov_input_paths(&self.nodes, public, consumed)
     }
 
+    /// Return the complete certified parent for routing this exact spend.
+    /// Never fill missing parent fields from a peer's status response.
+    pub fn verified_payment_parent(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+    ) -> Result<ParentPoint> {
+        self.refresh_private_spend_anchor(public)?;
+        Ok(self.tip)
+    }
+
     fn refresh_private_spend_anchor(&mut self, public: &PrivateNovPublicInputsV1) -> Result<()> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
