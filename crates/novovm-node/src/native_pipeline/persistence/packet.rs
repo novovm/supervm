@@ -1124,6 +1124,7 @@ fn decode_plan(input: &mut Reader<'_>, budget: PacketBudget) -> Result<BatchPlan
             .any(|r| novovm_protocol::native_economics::reward::packet::is_packet(r))
     {
         take_reward_guard(&mut access)?;
+        return BatchPlan::from_archived_origin(context, raw, access, budget.plan());
     }
     BatchPlan::new(context, raw, access, budget.plan())
 }

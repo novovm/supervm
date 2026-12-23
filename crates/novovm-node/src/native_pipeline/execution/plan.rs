@@ -113,18 +113,17 @@ pub struct PlanBudget {
 pub struct BatchPlan {
     context: BatchContext,
     source: BatchSource,
+    reviewed_origin: bool,
     canonical_body_bytes: usize,
     max_transaction_bytes: usize,
     declared_access: Vec<DeclaredAccess>,
     commitment: NodeHash,
 }
 
-// Qualification only. Pin the two possible writes to an immutable single-row
+// Pin the two possible writes to an immutable single-row
 // envelope. Business execution still authenticates the parent and proofs.
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
 struct RewardLeaves([(Vec<u8>, NodeHash); 2]);
 
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
 impl RewardLeaves {
     fn from_source(context: &BatchContext, source: &BatchSource) -> Result<Option<Self>> {
         use crate::native_pipeline::business::uca_registration as reg;
@@ -136,6 +135,7 @@ impl RewardLeaves {
         };
         if rows.len() != 1
             || !reg::supports_paid_enrollment(context)
+            || !reg::supports_phone_recovery(context)
             || !rows[0].starts_with(b"NUIR\x08\x41")
         {
             return Ok(None);
@@ -187,6 +187,12 @@ impl RewardLeaves {
     }
 }
 
+enum OriginAccess {
+    Ordinary,
+    Archive,
+    Reviewed(crate::native_pipeline::business::uca_registration::origin_batch::ReviewedOrigin),
+}
+
 impl BatchPlan {
     pub fn new(
         context: BatchContext,
@@ -202,11 +208,60 @@ impl BatchPlan {
         )
     }
 
+    pub(crate) fn from_reviewed_origin(
+        context: BatchContext,
+        rows: Vec<Vec<u8>>,
+        access: Vec<DeclaredAccess>,
+        budget: PlanBudget,
+        review: crate::native_pipeline::business::uca_registration::origin_batch::ReviewedOrigin,
+    ) -> Result<Self> {
+        Self::build(
+            context,
+            BatchSource::Raw(rows),
+            access,
+            budget,
+            OriginAccess::Reviewed(review),
+        )
+    }
+
+    // Rebuild the exact plan commitment for stored packets. Decoding an
+    // archive never confers permission to stage reward leaves.
+    pub(crate) fn from_archived_origin(
+        context: BatchContext,
+        rows: Vec<Vec<u8>>,
+        access: Vec<DeclaredAccess>,
+        budget: PlanBudget,
+    ) -> Result<Self> {
+        Self::build(
+            context,
+            BatchSource::Raw(rows),
+            access,
+            budget,
+            OriginAccess::Archive,
+        )
+    }
+
     pub(crate) fn from_source(
+        context: BatchContext,
+        source: BatchSource,
+        declared_access: Vec<DeclaredAccess>,
+        budget: PlanBudget,
+    ) -> Result<Self> {
+        Self::build(
+            context,
+            source,
+            declared_access,
+            budget,
+            OriginAccess::Ordinary,
+        )
+    }
+
+    fn build(
         context: BatchContext,
         source: BatchSource,
         mut declared_access: Vec<DeclaredAccess>,
         budget: PlanBudget,
+        origin_access: OriginAccess,
     ) -> Result<Self> {
         context.validate()?;
         if source.is_empty() || source.len() > budget.transactions {
@@ -253,8 +308,11 @@ impl BatchPlan {
         }
         let private = context.business_program == note_state::payment_program_id()
             || context.receipt_codec == note_state::payment_receipt_codec();
-        #[cfg(all(test, feature = "genesis-pair-qualification"))]
-        let reward = RewardLeaves::from_source(&context, &source)?;
+        let reward = if !matches!(origin_access, OriginAccess::Ordinary) {
+            RewardLeaves::from_source(&context, &source)?
+        } else {
+            None
+        };
         let grant_batch = private
             && matches!(&source,BatchSource::Raw(rows) if rows.first().is_some_and(|r|novovm_protocol::private_nov_b2::NoteGrant::tagged(r)));
         if grant_batch {
@@ -291,7 +349,6 @@ impl BatchPlan {
             } else if (access.may_put || access.may_delete)
                 && novovm_protocol::private_nov::is_private_nov_state_key(&access.key)
             {
-                #[cfg(all(test, feature = "genesis-pair-qualification"))]
                 if access.may_put
                     && !access.may_delete
                     && reward
@@ -303,7 +360,6 @@ impl BatchPlan {
                 bail!("foreign program cannot mutate private NOV notes or nullifiers");
             }
         }
-        #[cfg(all(test, feature = "genesis-pair-qualification"))]
         if let Some(leaves) = reward {
             for (key, _) in leaves.0 {
                 if !declared_access
@@ -352,6 +408,7 @@ impl BatchPlan {
         Ok(Self {
             context,
             source,
+            reviewed_origin: matches!(origin_access, OriginAccess::Reviewed(_)),
             canonical_body_bytes: total,
             max_transaction_bytes,
             declared_access,
@@ -610,8 +667,10 @@ impl OwnedBatchInput {
                 bail!("private NOV requires canonical rows")
             }
         }
-        #[cfg(all(test, feature = "genesis-pair-qualification"))]
         if let Some(leaves) = RewardLeaves::from_source(context, &self.plan.source)? {
+            if !self.plan.reviewed_origin {
+                bail!("reward writes require reviewed origin execution");
+            }
             leaves.check_writes(changes)?;
             for change in changes {
                 if let StateChange::Delete { key } = change {

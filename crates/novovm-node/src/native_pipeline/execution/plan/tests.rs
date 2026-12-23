@@ -953,7 +953,6 @@ fn reward_guard_never_exposes_or_mutates_retired_ledger() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "genesis-pair-qualification")]
 #[test]
 fn reward_writes_require_exactly_both_bound_notes_and_no_nullifier() -> Result<()> {
     use novovm_protocol::private_nov::{private_note_state_key_v1, private_nullifier_state_key_v1};

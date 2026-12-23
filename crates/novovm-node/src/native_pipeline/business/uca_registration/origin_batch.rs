@@ -62,6 +62,9 @@ pub(crate) struct OriginInput {
     rows: OriginRows,
 }
 
+// Only this module can attest that origin and reward proof checks ran.
+pub(crate) struct ReviewedOrigin(());
+
 impl OriginPlan {
     pub(crate) fn prepare(
         raws: Vec<Vec<u8>>,
@@ -295,7 +298,7 @@ impl OriginPlan {
         if paid {
             paid_enrollment::merge_access(&mut access);
         }
-        let plan = BatchPlan::new(
+        let plan = BatchPlan::from_reviewed_origin(
             context,
             raws,
             access,
@@ -303,6 +306,7 @@ impl OriginPlan {
                 transaction_bytes: approved_max_bytes,
                 ..budget
             },
+            ReviewedOrigin(()),
         )?;
         Ok(Self {
             plan,
