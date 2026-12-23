@@ -194,7 +194,7 @@ fn send_segmented_platform(
         cost.send_called = true;
     }
     let start = measure.then(Instant::now);
-    let written = socket.send_to(&payload, target);
+    let written = crate::send_datagram_to(socket, &payload, target);
     if let Some(cost) = observation.as_mut() {
         cost.phase_ns[2] = elapsed_ns(start);
     }

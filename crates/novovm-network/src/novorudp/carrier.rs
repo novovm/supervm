@@ -199,7 +199,7 @@ impl NativeDatagramIo for UdpSocket {
     }
     fn try_send(&self, bytes: &[u8], route: NativeRoute) -> io::Result<usize> {
         match route {
-            NativeRoute::Udp(address) => self.send_to(bytes, address),
+            NativeRoute::Udp(address) => novovm_udp_batch::send_datagram_to(self, bytes, address),
             NativeRoute::Carrier(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "authenticated carrier route cannot use UDP send",

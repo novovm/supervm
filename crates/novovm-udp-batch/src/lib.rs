@@ -6,6 +6,8 @@ use std::net::{SocketAddr, UdpSocket};
 mod cpu_clock;
 pub use cpu_clock::{read_process_cpu_time, ProcessCpuTime};
 
+mod egress;
+pub use egress::send_datagram_to;
 mod segmented;
 pub use segmented::{
     send_udp_segmented_batch, send_udp_segmented_batch_observed, set_udp_send_segment_size,
