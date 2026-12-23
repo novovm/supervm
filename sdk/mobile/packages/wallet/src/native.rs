@@ -227,6 +227,7 @@ pub fn prepare_private_note_from_installed_state(
 pub struct PrivatePaymentProofSessions<'a> {
     pub prover: &'a mut NovPaymentProofSession,
     pub verifier: &'a mut NovPaymentProofSession,
+    #[cfg(not(feature = "k13-uca32"))]
     pub column_bytes: NonZeroUsize,
 }
 
@@ -245,6 +246,7 @@ impl VerifiedWalletPrivatePayment {
 /// Resolve the approved spend against the local verified chain, call the
 /// wallet's protected signer, prove, and verify the resulting public wire in a
 /// separate AOEM session. The signer retains custody of its key.
+#[cfg(not(feature = "k13-uca32"))]
 pub fn finish_approved_private_payment(
     resolver: &mut InstalledNovRecipientState,
     sessions: PrivatePaymentProofSessions<'_>,

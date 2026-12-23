@@ -175,6 +175,39 @@ impl ClientConfig {
         })
     }
 
+    /// Route only. Use the status response correlated by the same authenticated
+    /// connection; it cannot certify the parent or authorize a payment.
+    /// The node checks the current round and admission again on arrival.
+    pub fn matches_b2_proposer(
+        &self,
+        local_transport_public_key: &[u8],
+        parent: &crate::native_pipeline::consensus::statement::ParentPoint,
+        status: &native_query::Status,
+    ) -> Result<bool> {
+        let domain = self.domain(local_transport_public_key)?;
+        let node = self.node.as_ref().context("missing B2 validator route")?;
+        let height = parent
+            .height
+            .checked_add(1)
+            .context("B2 height exhausted")?;
+        if status.recovering
+            || status.projection_failed
+            || status.current_height != height
+            || status.indexed_height != parent.height
+            || status.height != parent.height
+            || status.block_hash != parent.block_hash
+            || status.state_root != parent.state_root
+            || status.receipt_batch_commitment != parent.receipt_batch_commitment
+            || status.state_version != parent.state_version
+        {
+            return Ok(false);
+        }
+        let proposer = domain.validators.leader(height, status.round)?;
+        Ok(domain.validators.members().iter().any(|member| {
+            member.id() == proposer && member.public_key() == node.public_key.as_slice()
+        }))
+    }
+
     fn identity(&self, base: &Path) -> Result<(TransportIdentity, MessageDomain)> {
         let identity = novovm_relay::transport_identity::load_transport_identity(
             &base.join(&self.transport_key_file),
