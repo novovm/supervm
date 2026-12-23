@@ -94,6 +94,10 @@ fn run() -> Result<()> {
     // Never retry a stream once application frames may have been consumed.
     let park =
         std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if park {
+        let delays = novovm_network::native_application::recovery::TransportBackoff::desktop_schedule_ms();
+        eprintln!("NOVONET recovery v1 {}", serde_json::to_string(&delays)?);
+    }
     let result = loop {
         let attempt = runtime.block_on(serve_client(&config));
         if !park || !matches!(&attempt, Err(e) if public_failure_stage(e) == "discovery") {

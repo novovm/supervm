@@ -1,6 +1,15 @@
 //! B's SDK process adapter. Only the original NOVONET client owns network IO.
 //! No ASAS worker, model executable, login, shell or agent loop is started here.
 use crate::asas_route::{domain, STREAM};
+use novovm_network::native_application::recovery::{
+    self, connect_pinned, native_io_error, native_probe_budget, pulse_deadline, NativePathUnavailable,
+    Readiness, RecoveryFlight, CACHED_OFFER_WINDOW, IdleCarrierLost, standby_io_loss, Standby,
+};
+#[cfg(test)]
+use novovm_network::{
+    native_application::recovery::{clean_challenge_timeout, offer_retry},
+    novorudp::{endpoint::{NativeEndpoint, NativeHandshakeBudget}, NovoRudpPacingProfile, NovoRudpWindowConfig},
+};
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
     bound_session::peer_time::authenticate_mailbox_native_v8,
@@ -11,9 +20,9 @@ use novovm_network::{
     native_application::{lane, NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES},
     novorudp::{
         carrier_io::ScopedCarrierPump,
-        endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
+
         object_link::{NativeObjectLink, NativeSendPolicy},
-        NovoRudpPacingProfile, NovoRudpWindowConfig,
+
     },
     product_overlay::{
         peer_id_from_mldsa65_public_key_v1, MLDSA65_PUBLIC_KEY_BYTES,
@@ -388,53 +397,6 @@ enum LoginPath {
     Native,
     NativeWithCarrierKey,
 }
-enum Readiness<'a> {
-    Udp(tokio::net::UdpSocket),
-    Carrier(ScopedCarrierPump<'a>),
-}
-impl Readiness<'_> {
-    async fn progress(&mut self, peek: &mut [u8]) -> Result<()> {
-        match self {
-            Self::Udp(socket) => {
-                // Match the endpoint's handling of asynchronous UDP ICMP.
-                // Never treat an error as a packet or reset the pulse deadline.
-                if let Err(error) = socket.peek_from(peek).await {
-                    use std::io::ErrorKind;
-                    if !matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::Interrupted) {
-                        return Err(error.into());
-                    }
-                }
-            }
-            Self::Carrier(pump) => pump.progress().await?,
-        }
-        Ok(())
-    }
-}
-// Keep the original nine-second budget for peers without a known cadence.
-fn pulse_deadline(period: Option<u64>) -> Duration {
-    use novovm_network::native_application::PULSE_INTERVAL;
-    if period == Some(PULSE_INTERVAL.as_millis() as u64) {
-        // Leave room for ACK transit, scheduling jitter and missed pulses.
-        PULSE_INTERVAL * 4
-    } else {
-        Duration::from_secs(9)
-    }
-}
-
-#[derive(Default)]
-struct RecoveryFlight {
-    silent: bool,
-    challenged_timeout: bool,
-    changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    // Duplicated handle only. The current handshake owns the only reader.
-    ipv4: Option<UdpSocket>,
-    handoff: Option<novovm_network::novorudp::stun::Handoff>,
-}
-
-fn clean_challenge_timeout(timed_out: bool, challenged: bool, rejected: bool) -> bool {
-    timed_out && challenged && !rejected
-}
-
 fn replacement_after_retirement(retired: SocketAddr, next: Option<SocketAddr>) -> bool {
     next.is_some_and(|address| address != retired)
 }
@@ -555,44 +517,6 @@ pub struct ClientOwnerV1<'a> {
     native_continuation: bool,
     login: Option<Value>,
 }
-#[derive(Debug)]
-struct NativePathUnavailable;
-impl std::fmt::Display for NativePathUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native UDP path unavailable before authentication")
-    }
-}
-impl std::error::Error for NativePathUnavailable {}
-#[derive(Debug)]
-struct IdleCarrierLost;
-impl std::fmt::Display for IdleCarrierLost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("authenticated idle carrier lost")
-    }
-}
-fn native_io_error(error: anyhow::Error) -> anyhow::Error {
-    let unavailable = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
-                | std::io::ErrorKind::NetworkDown
-                | std::io::ErrorKind::AddrNotAvailable
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::ConnectionRefused
-        )
-    });
-    if unavailable {
-        error.context(NativePathUnavailable)
-    } else {
-        error
-    }
-}
-fn standby_io_loss(error: &anyhow::Error) -> bool {
-    novovm_network::carrier_stream::is_carrier_io_failure(error)
-        || error.is::<novovm_network::novorudp::carrier::NativeCarrierIoFailure>()
-}
-
 fn standby_matches(expected: &Value, actual: &Value, worker: &Value, caps: &Value) -> bool {
     same_authenticated_binding(expected, actual)
         && !worker.is_null()
@@ -616,17 +540,6 @@ fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
 fn private_lease_ended(paired: bool, expires: Option<u64>, now: u64, budget: Duration) -> bool {
     paired && !budget.is_zero() && expires.is_some_and(|until| now >= until)
 }
-// Allow a retransmitted offer a full return trip before changing endpoints.
-// A challenged connection continues under the normal handshake lifetime.
-const CACHED_OFFER_WINDOW: Duration = Duration::from_millis(1200);
-const DISCOVERED_FLIGHT: Duration = Duration::from_secs(10);
-fn offer_retry(budget: Duration) -> Duration {
-    (budget / 3).clamp(Duration::from_millis(1), Duration::from_millis(800))
-}
-fn native_probe_budget(carrier_fallback: bool) -> Duration {
-    Duration::from_secs(if carrier_fallback { 2 } else { 10 })
-}
-
 fn locator_covers_probe(now: u64, expires: u64, carrier_fallback: bool) -> bool {
     expires.saturating_sub(now) > native_probe_budget(carrier_fallback).as_millis() as u64
 }
@@ -871,7 +784,7 @@ fn bind_asas_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
 fn bind_physical_ipv4<T: std::os::windows::io::AsRawSocket>(
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    use std::{io, net::Ipv4Addr, os::windows::io::AsRawSocket};
+    use std::{io, net::Ipv4Addr};
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
@@ -1622,55 +1535,13 @@ impl ClientOwnerV1<'static> {
         .map_err(|error| native_io_error(error.into()))?;
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
-        let first_offer = Instant::now();
-        let lifetime = if config.discovery.is_some() {
-            budget.max(DISCOVERED_FLIGHT)
-        } else {
-            budget
-        };
-        let mut endpoint = NativeEndpoint::connect_clients(
-            socket,
-            key.clone(),
-            vec![NativePeer {
-                key: config.server_key.clone(),
-                address,
-            }],
-            NativeHandshakeBudget {
-                lifetime,
-                retry: offer_retry(budget),
-            },
-            wall_ms()?,
-            Instant::now(),
-        )?;
-        if let Some(handoff) = recovery.as_deref_mut()
-            .filter(|_| address.is_ipv4() && bind.port() == 0)
-            .and_then(|flight| flight.handoff.take()) {
-            endpoint.accept_binding_handoff(handoff)?;
-        }
-        let mut link = NativeObjectLink::new(
-            endpoint,
-            vec![lane(STREAM, domain(), MAX_WIRE_BYTES * 2)?],
-            NativeSendPolicy {
-                window: NovoRudpWindowConfig::default(),
-                pacing: NovoRudpPacingProfile::default(),
-                ttl: DEADLINE,
-            },
-        )?;
         let trace = std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
         let port = readiness.local_addr()?.port();
-        let mut rejected = false;
-        let mut challenged = false;
-        let attempt = tokio::time::timeout(lifetime, async {
-            let mut offers = 0usize;
-            let mut io_failed = false;
-            while link.session_id(0).is_none() {
-                let report = link
-                    .poll(wall_ms()?, Instant::now(), 64)
-                    .map_err(native_io_error)?;
-                // A stable UDP port can receive a retired session's delayed
-                // ciphertext or Finished. The endpoint has already discarded
-                // these. Keep the SAME flight alive for a valid pinned response.
-                // A failed attempt with any rejection may never downgrade.
+        let first_offer = Instant::now();
+        let mut seen = false;
+        let mut link = connect_pinned(socket, key, config.server_key.clone(), address,
+            STREAM, domain(), budget, config.discovery.is_some(), address.is_ipv4() && bind.port()==0,
+            recovery, retry, |report, age| {
                 if trace && (report.handshakes_sent + report.received_datagrams
                     + report.receive_errors + report.handshake_send_failures > 0) {
                     use novovm_network::novorudp::diagnostics::NativeRejectReasonV1;
@@ -1684,65 +1555,18 @@ impl ClientOwnerV1<'static> {
                             counts[NativeRejectReasonV1::SecureReplay as usize]);
                     }
                     eprintln!("ASAS udp {port} {} {} {} {} {} {} {} {}",
-                        first_offer.elapsed().as_millis(), report.handshakes_sent,
+                        age.as_millis(), report.handshakes_sent,
                         report.received_datagrams, report.rejected,
                         report.rejection_reasons.counts[NativeRejectReasonV1::UnknownSource as usize],
                         report.receive_errors, report.handshake_send_failures,
                         u8::from(report.handshake_challenge_received));
                 }
-                rejected |= report.rejected != 0;
-                if !challenged && report.handshake_challenge_received {
-                    challenged = true;
-                    eprintln!("route-ms udp-challenge={}", first_offer.elapsed().as_millis());
+                if !seen && report.handshake_challenge_received {
+                    seen = true;
+                    eprintln!("route-ms udp-challenge={}", age.as_millis());
                 }
-                io_failed |= report.receive_errors > 0 || report.handshake_send_failures > 0;
-                offers = offers.saturating_add(report.handshakes_sent);
-                if offers >= 2 && !challenged && !rejected && link.session_id(0).is_none() {
-                    if let Some(tx) = retry.take() {
-                        let _ = tx.send(());
-                    }
-                }
-                let superseded = recovery.as_ref().is_some_and(|flight| flight.changed.load(std::sync::atomic::Ordering::Acquire));
-                if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
-                    if let Some(flight) = recovery.as_deref_mut() {
-                        flight.silent = offers > 0 && !superseded && !rejected && !io_failed;
-                    }
-                    return Err(anyhow::Error::new(NativePathUnavailable));
-                }
-                if report.handshake_send_failures > 0 {
-                    if report.handshake_transport_unavailable == report.handshake_send_failures {
-                        if let Some(flight) = recovery.as_deref_mut() {
-                            flight.ipv4 = None;
-                        }
-                        return Err(anyhow::Error::new(NativePathUnavailable));
-                    }
-                    anyhow::bail!("native send failed without a network-unavailable classification; no carrier downgrade");
-                }
-                if report.handshakes_sent == 0 {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-        if rejected && !matches!(attempt, Ok(Ok(()))) {
-            anyhow::bail!("native handshake rejected; no carrier downgrade");
-        }
-        // Only an expired transport flight, never a protocol or login error.
-        if clean_challenge_timeout(attempt.is_err(), challenged, rejected) {
-            if let Some(flight) = recovery {
-                flight.challenged_timeout = true;
-            }
-        }
-        attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
-        ensure!(
-            link.peer_id(0)? == config.server_id(),
-            "A node pin mismatch"
-        );
-        eprintln!(
-            "route-ms udp-handshake={}",
-            first_offer.elapsed().as_millis()
-        );
+            }).await?;
+        eprintln!("route-ms udp-handshake={}", first_offer.elapsed().as_millis());
         let application = NativeApplicationClientV1::attach(&mut link, 0, STREAM, domain())?;
         let owner = Self {
             link,
@@ -1802,16 +1626,19 @@ impl<'a> ClientOwnerV1<'a> {
     // application request or grant enters this phase. In particular we
     // don't subscribe twice when the existing connection answers late.
     async fn prepare_standby(
-        route: NativeRecovery<'a>,
+        route: NativeRecovery<'a>, urgent:bool,
     ) -> Result<(Self, novovm_network::iroh_transport::IrohPathObserverV1)> {
         let cfg = route.config;
         ensure!(route.paired_lane && route.scope.is_relay_only() && cfg.carrier_fallback,
             "standby requires a paired relay");
         let key = route.paired_key.context("missing paired endpoint")?;
         let discovery = cfg.discovery.as_ref().context("missing paired discovery")?;
-        let (record, stream, observer, pending) = discovery.request_paired_invitation_v1(
+        let selection = discovery.request_paired_invitation_v1(
             route.scope, Instant::now() + DEADLINE, key, &cfg.server_key, route.identity,
-        ).await?;
+        );
+        let (record, stream, observer, pending) = if urgent {
+            recovery::replacement_invitation(selection).await?
+        } else { selection.await? };
         ensure!(carrier_fallback_route(cfg, &record)?.endpoint_key == key, "standby endpoint changed");
         let next = Self::connect_carrier(cfg, route.identity, stream, Some(pending)).await?;
         ensure!(wall_ms()? < record.expires_at_ms, "standby invitation expired");
@@ -1845,7 +1672,7 @@ impl<'a> ClientOwnerV1<'a> {
         worker: Value,
     ) -> Result<Self> {
         tokio::time::timeout(DEADLINE, async {
-            let prepared = Self::prepare_standby(route).await?;
+            let prepared = Self::prepare_standby(route, false).await?;
             Self::admit_standby(route, prepared, &expected, &worker).await
         }).await.context("standby replacement timed out")?
     }
@@ -2080,39 +1907,10 @@ impl<'a> ClientOwnerV1<'a> {
     // The real carrier continues serving the workspace while the candidate
     // proves both directions. Use only the already negotiated idle pulses.
     async fn qualify_native(&mut self, route: Option<NativeRecovery<'_>>, recovering: bool) -> Result<bool> {
-        use novovm_network::native_application::PULSE_INTERVAL;
-        let mut trial = self.application.begin_pulse_trial(recovering)?;
-        let end = Instant::now() + self.pulse_timeout.context("pulse not negotiated")?;
-        let mut rejected = false;
-        let mut peek = vec![0; 65536];
-        loop {
-            let now = Instant::now();
-            if now >= end || !route.map_or(Ok(true), |r| r.current())? {
-                ensure!(!rejected, "candidate rejected traffic during qualification");
-                return Ok(false);
-            }
-            let report = self.link.poll(wall_ms()?, now, 64)?;
-            // Transport has already discarded unrelated sources and replayed
-            // ciphertext. Neither counts as a pulse nor as a denial by this peer.
-            use novovm_network::novorudp::diagnostics::NativeRejectReasonV1 as Reason;
-            let counts = &report.rejection_reasons.counts;
-            let discarded = counts[Reason::UnknownSource as usize]
-                .saturating_add(counts[Reason::SecureReplay as usize]);
-            rejected |= report.rejected as u64 > discarded as u64;
-            ensure!(self.application.poll_subscribed(&mut self.link, now)?.is_none(),
-                "unexpected candidate reply");
-            if self.application.poll_pulse_trial(&mut self.link, &mut trial, &report, now)? {
-                if self.link.peer_last_authenticated(0).is_some_and(|t| t.elapsed() < PULSE_INTERVAL) {
-                    return Ok(true);
-                }
-            }
-            tokio::select! {
-                result = self.readiness.progress(&mut peek) => result?,
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            }
-        }
+        recovery::qualify_native(&mut self.application,&mut self.link,&mut self.readiness,
+            recovering, self.pulse_timeout.context("pulse not negotiated")?,
+            || route.map_or(Ok(true), |r| r.current())).await
     }
-
     pub async fn serve_stdio(mut self) -> Result<()> {
         self.serve_io(BufReader::new(tokio::io::stdin()), tokio::io::stdout())
             .await
@@ -2316,37 +2114,8 @@ impl<'a> ClientOwnerV1<'a> {
                                 route.expires = None;
                                 private_hint = None;
                                 private_retry = false;
-                                if !std::mem::take(&mut paired_wake) {
-                                    let failed_at = Instant::now();
-                                    loop {
-                                        tokio::select! {
-                                            result = wake.changed() => {
-                                                result.context("paired carrier closed")?;
-                                                break;
-                                            }
-                                            result = pulses.changed() => {
-                                                result.context("paired pulse subscription ended")?;
-                                                let fresh = *pulses.borrow_and_update();
-                                                let allowed = if flight.challenged_timeout {
-                                                    repair.permits_after_flight(failed_at, fresh, DISCOVERED_FLIGHT)
-                                                } else {
-                                                    repair.permits(failed_at, fresh)
-                                                };
-                                                if allowed {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(last) = last_exchange {
-                                    tokio::time::sleep(Duration::from_secs(2).saturating_sub(
-                                        Instant::now().saturating_duration_since(last)
-                                    )).await;
-                                }
-                                let now = Instant::now();
-                                last_exchange = Some(now);
-                                repair.attempted(now);
+                                recovery::wait_for_path(&mut wake, &mut pulses, &mut repair,
+                                    &mut last_exchange, std::mem::take(&mut paired_wake), flight.challenged_timeout).await?;
                                 flight.challenged_timeout = false;
                                 flight.handoff = None;
                                 // Reserve the previous tuple until the exchange has
@@ -2396,6 +2165,7 @@ impl<'a> ClientOwnerV1<'a> {
                         }
                         let Some(addr) = route.address else { continue };
                         changed.store(false, std::sync::atomic::Ordering::Release);
+                        flight.private_path = route.paired_lane && private_hint.is_some_and(|(peer, _, _)| peer == addr);
                         let result = {
                             let mut no_retry = None;
                             let attempt = ClientOwnerV1::probe_native_transport(
@@ -2979,9 +2749,6 @@ impl<'a> ClientOwnerV1<'a> {
                     // confirmation. A late valid pulse can disprove silence.
                     let paired_restart = confirm_pair && route.paired_lane && route.paired_key.is_some()
                         && route.scope.is_relay_only() && route.config.carrier_fallback;
-                    let mut prepared = None;
-                    let prepare = tokio::time::timeout(timeout, Self::prepare_standby(route));
-                    tokio::pin!(prepare);
                     let checked = {
                         let peer = spare.application.authenticated_peer()?.clone();
                         let check = async {
@@ -2994,7 +2761,6 @@ impl<'a> ClientOwnerV1<'a> {
                                 tokio::time::timeout(timeout, read).await
                             }
                         };
-                        tokio::pin!(check);
                         let drain = async {
                             loop {
                                 let t = Instant::now();
@@ -3009,39 +2775,18 @@ impl<'a> ClientOwnerV1<'a> {
                             #[allow(unreachable_code)]
                             Ok::<(), anyhow::Error>(())
                         };
-                        tokio::pin!(drain);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                r = &mut check => break r,
-                                result = &mut prepare, if paired_restart && prepared.is_none() => {
-                                    prepared = Some(result);
-                                }
-                                result = &mut drain, if (corroborated || confirm_pair) && !io_failed => {
-                                    result?;
-                                    break check.await;
-                                }
-                            }
-                        }
+                        recovery::confirm_or_select(
+                            paired_restart, (corroborated || confirm_pair) && !io_failed, timeout,
+                            check, Self::prepare_standby(route, true), drain,
+                        ).await?
                     };
                     match checked {
-                        Ok(Ok(caps)) => {
+                        Standby::Retained(caps) => {
                             ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
                                 && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "standby worker mismatch");
                         }
-                        Ok(Err(error)) if !paired_restart || !standby_io_loss(&error) => return Err(error),
-                        Err(_) if !paired_restart => {
-                            return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost));
-                        }
-                        _ => {
-                            // Both subscriptions were idle and the one control read
-                            // failed at transport level. Drop the retired stream;
-                            // only a new signed, pinned session may take its place.
+                        Standby::Selected(fresh) => {
                             drop(spare);
-                            let fresh = match prepared {
-                                Some(done) => done,
-                                None => prepare.await,
-                            }.context(IdleCarrierLost)?.context(IdleCarrierLost)?;
                             spare = Self::admit_standby(route, fresh,
                                 self.login.as_ref().context("missing native login")?,
                                 subscribed_worker.as_ref().context("missing subscription")?).await?;

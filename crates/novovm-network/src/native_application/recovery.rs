@@ -1,0 +1,537 @@
+//! Paired and mailbox transport recovery. The caller provides its existing
+//! socket, authenticated peer pins and business authorization after transport.
+//! Never reads application IPC or resends an application frame.
+use super::{lane, NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES, PULSE_INTERVAL};
+use crate::{
+    novorudp::{
+        endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
+        object_link::{NativeLinkPoll, NativeObjectLink, NativeSendPolicy},
+        NovoRudpPacingProfile, NovoRudpWindowConfig,
+    },
+    product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity},
+    product_rendezvous_daemon::now_ms as wall_ms,
+};
+use anyhow::{ensure, Context, Result};
+use std::{
+    net::{SocketAddr, UdpSocket},
+    time::{Duration, Instant},
+};
+
+/// Single connection attempt scheduler for process adapters and resident owners.
+/// A long blocked attempt already consumed its delay. No wake implies no retry.
+#[derive(Default)]
+pub struct TransportBackoff {
+    failures: u32,
+}
+pub fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(2u64.saturating_mul(1u64 << failures.min(5)).min(60))
+}
+impl TransportBackoff {
+    pub fn transport_failed(&mut self) -> Duration {
+        let wait = retry_delay(self.failures);
+        self.failures = self.failures.saturating_add(1);
+        wait
+    }
+    pub fn authenticated(&mut self) {
+        self.failures = 0;
+    }
+    /// For a desktop IPC host only. Preserve the shorter crash-recovery
+    /// ceiling. The process supervisor never constructs its own backoff.
+    pub fn desktop_schedule_ms() -> [u64; 6] {
+        std::array::from_fn(|i| (retry_delay(i as u32) / 2).as_millis() as u64)
+    }
+}
+
+/// A single SDK entry for single-peer and multiplexed UDP owners. A contact's
+/// own deadline and resource limits remain authoritative for each group member.
+pub fn connect_peers(
+    socket: UdpSocket,
+    identity: TransportIdentity,
+    peers: Vec<NativePeer>,
+    lifetime: Duration,
+    window: Duration,
+    unix_ms: u64,
+    now: Instant,
+) -> Result<NativeEndpoint> {
+    NativeEndpoint::connect_clients(
+        socket,
+        identity,
+        peers,
+        NativeHandshakeBudget {
+            lifetime,
+            retry: offer_retry(window.min(lifetime)),
+        },
+        unix_ms,
+        now,
+    )
+}
+
+// Keep the original nine-second budget for peers without a known cadence.
+pub fn pulse_deadline(period: Option<u64>) -> Duration {
+    if period == Some(PULSE_INTERVAL.as_millis() as u64) {
+        // Leave room for ACK transit, scheduling jitter and missed pulses.
+        PULSE_INTERVAL * 4
+    } else {
+        Duration::from_secs(9)
+    }
+}
+
+#[derive(Default)]
+pub struct RecoveryFlight {
+    pub private_path: bool,
+    pub silent: bool,
+    pub challenged_timeout: bool,
+    pub changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Duplicated handle only. The current handshake owns the only reader.
+    pub ipv4: Option<UdpSocket>,
+    pub handoff: Option<crate::novorudp::stun::Handoff>,
+}
+
+pub fn clean_challenge_timeout(timed_out: bool, challenged: bool, rejected: bool) -> bool {
+    timed_out && challenged && !rejected
+}
+
+#[derive(Debug)]
+pub struct NativePathUnavailable;
+impl std::fmt::Display for NativePathUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native UDP path unavailable before authentication")
+    }
+}
+impl std::error::Error for NativePathUnavailable {}
+pub fn native_io_error(error: anyhow::Error) -> anyhow::Error {
+    let unavailable = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+        )
+    });
+    if unavailable {
+        error.context(NativePathUnavailable)
+    } else {
+        error
+    }
+}
+// Allow a retransmitted offer a full return trip before changing endpoints.
+// A challenged connection continues under the normal handshake lifetime.
+pub const CACHED_OFFER_WINDOW: Duration = Duration::from_millis(1200);
+pub const DISCOVERED_FLIGHT: Duration = Duration::from_secs(10);
+pub fn offer_retry(budget: Duration) -> Duration {
+    (budget / 3).clamp(Duration::from_millis(1), Duration::from_millis(800))
+}
+pub fn native_probe_budget(carrier_fallback: bool) -> Duration {
+    Duration::from_secs(if carrier_fallback { 2 } else { 10 })
+}
+
+/// Bound a stalled *private* probe on a healthy authenticated carrier.
+/// Keep the original hard deadline while fragments are arriving; no
+/// shortening on direct-only links, explicit pins, or auth rejection.
+struct FlightProgress {
+    last_input: Instant,
+    guard: Duration,
+}
+impl FlightProgress {
+    fn new(now: Instant, window: Duration) -> Self {
+        Self {
+            last_input: now,
+            guard: (offer_retry(window) * 4).max(PULSE_INTERVAL * 2),
+        }
+    }
+    fn stalled(&mut self, now: Instant, fresh_input: bool) -> bool {
+        if fresh_input {
+            self.last_input = now;
+        }
+        now.saturating_duration_since(self.last_input) >= self.guard
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_pinned(
+    socket: UdpSocket,
+    key: TransportIdentity,
+    pin: Vec<u8>,
+    address: SocketAddr,
+    stream: u64,
+    domain: [u8; 32],
+    budget: Duration,
+    discovery: bool,
+    handoff: bool,
+    mut recovery: Option<&mut RecoveryFlight>,
+    retry: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    mut observe: impl FnMut(&NativeLinkPoll, Duration),
+) -> Result<NativeObjectLink> {
+    let first_offer = Instant::now();
+    let lifetime = if discovery {
+        budget.max(DISCOVERED_FLIGHT)
+    } else {
+        budget
+    };
+    let mut endpoint = connect_peers(
+        socket,
+        key.clone(),
+        vec![NativePeer {
+            key: pin.clone(),
+            address,
+        }],
+        lifetime,
+        budget,
+        wall_ms()?,
+        Instant::now(),
+    )?;
+    if let Some(handoff) = recovery
+        .as_deref_mut()
+        .filter(|_| handoff)
+        .and_then(|flight| flight.handoff.take())
+    {
+        endpoint.accept_binding_handoff(handoff)?;
+    }
+    let mut link = NativeObjectLink::new(
+        endpoint,
+        vec![lane(stream, domain, MAX_WIRE_BYTES * 2)?],
+        NativeSendPolicy {
+            window: NovoRudpWindowConfig::default(),
+            pacing: NovoRudpPacingProfile::default(),
+            ttl: DEADLINE,
+        },
+    )?;
+    let mut rejected = false;
+    let mut challenged = false;
+    let mut progress = FlightProgress::new(first_offer, budget);
+    let mut stalled = false;
+    let attempt = tokio::time::timeout(lifetime, async {
+            let mut offers = 0usize;
+            let mut io_failed = false;
+            while link.session_id(0).is_none() {
+                let report = link
+                    .poll(wall_ms()?, Instant::now(), 64)
+                    .map_err(native_io_error)?;
+                // A stable UDP port can receive a retired session's delayed
+                // ciphertext or Finished. The endpoint has already discarded
+                // these. Keep the SAME flight alive for a valid pinned response.
+                // A failed attempt with any rejection may never downgrade.
+                observe(&report,first_offer.elapsed());
+                rejected |= report.rejected != 0;
+                if !rejected && recovery.as_ref().is_some_and(|f| f.private_path) &&
+                    progress.stalled(Instant::now(), report.received_datagrams > 0) &&
+                    challenged && link.session_id(0).is_none() && !io_failed && report.receive_errors==0 && report.handshake_send_failures==0 {
+                    stalled=true;
+                    return Err(anyhow::Error::new(NativePathUnavailable));
+                }
+                if !challenged && report.handshake_challenge_received {
+                    challenged = true;
+                }
+                io_failed |= report.receive_errors > 0 || report.handshake_send_failures > 0;
+                offers = offers.saturating_add(report.handshakes_sent);
+                if offers >= 2 && !challenged && !rejected && link.session_id(0).is_none() {
+                    if let Some(tx) = retry.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                let superseded = recovery.as_ref().is_some_and(|flight| flight.changed.load(std::sync::atomic::Ordering::Acquire));
+                if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
+                    if let Some(flight) = recovery.as_deref_mut() {
+                        flight.silent = offers > 0 && !superseded && !rejected && !io_failed;
+                    }
+                    return Err(anyhow::Error::new(NativePathUnavailable));
+                }
+                if report.handshake_send_failures > 0 {
+                    if report.handshake_transport_unavailable == report.handshake_send_failures {
+                        if let Some(flight) = recovery.as_deref_mut() {
+                            flight.ipv4 = None;
+                        }
+                        return Err(anyhow::Error::new(NativePathUnavailable));
+                    }
+                    anyhow::bail!("native send failed without a network-unavailable classification; no carrier downgrade");
+                }
+                if report.handshakes_sent == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    if rejected && !matches!(attempt, Ok(Ok(()))) {
+        anyhow::bail!("native handshake rejected; no carrier downgrade");
+    }
+    // Only an expired transport flight, never a protocol or login error.
+    if clean_challenge_timeout(stalled || attempt.is_err(), challenged, rejected) {
+        if let Some(flight) = recovery {
+            flight.challenged_timeout = true;
+        }
+    }
+    attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
+    ensure!(
+        link.peer_id(0)? == peer_id_from_mldsa65_public_key_v1(&pin),
+        "native peer pin mismatch"
+    );
+    Ok(link)
+}
+pub enum Readiness<'a> {
+    Udp(tokio::net::UdpSocket),
+    Carrier(crate::novorudp::carrier_io::ScopedCarrierPump<'a>),
+}
+impl Readiness<'_> {
+    pub async fn progress(&mut self, peek: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Udp(socket) => {
+                // Match the endpoint's handling of asynchronous UDP ICMP.
+                // Never treat an error as a packet or reset the pulse deadline.
+                if let Err(error) = socket.peek_from(peek).await {
+                    use std::io::ErrorKind;
+                    if !matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::Interrupted
+                    ) {
+                        return Err(error.into());
+                    }
+                }
+            }
+            Self::Carrier(pump) => pump.progress().await?,
+        }
+        Ok(())
+    }
+}
+
+pub async fn qualify_native(
+    application: &mut NativeApplicationClientV1,
+    link: &mut NativeObjectLink,
+    readiness: &mut Readiness<'_>,
+    recovering: bool,
+    timeout: Duration,
+    current: impl Fn() -> Result<bool>,
+) -> Result<bool> {
+    let mut trial = application.begin_pulse_trial(recovering)?;
+    let end = Instant::now() + timeout;
+    let mut rejected = false;
+    let mut peek = vec![0; 65536];
+    loop {
+        let now = Instant::now();
+        if now >= end || !current()? {
+            ensure!(!rejected, "candidate rejected traffic during qualification");
+            return Ok(false);
+        }
+        let report = link.poll(wall_ms()?, now, 64)?;
+        // Transport has already discarded unrelated sources and replayed
+        // ciphertext. Neither counts as a pulse nor as a denial by this peer.
+        use crate::novorudp::diagnostics::NativeRejectReasonV1 as Reason;
+        let counts = &report.rejection_reasons.counts;
+        let discarded = counts[Reason::UnknownSource as usize]
+            .saturating_add(counts[Reason::SecureReplay as usize]);
+        rejected |= report.rejected as u64 > discarded as u64;
+        ensure!(
+            application.poll_subscribed(link, now)?.is_none(),
+            "unexpected candidate reply"
+        );
+        if application.poll_pulse_trial(link, &mut trial, &report, now)? {
+            if link
+                .peer_last_authenticated(0)
+                .is_some_and(|t| t.elapsed() < PULSE_INTERVAL)
+            {
+                return Ok(true);
+            }
+        }
+        tokio::select! {
+            result = readiness.progress(&mut peek) => result?,
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_backoff_and_recovery_reset() {
+        let mut b = TransportBackoff::default();
+        assert_eq!(
+            TransportBackoff::desktop_schedule_ms(),
+            [1000, 2000, 4000, 8000, 16000, 30000]
+        );
+        for n in [2, 4, 8, 16, 32, 60, 60] {
+            assert_eq!(b.transport_failed(), Duration::from_secs(n));
+        }
+        b.authenticated();
+        assert_eq!(b.transport_failed(), Duration::from_secs(2));
+    }
+    #[test]
+    fn active_flight_keeps_budget_but_silence_releases_slot() {
+        let t = Instant::now();
+        let mut p = FlightProgress::new(t, PULSE_INTERVAL);
+        for i in 1..=6 {
+            assert!(!p.stalled(t + PULSE_INTERVAL * i, true));
+        }
+        assert!(!p.stalled(t + PULSE_INTERVAL * 7, false));
+        assert!(p.stalled(t + PULSE_INTERVAL * 8, false));
+        assert!(!clean_challenge_timeout(true, true, true));
+    }
+}
+
+#[derive(Debug)]
+pub struct IdleCarrierLost;
+impl std::fmt::Display for IdleCarrierLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authenticated idle carrier lost")
+    }
+}
+pub fn standby_io_loss(error: &anyhow::Error) -> bool {
+    crate::carrier_stream::is_carrier_io_failure(error)
+        || error.is::<crate::novorudp::carrier::NativeCarrierIoFailure>()
+}
+
+/// An authenticated notification can wake a stalled private path. A pulse
+/// may pace a new measurement but never proves a path or authorizes business.
+pub async fn wait_for_path(
+    wake: &mut tokio::sync::watch::Receiver<()>,
+    pulses: &mut tokio::sync::watch::Receiver<Instant>,
+    repair: &mut super::PairedPathRetry,
+    last_exchange: &mut Option<Instant>,
+    notified: bool,
+    challenged_timeout: bool,
+) -> Result<()> {
+    if !notified {
+        let failed_at = Instant::now();
+        loop {
+            tokio::select! {
+                result = wake.changed() => {
+                    result.context("paired carrier closed")?;
+                    break;
+                }
+                result = pulses.changed() => {
+                    result.context("paired pulse subscription ended")?;
+                    let fresh = *pulses.borrow_and_update();
+                    let allowed = if challenged_timeout {
+                        repair.permits_after_flight(failed_at, fresh, DISCOVERED_FLIGHT)
+                    } else {
+                        repair.permits(failed_at, fresh)
+                    };
+                    if allowed {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(last) = *last_exchange {
+        tokio::time::sleep(
+            retry_delay(0).saturating_sub(Instant::now().saturating_duration_since(last)),
+        )
+        .await;
+    }
+    let now = Instant::now();
+    *last_exchange = Some(now);
+    repair.attempted(now);
+
+    Ok(())
+}
+
+pub enum Standby<T, U> {
+    Retained(T),
+    Selected(U),
+}
+
+/// An old, authenticated control reply always wins. Only transport loss
+/// admits a freshly selected channel. Selection passes no application data.
+/// While waiting for the old path, keep servicing the same UDP reader.
+pub async fn confirm_or_select<T, U>(
+    paired: bool,
+    drain_udp: bool,
+    budget: Duration,
+    check: impl std::future::Future<Output = Result<Result<T>, tokio::time::error::Elapsed>>,
+    select: impl std::future::Future<Output = Result<U>>,
+    drain: impl std::future::Future<Output = Result<()>>,
+) -> Result<Standby<T, U>> {
+    let prepare = tokio::time::timeout(budget, select);
+    tokio::pin!(check, prepare, drain);
+    let mut selection = None;
+    let checked = loop {
+        tokio::select! {
+            biased;
+            r=&mut check=>break r,
+            result=&mut prepare, if paired && selection.is_none()=>selection=Some(result),
+            res=&mut drain, if drain_udp=>{res?;break check.await;}
+        }
+    };
+    match checked {
+        Ok(Ok(current)) => Ok(Standby::Retained(current)),
+        Ok(Err(error)) if !paired || !standby_io_loss(&error) => Err(error),
+        Err(_) if !paired => {
+            Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost))
+        }
+        _ => {
+            let fresh = match selection {
+                Some(done) => done,
+                None => prepare.await,
+            };
+            Ok(Standby::Selected(fresh.context(IdleCarrierLost)??))
+        }
+    }
+}
+
+/// Before the peer has returned a signed invitation, a dead relay scope must
+/// not consume a second full native timeout. Leave committed authentication
+/// under its original deadline, including its rejection semantics.
+pub async fn replacement_invitation<T>(
+    select: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(PULSE_INTERVAL * 2, select)
+        .await
+        .context(IdleCarrierLost)?
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_auth_never_selects_and_healthy_control_cancels_dial() {
+        let rejected = async { Ok(Err::<(), _>(anyhow::anyhow!("revoked"))) };
+        assert!(confirm_or_select(
+            true,
+            false,
+            DEADLINE,
+            rejected,
+            async { Ok(()) },
+            std::future::pending()
+        )
+        .await
+        .is_err());
+        let healthy = async { Ok(Ok(7)) };
+        let result = confirm_or_select(
+            true,
+            false,
+            DEADLINE,
+            healthy,
+            async {
+                panic!("should not start a replacement");
+                #[allow(unreachable_code)]
+                Ok(())
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Standby::Retained(7)));
+    }
+    #[tokio::test]
+    async fn silent_check_allows_only_paired_replacement() {
+        for paired in [true, false] {
+            let lost = tokio::time::timeout(Duration::ZERO, std::future::pending::<Result<()>>());
+            let result = confirm_or_select(
+                paired,
+                false,
+                DEADLINE,
+                lost,
+                async { Ok(9) },
+                std::future::pending(),
+            )
+            .await;
+            assert_eq!(matches!(result, Ok(Standby::Selected(9))), paired);
+        }
+    }
+}

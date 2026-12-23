@@ -39,6 +39,7 @@ pub use novovm_network::{
     mailbox_rpc::{MailboxClientSessionV2, MailboxReplyV1, MailboxRequestV1},
     mailbox_structured,
     native_application::{
+        recovery,
         ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationClientV1,
         NativeApplicationDispatcherV1, NativeApplicationHandlerV1, NativeApplicationRouteV1,
     },
