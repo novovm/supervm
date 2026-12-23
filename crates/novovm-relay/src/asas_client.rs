@@ -1,7 +1,7 @@
 //! B's SDK process adapter. Only the original NOVONET client owns network IO.
 //! No ASAS worker, model executable, login, shell or agent loop is started here.
 use crate::asas_route::{domain, STREAM};
-use novovm_network::native_application::paired::{self, recovery_update, locator_woke, promotion_fresh, renewed_private_expiry};
+use novovm_network::native_application::paired::{self, recovery_update, locator_woke, promotion_fresh};
 #[cfg(test)]
 use novovm_network::native_application::paired::renewed_native;
 use novovm_network::native_application::recovery::{
@@ -474,12 +474,6 @@ fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
     now < expires_at && expires_at <= now.saturating_add(30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1)
 }
 
-// The short private address lease is not the authentication RPC budget.
-// Retire an expired path without treating it as a peer rejection. A protocol
-// error, an actual denial or an exhausted RPC must never enter this path.
-fn private_lease_ended(paired: bool, expires: Option<u64>, now: u64, budget: Duration) -> bool {
-    paired && !budget.is_zero() && expires.is_some_and(|until| now >= until)
-}
 fn locator_covers_probe(now: u64, expires: u64, carrier_fallback: bool) -> bool {
     expires.saturating_sub(now) > native_probe_budget(carrier_fallback).as_millis() as u64
 }
@@ -1773,9 +1767,8 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
                     let mut paired_wake = reuse.is_none();
-                    let mut last_exchange = None;
                     let mut pulses = pulse_tx.subscribe();
-                    let mut repair = novovm_network::native_application::PairedPathRetry::default();
+                    let mut repair = recovery::PairedRepair::default();
                     let mut private_retry = false;
                     let mut private_hint = None;
                     // A retired peer may continue sending ciphertext. Reserve
@@ -1882,9 +1875,8 @@ impl<'a> ClientOwnerV1<'a> {
                                 route.expires = None;
                                 private_hint = None;
                                 private_retry = false;
-                                recovery::wait_for_path(&mut wake, &mut pulses, &mut repair,
-                                    &mut last_exchange, std::mem::take(&mut paired_wake), flight.challenged_timeout).await?;
-                                flight.challenged_timeout = false;
+                                repair.wait_for_path(&mut wake, &mut pulses, &mut flight,
+                                    std::mem::take(&mut paired_wake)).await?;
                                 if cfg.bind_address.port()!=0 || (cfg.bind_address.is_ipv6() && !cfg.bind_address.ip().is_unspecified()) { break; }
                                 immediate = true;
                                 if let Some((next, at)) = paired::renew_private(
@@ -1968,7 +1960,7 @@ impl<'a> ClientOwnerV1<'a> {
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
                                 if std::mem::take(&mut private_retry)
-                                    && (flight.silent || flight.challenged_timeout)
+                                    && flight.can_rebind()
                                 {
                                     // Both eligible failures end the previous flight.
                                     // Its delayed challenges must not enter the new
@@ -1991,7 +1983,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         private_hint = None;
                                     }
                                 }
-                                if route.paired_lane && (flight.silent || flight.challenged_timeout) {
+                                if route.paired_lane && flight.can_rebind() {
                                     // An exhausted private flight must not spend the
                                     // remaining lease redialling its stale transcript.
                                     route.address = None;
@@ -2044,74 +2036,15 @@ impl<'a> ClientOwnerV1<'a> {
                                 if !route.current()? {
                                     continue;
                                 }
-                                // Slow challenged handshakes may consume most of the
-                                // private mapping lifetime. Measure on this same link
-                                // while authenticating, never with a competing reader.
-                                let measurement = private_hint.take().and_then(|(target, sequence, at)| {
-                                    if target != addr || sequence != route.sequence {
-                                        return None;
-                                    }
-                                    let observed = novovm_network::novorudp::stun::Mapping::default();
-                                    direct.link.enable_binding_hints(observed.clone()).ok()?;
-                                    Some((observed, at))
-                                });
-                                // Drive the fresh binding on the login socket. The carrier may
-                                // confirm the same mapping while the native reply is in flight.
-                                // Never restart login, or extend its original RPC deadline.
-                                let health = {
-                                    let renew = async {
-                                        let (observed, at) = measurement?;
-                                        // A quick handshake can still have a slow login.
-                                        // No second measurement if login already finished.
-                                        let delay = Duration::from_secs(5).saturating_sub(at.elapsed());
-                                        if !delay.is_zero() { tokio::time::sleep(delay).await; }
-                                        let start = Instant::now();
-                                        let own = observed.refresh_local_candidate().await?;
-                                        if own.ip() == addr.ip() || !own.is_ipv4() || own.port() < 1024 {
-                                            return None;
-                                        }
-                                        let (reply, answer) = tokio::sync::oneshot::channel();
-                                        refresh_tx.try_send((own, start, reply)).ok()?;
-                                        Some((answer.await.ok()??, start))
-                                    };
-                                    let auth = direct.subscribe_native(cfg, uca, key, handoff_login, source.as_ref());
-                                    tokio::pin!(auth, renew);
-                                    let deadline = Instant::now() + DEADLINE;
-                                    let mut refreshing = true;
-                                    loop {
-                                        let budget = deadline.saturating_duration_since(Instant::now());
-                                        let now = wall_ms()?;
-                                        if private_lease_ended(route.paired_lane, route.expires, now, budget) {
-                                            break None;
-                                        }
-                                        let remaining = route.expires.map(|until| {
-                                            Duration::from_millis(until.saturating_sub(now))
-                                        }).unwrap_or(budget).min(budget);
-                                        ensure!(!remaining.is_zero(), "candidate expired during login");
-                                        tokio::select! {
-                                            biased;
-                                            _ = tokio::time::sleep(remaining) => {
-                                                if private_lease_ended(route.paired_lane, route.expires, wall_ms()?,
-                                                    deadline.saturating_duration_since(Instant::now())) {
-                                                    break None;
-                                                }
-                                                eprintln!("ASAS native login deadline");
-                                                anyhow::bail!("candidate expired during login");
-                                            }
-                                            renewed = &mut renew, if refreshing => {
-                                                refreshing = false;
-                                                if let Some((next, start)) = renewed {
-                                                    ensure!(route.current()?, "expired private binding");
-                                                    route.expires = Some(renewed_private_expiry(
-                                                        addr, Some(next), start.elapsed(), wall_ms()?
-                                                    ).context("changed private binding")?);
-                                                }
-                                            }
-                                            result = &mut auth => break Some(result?.context("missing native subscription")?),
-                                        }
-                                    }
-                                };
-                                let Some(health) = health else {
+                                let lease = paired::CandidateLease::new(
+                                    &mut direct.link, route.paired_lane, addr, route.sequence, route.expires,
+                                    private_hint.take(),
+                                );
+                                let admitted = lease.authorize(&refresh_tx, async {
+                                    direct.subscribe_native(cfg, uca, key, handoff_login, source.as_ref())
+                                        .await?.context("missing native subscription")
+                                }).await?;
+                                let Some((health, expires)) = admitted else {
                                     // The old login and challenge die with this link.
                                     // Only a new live carrier event and a new mapping
                                     // can start an independent handshake.
@@ -2120,6 +2053,7 @@ impl<'a> ClientOwnerV1<'a> {
                                     immediate = true;
                                     continue;
                                 };
+                                route.expires = expires;
                                 ensure!(
                                     direct.login.as_ref().is_some_and(|new| same_authenticated_binding(login, new)),
                                     ClientFailureStage::CompletionBinding
@@ -2298,20 +2232,17 @@ impl<'a> ClientOwnerV1<'a> {
                         "subscribeChanges":1, "acceptEditsCapability":1,
                         "privateBinding":own.to_string(), "refreshPrivateBinding":1, "continuityOnly":1
                     }));
-                    // A renewal can coincide with native authentication. Never
-                    // starve the UDP reader/repair pump for a whole relay RTT.
-                    tokio::pin!(exchange);
-                    let caps = tokio::select! {
-                        result = &mut exchange => result?,
-                        candidate = &mut promote, if ready.is_none() => {
-                            ready = Some(candidate);
-                            exchange.await?
-                        }
-                    };
-                    ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
-                        && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "ASAS worker changed during refresh");
-                    let _ = reply.send(caps["privateBinding"].as_str().and_then(|v| v.parse().ok()));
-                    continue;
+                    if let Some(caps) = paired::refresh_control(
+                        exchange, &mut promote, &mut ready, &mut transport_error,
+                    ).await? {
+                        ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
+                            && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "ASAS worker changed during refresh");
+                        let _ = reply.send(caps["privateBinding"].as_str().and_then(|v| v.parse().ok()));
+                        continue;
+                    }
+                    // Only a typed idle transport failure reaches recovery below.
+                    // The mapping exchange is never replayed on the replacement.
+                    None
                 }
                 read = bounded.read_until(b'\n', &mut frame) => Some(read?),
                 result = self.readiness.progress(&mut peek) => { transport_error = result.err(); None },
@@ -2471,16 +2402,14 @@ impl<'a> ClientOwnerV1<'a> {
                         && route.scope.is_relay_only() && route.config.carrier_fallback;
                     let checked = {
                         let peer = spare.application.authenticated_peer()?.clone();
-                        let check = async {
-                            let read = spare.request("capabilities", json!({
-                                "subscribeChanges":1, "acceptEditsCapability":1, "continuityOnly":1
-                            }));
-                            if confirm_pair {
-                                novovm_network::native_application::CarrierPulseWatch::confirm(&peer, read).await
-                            } else {
-                                tokio::time::timeout(timeout, read).await
-                            }
+                        let confirmation = if confirm_pair {
+                            recovery::Confirmation::Pulse(&peer)
+                        } else {
+                            recovery::Confirmation::Deadline(timeout)
                         };
+                        let check = spare.request("capabilities", json!({
+                            "subscribeChanges":1, "acceptEditsCapability":1, "continuityOnly":1
+                        }));
                         let drain = async {
                             loop {
                                 let t = Instant::now();
@@ -2497,7 +2426,7 @@ impl<'a> ClientOwnerV1<'a> {
                         };
                         recovery::confirm_or_select(
                             paired_restart, (corroborated || confirm_pair) && !io_failed, timeout,
-                            check, Self::prepare_standby(route, true), drain,
+                            confirmation, check, Self::prepare_standby(route, true), drain,
                         ).await?
                     };
                     match checked {
@@ -2772,17 +2701,6 @@ mod tests {
         assert!(!replacement_after_retirement(addr, Some(addr)));
         assert!(replacement_after_retirement(addr, Some(SocketAddr::new(addr.ip(), 3001))));
     }
-    #[test]
-    fn private_handoff_requires_a_new_matching_observation() {
-        let addr = SocketAddr::from(([192, 0, 2, 7], 3000));
-        let other = SocketAddr::from(([192, 0, 2, 7], 3001));
-        let age = Duration::from_secs(7);
-        assert_eq!(renewed_private_expiry(addr, Some(addr), age, 100), Some(8100));
-        assert_eq!(renewed_private_expiry(addr, None, age, 100), None);
-        assert_eq!(renewed_private_expiry(addr, Some(other), age, 100), None);
-        assert_eq!(renewed_private_expiry(addr, Some(addr), Duration::from_secs(15), 100), None);
-    }
-
     #[tokio::test]
     async fn locator_wake_coalesces_and_preserves_legacy_timer() {
         let (signal_tx, mut wake) = tokio::sync::watch::channel(());
@@ -3091,16 +3009,6 @@ mod tests {
         config.validate()?;
         Ok(())
     }
-    #[test]
-    fn private_lease_loss_never_rearms_public_or_expired_login_budget() {
-        let live = Duration::from_secs(1);
-        assert!(private_lease_ended(true, Some(15_000), 15_000, live));
-        assert!(!private_lease_ended(true, Some(15_000), 14_999, live));
-        assert!(!private_lease_ended(true, None, 15_000, live));
-        assert!(!private_lease_ended(false, Some(15_000), 15_001, live));
-        assert!(!private_lease_ended(true, Some(15_000), 15_001, Duration::ZERO));
-    }
-
     #[test]
     fn authentic_challenge_allows_network_clock_skew_but_rejects_expiry() {
         let now = 1_000_000;

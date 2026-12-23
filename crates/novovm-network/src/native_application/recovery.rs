@@ -80,11 +80,23 @@ pub fn pulse_deadline(period: Option<u64>) -> Duration {
 pub struct RecoveryFlight {
     pub private_path: bool,
     pub silent: bool,
-    pub challenged_timeout: bool,
+    // The completed quiet window on a challenged, non-rejected flight.
+    challenged_window: Option<Duration>,
     pub changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Duplicated handle only. The current handshake owns the only reader.
     pub ipv4: Option<UdpSocket>,
     pub handoff: Option<crate::novorudp::stun::Handoff>,
+}
+
+impl RecoveryFlight {
+    pub fn started(&mut self) {
+        self.silent = false;
+        self.challenged_window = None;
+    }
+
+    pub fn can_rebind(&self) -> bool {
+        self.silent || self.challenged_window.is_some()
+    }
 }
 
 pub fn clean_challenge_timeout(timed_out: bool, challenged: bool, rejected: bool) -> bool {
@@ -261,7 +273,10 @@ pub async fn connect_pinned(
     // Only an expired transport flight, never a protocol or login error.
     if clean_challenge_timeout(stalled || attempt.is_err(), challenged, rejected) {
         if let Some(flight) = recovery {
-            flight.challenged_timeout = true;
+            // A stalled flight already consumed its full progress guard.
+            // Charging the outer ten-second ceiling here incorrectly leaves
+            // this path on the exponential *silent* backoff as well.
+            flight.challenged_window = Some(if stalled { progress.guard } else { lifetime });
         }
     }
     attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
@@ -361,6 +376,25 @@ mod tests {
         assert_eq!(b.transport_failed(), Duration::from_secs(2));
     }
     #[test]
+    fn challenged_stall_counts_its_actual_guard_without_relaxing_silent_backoff() {
+        let start = Instant::now();
+        let guard = FlightProgress::new(start, native_probe_budget(true)).guard;
+        let mut retry = super::super::PairedPathRetry::default();
+        for _ in 0..4 {
+            retry.attempted(start);
+        }
+        let stalled = start + guard;
+        let fresh = stalled + PULSE_INTERVAL;
+        assert!(!retry.permits(stalled, fresh));
+        assert!(!retry.permits_after_flight(stalled, stalled, guard));
+        assert!(!retry.permits_after_flight(stalled, fresh, DISCOVERED_FLIGHT));
+        assert!(retry.permits_after_flight(stalled, fresh, guard));
+        retry.attempted(fresh);
+        assert!(!retry.permits(fresh, fresh + PULSE_INTERVAL));
+        assert!(!RecoveryFlight::default().can_rebind());
+    }
+
+    #[test]
     fn active_flight_keeps_budget_but_silence_releases_slot() {
         let t = Instant::now();
         let mut p = FlightProgress::new(t, PULSE_INTERVAL);
@@ -387,48 +421,64 @@ pub fn standby_io_loss(error: &anyhow::Error) -> bool {
 
 /// An authenticated notification can wake a stalled private path. A pulse
 /// may pace a new measurement but never proves a path or authorizes business.
-pub async fn wait_for_path(
-    wake: &mut tokio::sync::watch::Receiver<()>,
-    pulses: &mut tokio::sync::watch::Receiver<Instant>,
-    repair: &mut super::PairedPathRetry,
-    last_exchange: &mut Option<Instant>,
-    notified: bool,
-    challenged_timeout: bool,
-) -> Result<()> {
-    if !notified {
-        let failed_at = Instant::now();
-        loop {
-            tokio::select! {
-                result = wake.changed() => {
-                    result.context("paired carrier closed")?;
-                    break;
-                }
-                result = pulses.changed() => {
-                    result.context("paired pulse subscription ended")?;
-                    let fresh = *pulses.borrow_and_update();
-                    let allowed = if challenged_timeout {
-                        repair.permits_after_flight(failed_at, fresh, DISCOVERED_FLIGHT)
-                    } else {
-                        repair.permits(failed_at, fresh)
-                    };
-                    if allowed {
+#[derive(Default)]
+pub struct PairedRepair {
+    last_exchange: Option<Instant>,
+    repair: super::PairedPathRetry,
+}
+
+impl PairedRepair {
+    pub fn authenticated(&mut self) {
+        self.repair.authenticated();
+    }
+
+    pub async fn wait_for_path(
+        &mut self,
+        wake: &mut tokio::sync::watch::Receiver<()>,
+        pulses: &mut tokio::sync::watch::Receiver<Instant>,
+        flight: &mut RecoveryFlight,
+        notified: bool,
+    ) -> Result<()> {
+        let challenged_window = flight.challenged_window.take();
+        let Self {
+            last_exchange,
+            repair,
+        } = self;
+        if !notified {
+            let failed_at = Instant::now();
+            loop {
+                tokio::select! {
+                    result = wake.changed() => {
+                        result.context("paired carrier closed")?;
                         break;
+                    }
+                    result = pulses.changed() => {
+                        result.context("paired pulse subscription ended")?;
+                        let fresh = *pulses.borrow_and_update();
+                        let allowed = if let Some(guard) = challenged_window {
+                            repair.permits_after_flight(failed_at, fresh, guard)
+                        } else {
+                            repair.permits(failed_at, fresh)
+                        };
+                        if allowed {
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
-    if let Some(last) = *last_exchange {
-        tokio::time::sleep(
-            retry_delay(0).saturating_sub(Instant::now().saturating_duration_since(last)),
-        )
-        .await;
-    }
-    let now = Instant::now();
-    *last_exchange = Some(now);
-    repair.attempted(now);
+        if let Some(last) = *last_exchange {
+            tokio::time::sleep(
+                retry_delay(0).saturating_sub(Instant::now().saturating_duration_since(last)),
+            )
+            .await;
+        }
+        let now = Instant::now();
+        *last_exchange = Some(now);
+        repair.attempted(now);
 
-    Ok(())
+        Ok(())
+    }
 }
 
 pub enum Standby<T, U> {
@@ -436,42 +486,80 @@ pub enum Standby<T, U> {
     Selected(U),
 }
 
-/// An old, authenticated control reply always wins. Only transport loss
-/// admits a freshly selected channel. Selection passes no application data.
-/// While waiting for the old path, keep servicing the same UDP reader.
+/// A pulse timeout lets a replacement win. It is not a cancellation of a
+/// still-pending authenticated control read on the original link.
+pub enum Confirmation<'a> {
+    Pulse(&'a super::AuthenticatedApplicationPeerV1),
+    Deadline(Duration),
+}
+
+/// One control request, one candidate and one UDP reader. A fresh selection
+/// carries no application grant. Reject authentication errors on the original
+/// path even if a replacement is ready. Never restart a completed request.
 pub async fn confirm_or_select<T, U>(
     paired: bool,
-    drain_udp: bool,
+    mut drain_udp: bool,
     budget: Duration,
-    check: impl std::future::Future<Output = Result<Result<T>, tokio::time::error::Elapsed>>,
+    confirmation: Confirmation<'_>,
+    check: impl std::future::Future<Output = Result<T>>,
     select: impl std::future::Future<Output = Result<U>>,
     drain: impl std::future::Future<Output = Result<()>>,
 ) -> Result<Standby<T, U>> {
     let prepare = tokio::time::timeout(budget, select);
     tokio::pin!(check, prepare, drain);
     let mut selection = None;
-    let checked = loop {
-        tokio::select! {
-            biased;
-            r=&mut check=>break r,
-            result=&mut prepare, if paired && selection.is_none()=>selection=Some(result),
-            res=&mut drain, if drain_udp=>{res?;break check.await;}
+    let checked = {
+        // Timeout borrows the pinned read, so an answer already in flight
+        // remains receivable while the replacement is still opening.
+        let window = async {
+            match confirmation {
+                Confirmation::Pulse(peer) => {
+                    super::CarrierPulseWatch::confirm(peer, &mut check).await
+                }
+                Confirmation::Deadline(wait) => tokio::time::timeout(wait, &mut check).await,
+            }
+        };
+        tokio::pin!(window);
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut window => break r,
+                result = &mut prepare, if paired && selection.is_none() => selection = Some(result),
+                res = &mut drain, if drain_udp => { res?; drain_udp = false; }
+            }
         }
     };
-    match checked {
-        Ok(Ok(current)) => Ok(Standby::Retained(current)),
-        Ok(Err(error)) if !paired || !standby_io_loss(&error) => Err(error),
+    let mut pending = match checked {
+        Ok(Ok(current)) => return Ok(Standby::Retained(current)),
+        Ok(Err(error)) if !paired || !standby_io_loss(&error) => return Err(error),
+        Ok(Err(_)) => false,
         Err(_) if !paired => {
-            Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost))
+            return Err(anyhow::Error::new(NativePathUnavailable).context(IdleCarrierLost))
         }
-        _ => {
-            let fresh = match selection {
-                Some(done) => done,
-                None => prepare.await,
-            };
-            Ok(Standby::Selected(fresh.context(IdleCarrierLost)??))
+        Err(_) => true,
+    };
+    // The original budget continues running. If the replacement already
+    // finished, there is no additional wait. Keep polling the same UDP socket.
+    while selection.is_none() {
+        tokio::select! {
+            biased;
+            result = &mut check, if pending => match result {
+                Ok(current) => {
+                    if let Confirmation::Pulse(peer) = confirmation {
+                        ensure!(peer.is_current(), "stale carrier confirmation");
+                    }
+                    return Ok(Standby::Retained(current));
+                }
+                Err(error) if !standby_io_loss(&error) => return Err(error),
+                Err(_) => pending = false,
+            },
+            result = &mut prepare => selection = Some(result),
+            res = &mut drain, if drain_udp => { res?; drain_udp = false; }
         }
     }
+    Ok(Standby::Selected(
+        selection.unwrap().context(IdleCarrierLost)??,
+    ))
 }
 
 /// Before the peer has returned a signed invitation, a dead relay scope must
@@ -490,22 +578,24 @@ mod standby_tests {
     use super::*;
     #[tokio::test]
     async fn failed_auth_never_selects_and_healthy_control_cancels_dial() {
-        let rejected = async { Ok(Err::<(), _>(anyhow::anyhow!("revoked"))) };
+        let rejected = async { Err::<(), _>(anyhow::anyhow!("revoked")) };
         assert!(confirm_or_select(
             true,
             false,
             DEADLINE,
+            Confirmation::Deadline(PULSE_INTERVAL),
             rejected,
             async { Ok(()) },
             std::future::pending()
         )
         .await
         .is_err());
-        let healthy = async { Ok(Ok(7)) };
+        let healthy = async { Ok(7) };
         let result = confirm_or_select(
             true,
             false,
             DEADLINE,
+            Confirmation::Deadline(PULSE_INTERVAL),
             healthy,
             async {
                 panic!("should not start a replacement");
@@ -519,13 +609,49 @@ mod standby_tests {
         assert!(matches!(result, Standby::Retained(7)));
     }
     #[tokio::test]
+    async fn late_confirmation_keeps_one_read_and_services_udp_until_selection() {
+        for revoked in [false, true] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut reads = 0;
+            let check = async {
+                reads += 1;
+                rx.await?;
+                ensure!(!revoked, "revoked");
+                Ok(7)
+            };
+            let drain = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tx.send(()).unwrap();
+                Ok(())
+            };
+            let result = confirm_or_select(
+                true,
+                true,
+                Duration::from_secs(1),
+                Confirmation::Deadline(Duration::ZERO),
+                check,
+                std::future::pending::<Result<()>>(),
+                drain,
+            )
+            .await;
+            assert_eq!(reads, 1);
+            if revoked {
+                assert!(matches!(result, Err(e) if e.to_string() == "revoked"));
+            } else {
+                assert!(matches!(result, Ok(Standby::Retained(7))));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn silent_check_allows_only_paired_replacement() {
         for paired in [true, false] {
-            let lost = tokio::time::timeout(Duration::ZERO, std::future::pending::<Result<()>>());
+            let lost = std::future::pending::<Result<()>>();
             let result = confirm_or_select(
                 paired,
                 false,
                 DEADLINE,
+                Confirmation::Deadline(Duration::ZERO),
                 lost,
                 async { Ok(9) },
                 std::future::pending(),

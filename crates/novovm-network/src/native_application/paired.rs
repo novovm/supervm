@@ -79,7 +79,7 @@ pub fn renewed_private_expiry(
     if refreshed != Some(original) {
         return None;
     }
-    let left = Duration::from_secs(15).checked_sub(age)?.as_millis() as u64;
+    let left = PRIVATE_TTL.checked_sub(age)?.as_millis() as u64;
     (left > 0).then(|| now.saturating_add(left))
 }
 
@@ -151,8 +151,7 @@ pub async fn open_native(
     mut observe: impl FnMut(u16, &NativeLinkPoll, Duration),
 ) -> Result<Transport<'static>> {
     if let Some(flight) = recovery.as_deref_mut() {
-        flight.silent = false;
-        flight.challenged_timeout = false;
+        flight.started();
     }
     let mut bind = local;
     if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
@@ -417,6 +416,139 @@ pub async fn renew_private(
         }))
 }
 
+// The short private address lease is not the authentication RPC budget.
+// Retire an expired path without treating it as a peer rejection. A protocol
+// error, an actual denial or an exhausted RPC must never enter this path.
+fn private_lease_ended(paired: bool, expires: Option<u64>, now: u64, budget: Duration) -> bool {
+    paired && !budget.is_zero() && expires.is_some_and(|until| now >= until)
+}
+
+/// A single control exchange must never park the native handshake or let two
+/// readers consume the candidate. Only an identified transport loss may enter
+/// idle recovery. Protocol and authorization errors stay terminal.
+pub async fn refresh_control<T, V>(
+    exchange: impl std::future::Future<Output = Result<T>>,
+    candidate: impl std::future::Future<Output = V>,
+    ready: &mut Option<V>,
+    transport_error: &mut Option<anyhow::Error>,
+) -> Result<Option<T>> {
+    tokio::pin!(exchange);
+    let result = tokio::select! {
+        result = &mut exchange => result,
+        value = candidate, if ready.is_none() => {
+            *ready = Some(value);
+            exchange.await
+        }
+    };
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if recovery::standby_io_loss(&error) => {
+            *transport_error = Some(error);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One lease for a transport candidate. The owner supplies just the service
+/// authorization future. STUN shares the handshaking socket's reader, and a
+/// matching, fresh observation may renew only the original private mapping.
+pub struct CandidateLease {
+    paired: bool,
+    address: SocketAddr,
+    expires: Option<u64>,
+    measurement: Option<(crate::novorudp::stun::Mapping, Instant)>,
+}
+
+impl CandidateLease {
+    pub fn new(
+        link: &mut NativeObjectLink,
+        paired: bool,
+        address: SocketAddr,
+        sequence: u64,
+        expires: Option<u64>,
+        hint: Option<(SocketAddr, u64, Instant)>,
+    ) -> Self {
+        let measurement = hint.and_then(|(target, seq, at)| {
+            if target != address || sequence != seq || at.elapsed() >= PRIVATE_TTL {
+                return None;
+            }
+            let observed = crate::novorudp::stun::Mapping::default();
+            link.enable_binding_hints(observed.clone()).ok()?;
+            Some((observed, at))
+        });
+        Self {
+            paired,
+            address,
+            expires,
+            measurement,
+        }
+    }
+
+    pub async fn authorize<T>(
+        self,
+        refresh_tx: &tokio::sync::mpsc::Sender<PrivateRefresh>,
+        authorization: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<Option<(T, Option<u64>)>> {
+        use crate::product_rendezvous_daemon::now_ms;
+        let Self {
+            paired,
+            address,
+            mut expires,
+            measurement,
+        } = self;
+        let renew = async {
+            let (observed, at) = measurement?;
+            let delay = (PRIVATE_TTL / 3).saturating_sub(at.elapsed());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let start = Instant::now();
+            let own = observed.refresh_local_candidate().await?;
+            if own.ip() == address.ip() || !own.is_ipv4() || own.port() < 1024 {
+                return None;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            refresh_tx.try_send((own, start, reply)).ok()?;
+            Some((answer.await.ok()??, start))
+        };
+        tokio::pin!(authorization, renew);
+        let deadline = Instant::now() + DEADLINE;
+        let mut refreshing = true;
+        loop {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            let now = now_ms()?;
+            if private_lease_ended(paired, expires, now, budget) {
+                return Ok(None);
+            }
+            let remaining = expires
+                .map(|until| Duration::from_millis(until.saturating_sub(now)))
+                .unwrap_or(budget)
+                .min(budget);
+            ensure!(!remaining.is_zero(), "candidate expired during login");
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(remaining) => {
+                    if private_lease_ended(paired, expires, now_ms()?,deadline.saturating_duration_since(Instant::now())) {
+                        return Ok(None);
+                    }
+                    anyhow::bail!("candidate expired during login");
+                }
+                renewed = &mut renew, if refreshing => {
+                    refreshing = false;
+                    if let Some((next,start)) = renewed {
+                        let now = now_ms()?;
+                        ensure!(expires.is_some_and(|until| now < until), "expired private binding");
+                        expires=Some(renewed_private_expiry(address,Some(next),start.elapsed(),now)
+                            .context("changed private binding")?);
+                    }
+                }
+                result = &mut authorization => return Ok(Some((result?,expires))),
+            }
+        }
+    }
+}
+
 pub struct ProbeSchedule {
     started: Instant,
     wait: Duration,
@@ -469,14 +601,22 @@ pub async fn recover_idle<T, U, V>(
     ready: &mut Option<V>,
     probing: bool,
 ) -> Result<recovery::Standby<T, U>> {
-    let confirm = super::CarrierPulseWatch::confirm(peer, check);
     let drive = async {
         *ready = Some(candidate.await);
         // continue the selection and the original check, even if the
         // alternate transport completes first.
         std::future::pending::<Result<()>>().await
     };
-    recovery::confirm_or_select(paired, probing, DEADLINE, confirm, select, drive).await
+    recovery::confirm_or_select(
+        paired,
+        probing,
+        DEADLINE,
+        recovery::Confirmation::Pulse(peer),
+        check,
+        select,
+        drive,
+    )
+    .await
 }
 
 /// A mapped private route is valid only within the original observation
@@ -605,6 +745,66 @@ impl SessionWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_handoff_requires_a_new_matching_observation() {
+        let addr = SocketAddr::from(([192, 0, 2, 7], 3000));
+        let other = SocketAddr::from(([192, 0, 2, 7], 3001));
+        let age = Duration::from_secs(7);
+        assert_eq!(
+            renewed_private_expiry(addr, Some(addr), age, 100),
+            Some(8100)
+        );
+        assert_eq!(renewed_private_expiry(addr, None, age, 100), None);
+        assert_eq!(renewed_private_expiry(addr, Some(other), age, 100), None);
+        assert_eq!(
+            renewed_private_expiry(addr, Some(addr), Duration::from_secs(15), 100),
+            None
+        );
+    }
+
+    #[test]
+    fn private_lease_loss_never_rearms_public_or_expired_login_budget() {
+        let live = Duration::from_secs(1);
+        assert!(private_lease_ended(true, Some(15_000), 15_000, live));
+        assert!(!private_lease_ended(true, Some(15_000), 14_999, live));
+        assert!(!private_lease_ended(true, None, 15_000, live));
+        assert!(!private_lease_ended(false, Some(15_000), 15_001, live));
+        assert!(!private_lease_ended(
+            true,
+            Some(15_000),
+            15_001,
+            Duration::ZERO
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_interruption_preserves_the_probe_but_not_an_auth_error() {
+        let mut ready = None;
+        let mut failure = None;
+        let first = async {
+            tokio::task::yield_now().await;
+            Err::<(), _>(
+                crate::novorudp::carrier::NativeCarrierIoFailure(
+                    std::io::ErrorKind::BrokenPipe.into(),
+                )
+                .into(),
+            )
+        };
+        let result = refresh_control(first, async { 7 }, &mut ready, &mut failure)
+            .await
+            .unwrap();
+        assert!(result.is_none() && failure.as_ref().is_some_and(recovery::standby_io_loss));
+        assert_eq!(ready, Some(7));
+        failure = None;
+        let denied = async { Err::<(), _>(anyhow::anyhow!("revoked")) };
+        assert!(
+            refresh_control(denied, std::future::pending(), &mut ready, &mut failure)
+                .await
+                .is_err()
+        );
+        assert!(failure.is_none());
+    }
+
     #[test]
     fn withdrawal_expiry_and_backoff_share_one_schedule() {
         let mut s = ProbeSchedule::new(Instant::now());
