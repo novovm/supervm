@@ -275,6 +275,20 @@ impl NativeApplicationClient {
         })
     }
 
+    /// Match the wallet's reviewed domain before allocating a transport sequence.
+    pub fn prepare_note_grant_for(
+        &mut self,
+        chain: u64,
+        genesis: &[u8; 32],
+        grant: &novovm_protocol::private_nov_b2::NoteGrant,
+    ) -> Result<PreparedApplicationInput> {
+        ensure!(
+            chain == self.domain.chain_id && genesis == &self.domain.genesis,
+            "B2 grant does not match the client domain"
+        );
+        self.prepare_note_grant(grant)
+    }
+
     /// Prepare only for the installed domain. Transport acknowledgement is not finality.
     pub fn prepare_note_grant(
         &mut self,

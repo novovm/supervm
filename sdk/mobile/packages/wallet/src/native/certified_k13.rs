@@ -249,20 +249,30 @@ pub fn sign_note_grant(
     let [note] = prepared.witness.payment.consumed else {
         anyhow::bail!("B2 requires one note")
     };
-    let key = b2::grant_key(
-        intent,
-        &note.output.note_commitment,
-        &spend_key_ref_v1(one_time)?,
-        salt,
-    )
-    .map_err(anyhow::Error::msg)?;
+    let delegated = spend_key_ref_v1(one_time)?;
+    let key = b2::grant_key(intent, &note.output.note_commitment, &delegated, salt)
+        .map_err(anyhow::Error::msg)?;
     let message = b2::grant_value(intent, &key);
     let (rules, activation) = prepared.profile;
     ensure!(rules.requires_b2_grant(), "B2 delegation not activated");
-    resolver.verify_private_spend_profile(&prepared.public, rules, activation)?;
+    resolver.require_new_b2_grant(
+        &prepared.public,
+        intent,
+        &note.output.note_commitment,
+        &delegated,
+        salt,
+        (rules, activation),
+    )?;
     let signature = authorize(controller, b2::APPROVAL_CONTEXT, &message)?;
     verifier.verify(controller, &message, b2::APPROVAL_CONTEXT, &signature)?;
-    resolver.verify_private_spend_profile(&prepared.public, rules, activation)?;
+    resolver.require_new_b2_grant(
+        &prepared.public,
+        intent,
+        &note.output.note_commitment,
+        &delegated,
+        salt,
+        (rules, activation),
+    )?;
     Ok(b2::NoteGrant {
         payer: intent.payer.as_slice().try_into()?,
         epoch: intent.authorization_epoch,

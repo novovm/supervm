@@ -847,6 +847,24 @@ pub fn read_private_nov_spend_proof_paths(
     })
 }
 
+pub(crate) fn require_new_b2_grant(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    intent: &AssetSpendIntentV3,
+    note: &NodeHash,
+    one_time: &NodeHash,
+    salt: &NodeHash,
+) -> Result<()> {
+    let key = b2::grant_key(intent, note, one_time, salt).map_err(anyhow::Error::msg)?;
+    let used = b2::used_key_slot(intent.chain_id, &intent.genesis, one_time);
+    let values = read_state_values(reader, root, &[key, used])?;
+    ensure!(
+        matches!(values.as_slice(), [None, None]),
+        "B2 grant already exists or delegated key spent"
+    );
+    Ok(())
+}
+
 pub(crate) fn read_b2_grant(
     reader: &dyn StateNodeReader,
     root: NodeHash,
@@ -948,6 +966,43 @@ mod tests {
         assert!(rules(vault, 32, 20).is_err());
         assert!(rules(AccountId::Bytes20([3; 20]), 32, 32).is_err());
         assert!(rules(AccountId::Bytes32([0; 32]), 32, 32).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_b2_grant_requires_both_absences_at_one_authenticated_root() -> Result<()> {
+        let intent = AssetSpendIntentV3 {
+            authority: AssetSpendAuthorityV3::Controller,
+            chain_id: 97,
+            genesis: [1; 32],
+            payer: vec![2; 32],
+            authorization_epoch: 1,
+            spend_key_ref: [3; 32],
+            recipient: vec![4; 32],
+            asset: novovm_protocol::uca_spend::NATIVE_NOV_ASSET,
+            amount: 1,
+            max_fee: 1,
+            nonce: 0,
+            not_before_height: 1,
+            expires_at_height: 2,
+            authority_update: None,
+            recipient_creation: None,
+        };
+        let check = |nodes: &Nodes, root| {
+            require_new_b2_grant(nodes, root, &intent, &[5; 32], &[6; 32], &[7; 32])
+        };
+        let key = b2::grant_key(&intent, &[5; 32], &[6; 32], &[7; 32]).unwrap();
+        let used = b2::used_key_slot(intent.chain_id, &intent.genesis, &[6; 32]);
+        for (slot, fresh) in [(key, false), (used, false), (vec![8], true)] {
+            let changes = [StateChange::Put {
+                key: slot,
+                value: vec![1],
+            }];
+            let update = stage_state_update(&Nodes(None), empty_root(), &changes)?;
+            let root = update.root();
+            assert!(check(&Nodes(None), root).is_err());
+            assert_eq!(check(&Nodes(Some(update)), root).is_ok(), fresh);
+        }
         Ok(())
     }
 

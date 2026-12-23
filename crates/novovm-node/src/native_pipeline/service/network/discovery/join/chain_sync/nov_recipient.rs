@@ -508,6 +508,28 @@ impl InstalledNovRecipientState {
         read_private_nov_spend_proof_paths(&self.nodes, public, intent, consumed, geometry)
     }
 
+    /// Only authenticated absence permits a fresh grant. A failed lookup
+    /// (including missing snapshot nodes) is never an absence proof.
+    pub fn require_new_b2_grant(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        intent: &AssetSpendIntentV3,
+        note: &[u8; 32],
+        one_time: &[u8; 32],
+        salt: &[u8; 32],
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+    ) -> Result<()> {
+        self.verify_b2_grant_profile(public, intent, profile)?;
+        crate::native_pipeline::business::nov_privacy::note_state::require_new_b2_grant(
+            &self.nodes,
+            public.anchor_state_root,
+            intent,
+            note,
+            one_time,
+            salt,
+        )
+    }
+
     pub fn read_b2_grant_path(
         &mut self,
         public: &PrivateNovPublicInputsV1,
@@ -517,13 +539,7 @@ impl InstalledNovRecipientState {
         salt: &[u8; 32],
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     ) -> Result<Vec<Option<novovm_exec::nov_payment_proof::NovWalletPathBranch>>> {
-        ensure!(
-            profile.0.requires_b2_grant()
-                && intent.chain_id == public.chain_id
-                && intent.genesis == public.genesis,
-            "B2 grant profile mismatch"
-        );
-        self.verify_private_spend_profile(public, profile.0, profile.1)?;
+        self.verify_b2_grant_profile(public, intent, profile)?;
         crate::native_pipeline::business::nov_privacy::note_state::read_b2_grant(
             &self.nodes,
             public.anchor_state_root,
@@ -532,6 +548,21 @@ impl InstalledNovRecipientState {
             one_time,
             salt,
         )
+    }
+
+    fn verify_b2_grant_profile(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        intent: &AssetSpendIntentV3,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+    ) -> Result<()> {
+        ensure!(
+            profile.0.requires_b2_grant()
+                && intent.chain_id == public.chain_id
+                && intent.genesis == public.genesis,
+            "B2 grant profile mismatch"
+        );
+        self.verify_private_spend_profile(public, profile.0, profile.1)
     }
 
     /// Run before asking a wallet to sign. The approval is bound to the same
