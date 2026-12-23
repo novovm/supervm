@@ -10,10 +10,50 @@ fn main() {
         .stack_size(32 * 1024 * 1024)
         .spawn(run)
         .ok()
-        .and_then(|worker| worker.join().ok())
-        .and_then(Result::ok);
+        .and_then(|worker| worker.join().ok());
     match result {
-        Some(reply) => println!("{reply}"),
+        Some(Ok(reply)) => println!("{reply}"),
+        Some(Err(error)) => {
+            // Never send file paths, raw packets or credentials to the desktop.
+            for cause in error.chain() {
+                let detail = cause.to_string().to_ascii_lowercase();
+                let class = [
+                    "timeout",
+                    "timed out",
+                    "unavailable",
+                    "checkpoint",
+                    "route",
+                    "profile",
+                    "validator",
+                    "envelope",
+                    "proof",
+                    "signature",
+                    "digest",
+                    "transport",
+                    "mismatch",
+                    "invalid",
+                    "registry",
+                    "registration",
+                    "discovery",
+                    "missing",
+                    "expired",
+                    "limit",
+                    "status",
+                    "not found",
+                    "permission",
+                    "busy",
+                    "closed",
+                    "rejected",
+                    "frame",
+                    "connection",
+                ]
+                .into_iter()
+                .find(|label| detail.contains(label))
+                .unwrap_or("unknown");
+                eprintln!("enrollment: {class}");
+            }
+            std::process::exit(1)
+        }
         None => std::process::exit(1),
     }
 }

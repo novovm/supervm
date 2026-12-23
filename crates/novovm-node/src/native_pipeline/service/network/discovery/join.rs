@@ -839,7 +839,7 @@ pub fn run_installed_uca_registration(
     signed: &Path,
     submit: bool,
 ) -> Result<serde_json::Value> {
-    run_installed_uca_command(path, profile_sha256, signed, submit, false)
+    run_installed_uca_command(path, profile_sha256, signed, submit, false, None)
 }
 
 /// Submit or observe an existing signed application grant using the same
@@ -850,7 +850,7 @@ pub fn run_installed_uca_application(
     signed: &Path,
     submit: bool,
 ) -> Result<serde_json::Value> {
-    run_installed_uca_command(path, profile_sha256, signed, submit, true)
+    run_installed_uca_command(path, profile_sha256, signed, submit, true, None)
 }
 
 /// Discover registered validator transports on the retained NOVONET owner.
@@ -985,12 +985,33 @@ pub async fn discover_uca_command_routes(
     Ok(routes)
 }
 
+type BeforeSend = Box<dyn FnOnce() -> Result<()>>;
+
+/// Use the observed validator once. Persist the local delivery fence before
+/// the first possible write, never on a failed read or retry suggestion.
+pub fn submit_reviewed_registration(
+    path: &Path,
+    profile_sha256: &str,
+    signed: &Path,
+    before_send: impl FnOnce() -> Result<()> + 'static,
+) -> Result<serde_json::Value> {
+    run_installed_uca_command(
+        path,
+        profile_sha256,
+        signed,
+        true,
+        false,
+        Some(Box::new(before_send)),
+    )
+}
+
 fn run_installed_uca_command(
     path: &Path,
     profile_sha256: &str,
     signed: &Path,
     submit: bool,
     application: bool,
+    before_send: Option<BeforeSend>,
 ) -> Result<serde_json::Value> {
     use crate::native_pipeline::service::client::operator::run_discovered_uca_command;
     let (status_action, submit_action, answer_key) = if application {
@@ -1076,6 +1097,12 @@ fn run_installed_uca_command(
         if !submit {
             return Ok(observed);
         }
+        if let Some(commit) = before_send {
+            if observed["result"]["answer"][answer_key].as_str() != Some("NotRecent") {
+                return Ok(observed);
+            }
+            commit()?;
+        }
         // Once submission starts, report its outcome unchanged. After a
         // disconnect the caller can query the same signed request on a freshly
         // resolved route; never silently transmit to another node.
@@ -1089,6 +1116,7 @@ fn run_installed_uca_command(
             signed,
             submit,
             application,
+            before_send,
         );
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native UCA command route")))
@@ -1103,6 +1131,7 @@ fn run_installed_uca_carrier_command(
     signed: &Path,
     submit: bool,
     application: bool,
+    before_send: Option<BeforeSend>,
 ) -> Result<serde_json::Value> {
     use super::super::uca_write::{self, Outcome};
     use novovm_protocol::native_query::Answer;
@@ -1202,6 +1231,12 @@ fn run_installed_uca_carrier_command(
                                 let (record, status) = eligible
                                     .context("no authenticated signed NOVONET UCA command route")?;
                                 if submit {
+                                    if let Some(commit) = before_send {
+                                        if !matches!(&*status, Answer::UcaRegistration(novovm_protocol::native_query::RegistrationStatusV1::NotRecent)) {
+                                            return Ok(Outcome::Status(status));
+                                        }
+                                        commit()?;
+                                    }
                                     // One attempt only. An ambiguous stream closure never causes a second send.
                                     uca_write::exchange(
                                         scope,

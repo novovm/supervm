@@ -6,7 +6,7 @@ use crate::NovNoteViewingKeyV1;
 use anyhow::{ensure, Context, Result};
 use novovm_exec::AoemExecFacade;
 use novovm_node::native_pipeline::service::network::{
-    run_installed_uca_registration, InstalledUcaAuthority,
+    run_installed_uca_registration, submit_reviewed_registration, InstalledUcaAuthority,
 };
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Write, path::Path};
@@ -248,39 +248,44 @@ impl InstalledEnrollment<'_> {
             <[u8; 32]>::from(actual.finalize()) == reviewed_digest,
             "enrollment transport changed"
         );
-        let run =
-            |write| run_installed_uca_registration(self.profile, self.profile_sha256, &file, write);
-        let observed = run(false)?;
-        if sent {
-            return Ok(observed);
-        }
-        let status = observed
-            .pointer("/result/answer/UcaRegistration")
-            .context("missing registration status")?;
-        if status.as_str() == Some("NotRecent") {
-            if !submit {
-                return Ok(observed);
-            }
+        let commit = move || -> Result<()> {
+            let mut journal = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)?;
+            journal.write_all(&reviewed_digest)?;
+            journal.sync_all()?;
+            Ok(())
+        };
+        if submit && !sent {
             InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
                 .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
-        } else if !matches!(
-            status.as_str(),
-            Some("Received" | "Verified" | "IdentityAlreadyRegistered")
-        ) && status.get("Finalized").is_none()
-        {
-            return Ok(observed);
         }
-        // A crash after this point always selects status-only on restart.
-        let mut journal = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(marker)?;
-        journal.write_all(&reviewed_digest)?;
-        journal.sync_all()?;
-        if status.as_str() != Some("NotRecent") {
-            return Ok(observed);
+        let fence = self.directory.join("enrollment.delivery");
+        let observed = if submit && !sent {
+            submit_reviewed_registration(self.profile, self.profile_sha256, &file, commit)
+        } else {
+            run_installed_uca_registration(self.profile, self.profile_sha256, &file, false)
         }
-        run(true)
+        .context("registration route")?;
+        if !sent && !fence.try_exists()? {
+            let status = observed
+                .pointer("/result/answer/UcaRegistration")
+                .context("missing registration status")?;
+            if matches!(
+                status.as_str(),
+                Some("Received" | "Verified" | "IdentityAlreadyRegistered")
+            ) || status.get("Finalized").is_some()
+            {
+                let mut journal = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(fence)?;
+                journal.write_all(&reviewed_digest)?;
+                journal.sync_all()?;
+            }
+        }
+        Ok(observed)
     }
 }
 

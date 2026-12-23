@@ -349,7 +349,7 @@ mod signer {
                 .verify(public, &message, FIRST_ENROLLMENT_ROOT_CONTEXT, &signature)
                 .map_err(|error| anyhow!("{error}"))?;
             return Ok(
-                json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,
+                json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,"restored":false,
                 "appcontainer":true,"network_blocked":true,"enrollment_signature_hex":hex(&signature)}),
             );
         }
