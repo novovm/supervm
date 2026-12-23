@@ -13,9 +13,12 @@ use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_authority::{UcaProofSession, MAX_RECEIPT_BYTES, RECEIPT_MAGIC};
 use novovm_network::native_application::AuthenticatedApplicationPeerV1;
 use novovm_network::novorudp::fragments::{CompletedMessage, FragmentProfile, OutgoingMessage};
-use novovm_relay::transport_identity::load_qualified_facade_and_verifier;
+use novovm_relay::transport_identity::{
+    load_qualified_facade_and_verifier, QualifiedTransportVerifier,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{
     io::Write,
     num::NonZeroU64,
@@ -111,7 +114,7 @@ pub struct InstalledUcaAuthority {
     domain: (u64, [u8; 32]),
     protocol: [u8; 32],
     session: UcaProofSession,
-    facade: novovm_exec::AoemExecFacade,
+    facade: Arc<novovm_exec::AoemExecFacade>,
     last_accepted: Option<AcceptedHead>,
     verified_proof: Option<([u8; 32], UcaAuthorityStatementV1)>,
 }
@@ -128,6 +131,44 @@ impl InstalledUcaAuthority {
         profile_sha256: &str,
         state_dir: &Path,
     ) -> Result<Self> {
+        Self::open_using(profile_path, profile_sha256, state_dir, |library, pin| {
+            let (facade, signatures) = load_qualified_facade_and_verifier(library, pin)?;
+            Ok((Arc::new(facade), signatures))
+        })
+    }
+
+    // One qualified runtime per directory owner. Never share a proof session,
+    // accepted head, grant or decision across requests.
+    pub(crate) fn directory_opener(
+        path: PathBuf,
+        pin: String,
+    ) -> Result<impl Fn() -> Result<Self> + Send + Sync + 'static> {
+        let profile = read_installed_profile(&path, Some(&pin))?;
+        let library = profile_base(&path)?.join(&profile.library).canonicalize()?;
+        let digest = profile.library_sha256;
+        let (facade, signatures) = load_qualified_facade_and_verifier(&library, &digest)?;
+        let facade = Arc::new(facade);
+        Ok(move || {
+            Self::open_using(&path, &pin, &installed_state_base()?, |current, hash| {
+                ensure!(
+                    current == library.as_path() && hash == digest.as_str(),
+                    "directory runtime pin changed"
+                );
+                Ok((Arc::clone(&facade), signatures.clone()))
+            })
+        })
+    }
+
+    fn open_using(
+        profile_path: &Path,
+        profile_sha256: &str,
+        state_dir: &Path,
+        load: impl FnOnce(
+            &Path,
+            &str,
+        )
+            -> Result<(Arc<novovm_exec::AoemExecFacade>, QualifiedTransportVerifier)>,
+    ) -> Result<Self> {
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
         let (domain, anchor) = profile.verification_domain()?;
         validate_parent(&anchor)?;
@@ -136,8 +177,7 @@ impl InstalledUcaAuthority {
         let library = profile_base(profile_path)?
             .join(&profile.library)
             .canonicalize()?;
-        let (facade, signatures) =
-            load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
+        let (facade, signatures) = load(&library, &profile.library_sha256)?;
         Ok(Self {
             profile,
             cache,

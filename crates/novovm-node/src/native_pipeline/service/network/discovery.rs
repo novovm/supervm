@@ -1730,16 +1730,19 @@ pub(super) fn followed_locator_authority(
         join::installed_locator_pins(&profile, &profile_sha256)? == (chain, genesis, protocol),
         "bootstrap and verified profile domains differ"
     );
+    let open = Arc::new(InstalledUcaAuthority::directory_opener(
+        profile,
+        profile_sha256,
+    )?);
     Ok(Arc::new(move |address: ProofPositionV2, key: Vec<u8>| {
-        let profile = profile.clone();
-        let profile_sha256 = profile_sha256.clone();
+        let open = Arc::clone(&open);
         let resources = resources.clone();
         Box::pin(async move {
             let mut permit = resources
                 .try_acquire_work(key.len())
                 .context("UCA locator authority is busy; retry on a healthy directory")?;
             tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut authority = InstalledUcaAuthority::open(&profile, &profile_sha256)?;
+                let mut authority = open()?;
                 ensure!(
                     authority.permits_uca_directory_device(
                         (chain, genesis, protocol),
