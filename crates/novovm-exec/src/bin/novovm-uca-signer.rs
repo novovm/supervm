@@ -85,6 +85,7 @@ mod signer {
     struct DeviceReview {
         intent: ApplicationGrantIntentV1,
         device_public_key: Vec<u8>,
+        asas_service_hex: Option<String>,
     }
 
     const DOMAIN: &[u8] = b"NOVOVM/Acode/UCA/backup/v1\0";
@@ -390,17 +391,40 @@ mod signer {
                     && review.device_public_key != public,
                 "a separate ML-DSA-65 device key is required"
             );
+            let mut expected = ApplicationGrantSelectorV1::novonet_self_device(
+                request.chain_id,
+                request.genesis,
+                intent.selector.identity.clone(),
+                &review.device_public_key,
+            );
+            if let Some(service_hex) = review.asas_service_hex {
+                let service = enrollment_key(&service_hex)?;
+                ensure!(
+                    service.len() == PUBLIC_BYTES
+                        && service != public
+                        && service != review.device_public_key
+                        && service.iter().any(|&b| b != 0)
+                        && review.device_public_key.iter().any(|&b| b != 0)
+                        && intent.expected_revision == 0
+                        && matches!(intent.action, ApplicationGrantActionV1::Authorize {
+                            expires_at_height: 0, not_before_height
+                        } if not_before_height == intent.valid_from_height),
+                    "invalid initial ASAS binding"
+                );
+                let key_ref = |key: &[u8]| -> Result<[u8; 32]> {
+                    derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, key)
+                        .try_into()
+                        .map_err(|_| anyhow!("bad ASAS key reference"))
+                };
+                expected.application = novovm_protocol::asas_login::application_id();
+                expected.service = key_ref(&service)?;
+                expected.device = key_ref(&review.device_public_key)?;
+            }
             ensure!(
                 intent.selector.identity.as_str() == identity
                     && fingerprint == intent.issuer_key_ref
                     && matches!(intent.action, ApplicationGrantActionV1::Authorize { .. })
-                    && intent.selector
-                        == ApplicationGrantSelectorV1::novonet_self_device(
-                            request.chain_id,
-                            request.genesis,
-                            intent.selector.identity.clone(),
-                            &review.device_public_key,
-                        ),
+                    && intent.selector == expected,
                 "wrong owner, action, or NOVONET device scope"
             );
             let message = intent.signing_bytes()?;
