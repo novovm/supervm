@@ -5,8 +5,31 @@ use std::{env, path::Path};
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // Installed non-voting client. The release builder pins the platform
+    // profile (including its AOEM artifact), never a runtime environment value.
+    // Do not fall back to a working-directory profile or another chain.
+    #[cfg(feature = "iroh-transport")]
+    if args.is_empty() {
+        let pin = option_env!("NOVOVM_INSTALLED_DISCOVERY_SHA256")
+            .context("missing build-time NOV discovery profile digest")?;
+        ensure!(
+            pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid build-time NOV discovery profile digest"
+        );
+        let executable = env::current_exe()?;
+        let profile = executable
+            .parent()
+            .context("installed client directory missing")?
+            .join("config/discovery/installed-discovery.json");
+        return novovm_node::native_pipeline::service::network::follow_installed_state(
+            &profile,
+            Some(pin),
+        );
+    }
     const USAGE: &str = "usage: novovm-native-client <client-config.json> status | origin-material <identity> <height|auto> | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | submit-installed-registration <profile-sha256> <signed.nuir> | installed-registration-status <profile-sha256> <signed.nuir> | sync-chain | sync-state | follow-registration <profile-sha256> [height signed-request | --origin identity] | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | export-uca-origin-claim <profile-sha256> <owner-input.json> <input-sha256> <material.json> <output.json> [--genesis-manifest <version> <manifest.json>] | prove-uca-origin or verify-uca-origin <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | uca-proof-peer-identity <profile-sha256> | uca-network-device-selector <profile-sha256> <uca-identity> | run-uca-proof-worker or dispatch-uca-proofs or probe-uca-proof-workers <profile-sha256> <work-config.json> <config-sha256> | publish-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | fetch-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-sha256> <output> | prove-uca-origin-mapping or verify-uca-origin-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        #[cfg(feature = "iroh-transport")]
+        println!("       novovm-native-client (follow the installed NOV network)");
         println!("{USAGE}\n       novovm-native-client <installed-discovery-profile.json> verify-installed-registration <profile-sha256> <height> <signed.nuir>");
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         #[cfg(feature = "iroh-transport")]
