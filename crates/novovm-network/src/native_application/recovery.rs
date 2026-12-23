@@ -162,6 +162,20 @@ impl FlightProgress {
     }
 }
 
+/// Only for the initial pinned handshake, before there is an active session.
+/// The endpoint has already rejected these non-handshake datagrams. They
+/// cannot authenticate anything, reset the flight guard or veto a verified
+/// fallback. Every other rejection (including an unclassified one) is fatal
+/// if this handshake fails. Preserve all original counters for diagnostics.
+fn handshake_input(report: &NativeLinkPoll) -> (bool, bool) {
+    use crate::novorudp::diagnostics::NativeRejectReasonV1 as Reason;
+    let reasons = &report.rejection_reasons;
+    let ignored = reasons.counts[Reason::UnknownSource as usize]
+        .saturating_add(reasons.counts[Reason::NoSession as usize]);
+    let rejected = report.rejected as u64 != ignored || reasons.total() != ignored;
+    (rejected, report.received_datagrams as u64 > ignored)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_pinned(
     socket: UdpSocket,
@@ -222,14 +236,11 @@ pub async fn connect_pinned(
                 let report = link
                     .poll(wall_ms()?, Instant::now(), 64)
                     .map_err(native_io_error)?;
-                // A stable UDP port can receive a retired session's delayed
-                // ciphertext or Finished. The endpoint has already discarded
-                // these. Keep the SAME flight alive for a valid pinned response.
-                // A failed attempt with any rejection may never downgrade.
                 observe(&report,first_offer.elapsed());
-                rejected |= report.rejected != 0;
+                let (denied, fresh) = handshake_input(&report);
+                rejected |= denied;
                 if !rejected && recovery.as_ref().is_some_and(|f| f.private_path) &&
-                    progress.stalled(Instant::now(), report.received_datagrams > 0) &&
+                    progress.stalled(Instant::now(), fresh) &&
                     challenged && link.session_id(0).is_none() && !io_failed && report.receive_errors==0 && report.handshake_send_failures==0 {
                     stalled=true;
                     return Err(anyhow::Error::new(NativePathUnavailable));
@@ -375,6 +386,36 @@ mod tests {
         b.authenticated();
         assert_eq!(b.transport_failed(), Duration::from_secs(2));
     }
+    #[test]
+    fn retired_datagrams_never_veto_fallback_or_count_as_handshake_progress() {
+        use crate::novorudp::diagnostics::NativeRejectReasonV1 as Reason;
+        let mut poll = NativeLinkPoll::default();
+        for reason in [Reason::NoSession, Reason::UnknownSource] {
+            poll.rejection_reasons.record(reason);
+            poll.rejected += 1;
+            poll.received_datagrams += 1;
+            assert_eq!(handshake_input(&poll), (false, false));
+        }
+        poll.received_datagrams += 1;
+        assert_eq!(handshake_input(&poll), (false, true));
+        poll.rejected += 1;
+        assert!(handshake_input(&poll).0);
+        for denial in [
+            Reason::Handshake,
+            Reason::SecureAuthentication,
+            Reason::SecureReplay,
+            Reason::SecureRoute,
+            Reason::WireOrFrame,
+            Reason::StreamDenied,
+            Reason::WireBudget,
+        ] {
+            let old = poll.rejection_reasons;
+            poll.rejection_reasons.record(denial);
+            assert!(handshake_input(&poll).0);
+            poll.rejection_reasons = old;
+        }
+    }
+
     #[test]
     fn challenged_stall_counts_its_actual_guard_without_relaxing_silent_backoff() {
         let start = Instant::now();
