@@ -241,6 +241,8 @@ impl Profile {
                     == self.native_query_peers.len(),
             "invalid installed native query routes"
         );
+        // Reject a substituted trust profile before discovery can contact a peer.
+        self.verification_domain()?;
         self.carrier_config()?;
         Ok(())
     }
@@ -267,12 +269,29 @@ impl Profile {
             validators.hash() == pins.validator_set_hash,
             "installed validator set commitment differs"
         );
-        ValidatorTransportBindings::new(
+        let bindings = ValidatorTransportBindings::new(
             &validators,
             pins.validators
                 .iter()
                 .map(|v| (v.public_key.clone(), v.transport_public_key.clone())),
         )?;
+        ensure!(
+            novovm_protocol::nov_network::matches_genesis(
+                self.chain_id,
+                self.genesis,
+                self.protocol,
+                validators.hash(),
+                bindings.canonical_commitment()
+            ),
+            "client configuration does not match the NOV public genesis"
+        );
+        ensure!(
+            pins.trusted_parent
+                == crate::native_pipeline::service::native_genesis_parent(
+                    novovm_protocol::nov_network::INITIAL_ROOT
+                ),
+            "installed parent is not the NOV public genesis"
+        );
         if let Some(minimum) = pins.minimum_finalized_checkpoint {
             minimum.validate(pins.trusted_parent)?;
         }

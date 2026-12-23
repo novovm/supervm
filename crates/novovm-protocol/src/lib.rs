@@ -17,6 +17,7 @@ pub mod native_nonce;
 pub mod native_parent_nonce;
 pub mod native_query;
 pub mod native_treasury;
+pub mod nov_network;
 pub mod private_nov;
 pub mod private_nov_b2;
 pub mod private_nov_k13;

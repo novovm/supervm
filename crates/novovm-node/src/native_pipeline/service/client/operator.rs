@@ -151,12 +151,22 @@ impl ClientConfig {
                 .map(|v| Validator::new(&v.public_key, v.weight))
                 .collect::<Result<Vec<_>>>()?,
         )?;
-        ValidatorTransportBindings::new(
+        let bindings = ValidatorTransportBindings::new(
             &validators,
             self.validators
                 .iter()
                 .map(|v| (v.public_key.clone(), v.transport_public_key.clone())),
         )?;
+        ensure!(
+            novovm_protocol::nov_network::matches_genesis(
+                self.chain_id,
+                self.genesis,
+                self.protocol,
+                validators.hash(),
+                bindings.canonical_commitment()
+            ),
+            "client configuration does not match the NOV public genesis"
+        );
         Ok(MessageDomain {
             chain_id: self.chain_id,
             genesis: self.genesis,

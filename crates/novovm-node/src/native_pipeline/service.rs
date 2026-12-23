@@ -344,6 +344,23 @@ fn prepare_startup(config: &ResidentConfig) -> Result<StartupPreparation> {
         "node startup requires protected purpose custody; raw keys are retired"
     );
     let bindings = config.genesis.transport_bindings(&metadata)?;
+    use novovm_protocol::nov_network;
+    let genesis = &config.genesis;
+    ensure!(
+        nov_network::matches_genesis(
+            genesis.chain_id,
+            genesis.genesis_config_commitment,
+            genesis.protocol_commitment,
+            metadata.hash(),
+            bindings.canonical_commitment()
+        ) && config
+            .uca_initialization
+            .as_ref()
+            .is_some_and(|init| init.version == 4
+                && init.expected_initial_root == nov_network::INITIAL_ROOT
+                && init.expected_final_commitment == nov_network::FINAL_COMMITMENT),
+        "node configuration does not match the NOV public genesis"
+    );
     let transport = purpose_keys::read_mldsa_material(
         &config.transport_key_file,
         PurposeV1::Transport,
@@ -385,6 +402,10 @@ fn prepare_startup(config: &ResidentConfig) -> Result<StartupPreparation> {
     } else {
         reference_initial.expect("reference initial state prepared with validator metadata")
     };
+    ensure!(
+        initial.root() == nov_network::INITIAL_ROOT,
+        "wrong NOV initial state root"
+    );
     Ok(StartupPreparation {
         validators,
         initial,
