@@ -540,8 +540,7 @@ pub(crate) fn read_enrollment_reward_at(
 // Compile the reward's keys and bytes with the same source transcript
 // as plan_with_binding. This function cannot authorize a write. The caller
 // must require the authenticated supply prefix, fresh keys, and verified proof pair.
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
-pub(crate) fn qualified_reward_effects(
+pub(crate) fn reward_effects(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,

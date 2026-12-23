@@ -40,6 +40,7 @@ pub struct ReceivingRecord {
 }
 
 pub(crate) struct PaidEnrollment {
+    verified_deliveries: Option<Box<[[u128; 13]; 2]>>,
     receiving_public_key: Vec<u8>,
     pub(super) treasury: AccountId,
     pub(super) binding: EnrollmentAccountIntent,
@@ -126,6 +127,7 @@ impl PaidEnrollment {
         )?;
         let verified = verified_signatures(owner, &signed, first, binding)?;
         Ok(Self {
+            verified_deliveries: None,
             sponsor: verified.sponsor(),
             receiving_public_key: signed.receiving_public_key,
             treasury: signed.treasury_account,
@@ -400,5 +402,4 @@ impl PaidEnrollment {
 }
 
 mod reward_capture;
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
 pub(crate) use reward_capture::{reward_access, reward_writes};

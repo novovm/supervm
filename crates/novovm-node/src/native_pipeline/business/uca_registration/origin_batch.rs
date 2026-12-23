@@ -225,40 +225,20 @@ impl OriginPlan {
                         )?);
                     }
                     if let Some(packet) = &packet {
-                        let verified = PaidEnrollment::verify(owner, signed, &proof, binding)?;
+                        ensure!(
+                            supports_phone_recovery(&context) && raws.len() == 1,
+                            "reward requires one B2 enrollment"
+                        );
+                        let mut verified = PaidEnrollment::verify(owner, signed, &proof, binding)?;
                         verified.check_reward_signatures(owner, packet)?;
-                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
-                        {
-                            let verifier = aoem_bindings::genesis_pair::Qualification::load()?;
-                            ensure!(
-                                verifier.verify_reward(
-                                    packet.frame[..647].try_into()?,
-                                    packet.claims[1].authorization_epoch,
-                                    packet.frame[683..].try_into()?
-                                )?,
-                                "invalid NVRWD001 reward binding"
-                            );
-                            println!(
-                                "H{} Prepare verified NVRWD001 binding and both signatures",
-                                context.height
-                            );
-                        }
-                        #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
-                        anyhow::bail!("no active public reward proof suite");
-                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
-                        {
-                            ensure!(
-                                raws.len() == 1,
-                                "reward requires a single atomic registration"
-                            );
-                            access.extend(paid_enrollment::reward_access(packet)?);
-                            access.extend(paid_enrollment::reward_writes(
-                                packet,
-                                &verified.binding,
-                                proof.intent_digest(),
-                            )?);
-                            Some(verified)
-                        }
+                        verified.prepare_reward_proofs(owner, packet, context.height)?;
+                        access.extend(paid_enrollment::reward_access(packet)?);
+                        access.extend(paid_enrollment::reward_writes(
+                            packet,
+                            &verified.binding,
+                            proof.intent_digest(),
+                        )?);
+                        Some(verified)
                     } else {
                         if paid {
                             access.extend(paid_enrollment::declarations(
@@ -721,28 +701,13 @@ impl OriginInput {
                                 && instances[0][9..11] != instances[1][9..11],
                             "inconsistent recovery domains or duplicate reward commitment"
                         );
-                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
-                        {
-                            let proofs = packet
-                                .recovery_proofs
-                                .context("missing reward recovery proofs")?;
-                            let verifier =
-                                aoem_bindings::genesis_pair::RecoveryQualification::load()?;
-                            for (public, proof) in instances.iter().zip(proofs) {
-                                ensure!(verifier.verify(public, proof)?, "invalid recovery proof");
-                            }
-                            println!(
-                                "Reward execute verified both HPKE proofs against authenticated supply"
-                            );
-                            changes.extend(payment.stage_qualified_reward(
-                                &packet,
-                                proof.intent_digest(),
-                                *request_hash,
-                                |key| Ok(self.input.read(key)?.map(|v| v.to_vec())),
-                            )?);
-                        }
-                        #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
-                        anyhow::bail!("reward write plan not authorized");
+                        changes.extend(payment.stage_reward(
+                            instances,
+                            &packet,
+                            proof.intent_digest(),
+                            *request_hash,
+                            |key| Ok(self.input.read(key)?.map(|v| v.to_vec())),
+                        )?);
                     }
                     changes.extend(stage_new_identity(
                         intent,

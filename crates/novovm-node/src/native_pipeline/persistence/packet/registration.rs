@@ -144,25 +144,29 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             }
             if let Some((payment, binding)) = payment.filter(|_| paid) {
                 if reward_packet::is_packet(&raw) {
-                    #[cfg(all(test, feature = "genesis-pair-qualification"))]
-                    {
-                        let packet = reward_packet::decode(&raw)?;
-                        expected.extend(business::paid_enrollment::reward_access(&packet)?);
-                        expected.extend(business::paid_enrollment::reward_writes(
-                            &packet,
-                            &binding,
-                            Sha256::digest(&transcript).into(),
-                        )?);
-                        expected.push(crate::native_pipeline::state::frontier::DeclaredAccess {
-                            key:
-                                novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
-                                    .to_vec(),
-                            may_put: false,
-                            may_delete: false,
-                        });
-                    }
-                    #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
-                    anyhow::bail!("inactive reward archive suite");
+                    ensure!(
+                        business::supports_phone_recovery(context)
+                            && plan.transaction_count() == 1
+                            && payment.sponsor.is_none(),
+                        "invalid reward archive profile"
+                    );
+                    let packet = reward_packet::decode(&raw)?;
+                    ensure!(
+                        packet.recovery_proofs.is_some(),
+                        "missing archived reward proofs"
+                    );
+                    expected.extend(business::paid_enrollment::reward_access(&packet)?);
+                    expected.extend(business::paid_enrollment::reward_writes(
+                        &packet,
+                        &binding,
+                        Sha256::digest(&transcript).into(),
+                    )?);
+                    expected.push(crate::native_pipeline::state::frontier::DeclaredAccess {
+                        key: novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
+                            .to_vec(),
+                        may_put: false,
+                        may_delete: false,
+                    });
                 } else {
                     expected.extend(business::paid_enrollment::declarations(
                         context, &payment, &binding, origin,

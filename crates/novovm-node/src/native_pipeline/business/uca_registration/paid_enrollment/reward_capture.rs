@@ -74,9 +74,6 @@ impl PaidEnrollment {
                 && c.prior_count == 0,
             "first reward differs from reviewed enrollment or H1"
         );
-        let proofs = packet
-            .recovery_proofs
-            .context("missing first reward recovery proofs")?;
         let signed = SignedEconomicEnrollmentV1::decode(reviewed_request)?;
         ensure!(
             signed.founder_asset_account.is_none() && signed.sponsor.is_none(),
@@ -94,6 +91,36 @@ impl PaidEnrollment {
                 && instances[0][9..11] != instances[1][9..11],
             "inconsistent recovery domains or duplicate reward commitment"
         );
+        Self::verify_reward_proofs(owner, &packet, &instances)
+    }
+
+    // Preparation proves the candidate only. Execute must independently derive
+    // identical statements from the captured parent before any state effect.
+    pub(in crate::native_pipeline::business::uca_registration) fn prepare_reward_proofs(
+        &mut self,
+        owner: &AoemExecFacade,
+        packet: &Packet<'_>,
+        height: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.sponsor.is_none(),
+            "sponsor cannot claim an enrollment reward"
+        );
+        let prefix = height.checked_sub(2).context("reward before H2")?;
+        let instances = packet.recovery_instances(prefix)?;
+        Self::verify_reward_proofs(owner, packet, &instances)?;
+        self.verified_deliveries = Some(Box::new(instances));
+        Ok(())
+    }
+
+    fn verify_reward_proofs(
+        owner: &AoemExecFacade,
+        packet: &Packet<'_>,
+        instances: &[[u128; 13]; 2],
+    ) -> Result<()> {
+        let proofs = packet
+            .recovery_proofs
+            .context("missing reward recovery proofs")?;
         let mut session = novovm_exec::nov_payment_proof::NovRewardSession::new(owner)?;
         session.verify_pair(
             packet.frame[..647].try_into()?,
@@ -156,16 +183,13 @@ impl PaidEnrollment {
     }
 }
 
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
 pub(crate) fn reward_writes(
     packet: &Packet<'_>,
     binding: &EnrollmentAccountIntent,
     request: NodeHash,
 ) -> Result<Vec<DeclaredAccess>> {
     let mut access = credential_access(binding, packet.context.position, true)?;
-    for change in
-        private_economy::qualified_reward_effects(packet, request, binding.receiving_key_ref)?
-    {
+    for change in private_economy::reward_effects(packet, request, binding.receiving_key_ref)? {
         let StateChange::Put { key, .. } = change else {
             anyhow::bail!("unexpected reward deletion")
         };
@@ -178,15 +202,19 @@ pub(crate) fn reward_writes(
     Ok(access)
 }
 
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
 impl PaidEnrollment {
-    pub(in crate::native_pipeline::business::uca_registration) fn stage_qualified_reward(
+    pub(in crate::native_pipeline::business::uca_registration) fn stage_reward(
         &self,
+        instances: [[u128; 13]; 2],
         packet: &Packet<'_>,
         request: NodeHash,
         hash: NodeHash,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<Vec<StateChange>> {
+        ensure!(
+            self.verified_deliveries.as_deref() == Some(&instances),
+            "reward proofs differ from authenticated parent"
+        );
         let pin = packet.economic_pin;
         // verified_supply checks cumulative issuance and fees against the
         // protocol schedule. This isolated sequence excludes contributions.
@@ -196,11 +224,8 @@ impl PaidEnrollment {
             "reward requires the authenticated enrollment prefix without contributions"
         );
         let supply = private_economy::supply_keys(pin)?[0].clone();
-        let mut writes = private_economy::qualified_reward_effects(
-            packet,
-            request,
-            self.binding.receiving_key_ref,
-        )?;
+        let mut writes =
+            private_economy::reward_effects(packet, request, self.binding.receiving_key_ref)?;
         writes.extend(self.credential_changes(packet.context.position, hash)?);
         for change in &writes {
             let StateChange::Put { key, .. } = change else {
