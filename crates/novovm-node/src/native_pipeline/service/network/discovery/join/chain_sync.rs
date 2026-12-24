@@ -916,6 +916,16 @@ fn verify_cached_header(
     path: &Path,
     minimum: Option<MinimumFinalizedCheckpoint>,
 ) -> Result<ParentPoint> {
+    Ok(certify_cached_header(verifier, parent, height, path, minimum)?.point())
+}
+
+fn certify_cached_header(
+    verifier: &FinalityVerifier,
+    parent: ParentPoint,
+    height: u64,
+    path: &Path,
+    minimum: Option<MinimumFinalizedCheckpoint>,
+) -> Result<finalized_header::VerifiedHeader> {
     ensure!(
         parent.height.checked_add(1) == Some(height),
         "header checkpoint has a height gap"
@@ -924,14 +934,13 @@ fn verify_cached_header(
     fs::File::open(path)?
         .take((finalized_header::MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    let point = verifier
+    let verified = verifier
         .verify_header(&bytes, &parent)
-        .with_context(|| format!("verifying stored header at height {height}"))?
-        .point();
+        .with_context(|| format!("verifying stored header at height {height}"))?;
     if let Some(minimum) = minimum {
-        minimum.check(point)?;
+        minimum.check(verified.point())?;
     }
-    Ok(point)
+    Ok(verified)
 }
 
 fn store_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {

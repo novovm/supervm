@@ -430,11 +430,26 @@ fn review_activation_subject(
     })
 }
 
-fn is_original_b2(ctx: &BatchContext) -> bool {
+// Fold only contiguous quorum-verified headers. A payment cannot establish activation.
+#[cfg(any(feature = "iroh-transport", test))]
+pub(crate) fn certified_deferred_capability(previous: bool, ctx: &BatchContext) -> bool {
+    uca_registration::supports_deferred_enrollment(ctx)
+        || (previous
+            && is_b2_domain(ctx)
+            && ctx.height > 3
+            && ctx.semantic_version == ECONOMIC_PAYMENT_VERSION
+            && ctx.business_program == payment_program_id()
+            && ctx.receipt_codec == payment_receipt_codec())
+}
+
+fn is_b2_domain(ctx: &BatchContext) -> bool {
     use novovm_protocol::nov_network;
     ctx.chain_id == nov_network::CHAIN_ID
         && ctx.genesis_config_commitment == nov_network::GENESIS
         && ctx.protocol_commitment == nov_network::PROTOCOL
+}
+fn is_original_b2(ctx: &BatchContext) -> bool {
+    is_b2_domain(ctx)
         && ctx.semantic_version == uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION
         && uca_registration::supports_phone_recovery(ctx)
 }
@@ -951,6 +966,32 @@ mod tests {
             }
         ));
         assert!(!schedule.matches(&original, boundary, parent));
+        let active = certified_deferred_capability(false, &next);
+        assert!(active);
+        assert!(!certified_deferred_capability(active, &original));
+        let payment_head = BatchContext {
+            height: 6,
+            semantic_version: ECONOMIC_PAYMENT_VERSION,
+            business_program: payment_program_id(),
+            receipt_codec: payment_receipt_codec(),
+            ..original
+        };
+        assert!(!certified_deferred_capability(false, &payment_head));
+        assert!(certified_deferred_capability(active, &payment_head));
+        assert!(!certified_deferred_capability(
+            active,
+            &BatchContext {
+                chain_id: 7,
+                ..payment_head
+            }
+        ));
+        assert!(!certified_deferred_capability(
+            active,
+            &BatchContext {
+                receipt_codec: original.receipt_codec,
+                ..payment_head
+            }
+        ));
         let pay = BatchContext {
             semantic_version: ECONOMIC_PAYMENT_VERSION,
             ..original

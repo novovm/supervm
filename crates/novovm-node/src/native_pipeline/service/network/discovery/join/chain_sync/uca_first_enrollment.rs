@@ -843,7 +843,7 @@ impl InstalledUcaAuthority {
             }
             true
         } else {
-            latest.deferred_enrollment
+            latest.deferred_capable
         };
         self.confirm_fresh_head(latest, policy, &header)?;
         Ok(supported)

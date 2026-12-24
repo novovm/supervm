@@ -65,7 +65,7 @@ impl InstalledUcaAuthority {
         use novovm_relay::purpose_keys::{generate_mldsa, load_mldsa, PurposeKeyMaterialV3};
         let (head, _) = self.current_economic_state()?;
         ensure!(
-            head.first_enrollment && head.point.height > 0,
+            (head.first_enrollment || head.deferred_capable) && head.point.height > 0,
             "activation pending"
         );
         let signer = self
@@ -149,7 +149,7 @@ impl InstalledUcaAuthority {
     ) -> Result<NativeNodeEnrollment> {
         let (head, nodes) = self.current_economic_state()?;
         ensure!(
-            head.first_enrollment,
+            head.first_enrollment || head.deferred_capable,
             "ordinary enrollment is awaiting certified activation"
         );
         let next = head

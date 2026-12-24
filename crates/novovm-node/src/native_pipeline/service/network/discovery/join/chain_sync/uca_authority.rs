@@ -1,8 +1,8 @@
 //! Produce and independently verify a portable UCA authority receipt.
 use super::{
-    cached_header_paths, checkpoint_root, checkpoint_root_in, installed_state_base,
-    minimum_checkpoint, profile_base, read_installed_profile, validate_parent,
-    verify_cached_header, wall_ms, FinalityVerifier, ParentPoint,
+    cached_header_paths, certify_cached_header, checkpoint_root, checkpoint_root_in,
+    installed_state_base, minimum_checkpoint, profile_base, read_installed_profile,
+    validate_parent, verify_cached_header, wall_ms, FinalityVerifier, ParentPoint,
 };
 use crate::native_pipeline::{
     consensus::statement::finalized_header,
@@ -100,6 +100,7 @@ struct AcceptedHead {
     first_enrollment: bool,
     enrollment_rules: novovm_consensus::round_bft::wire::activation::BusinessRules,
     deferred_enrollment: bool,
+    deferred_capable: bool,
     transaction_count: u64,
 }
 
@@ -255,8 +256,13 @@ impl InstalledUcaAuthority {
             "UCA proof height precedes the locally known finalized head"
         );
         let mut parent = self.anchor;
+        use crate::native_pipeline::consensus::business_activation::certified_deferred_capability;
+        let mut capability = false;
         for (&number, path) in history.range(..height) {
-            parent = verify_cached_header(&self.verifier, parent, number, path, self.minimum)?;
+            let verified =
+                certify_cached_header(&self.verifier, parent, number, path, self.minimum)?;
+            capability = certified_deferred_capability(capability, verified.execution_context());
+            parent = verified.point();
             ensure!(
                 self.last_accepted
                     .is_none_or(|last| last.point.height != number || last.point == parent),
@@ -273,6 +279,7 @@ impl InstalledUcaAuthority {
                 last.point
             };
             if prior.height > parent.height {
+                capability = false;
                 parent = prior;
             } else if prior.height == parent.height {
                 ensure!(
@@ -309,6 +316,7 @@ impl InstalledUcaAuthority {
         }
         let accepted = AcceptedHead {
             enrollment_rules: crate::native_pipeline::consensus::business_activation::rules(certified.execution_context()),
+            deferred_capable: certified_deferred_capability(capability, certified.execution_context()),
             deferred_enrollment: crate::native_pipeline::business::uca_registration::supports_deferred_enrollment(certified.execution_context()),
             parent,
             point,
