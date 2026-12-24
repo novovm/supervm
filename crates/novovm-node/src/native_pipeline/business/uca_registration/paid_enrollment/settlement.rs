@@ -28,6 +28,7 @@ pub(crate) fn reserved_rank(
     );
     let bytes = read(&ticket(position))?
         .ok_or_else(|| anyhow::anyhow!("no finalized reward reservation"))?;
+    ensure!(bytes.len() != 32, "reward already settled");
     let fields: (u64, NodeHash, NodeHash, NodeHash) = postcard::from_bytes(&bytes)?;
     ensure!(
         postcard::to_allocvec(&fields)? == bytes
