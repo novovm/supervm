@@ -219,15 +219,24 @@ async fn exercise(
     let old = serde_json::to_value(&proof)?;
     let compact = json!({"signature64":STANDARD.encode(&proof.signature)});
     assert!(serde_json::to_vec(&compact)?.len() < serde_json::to_vec(&old)?.len());
-    assert!(gate.request(&peer, "login_complete", &compact).await?.is_some());
-    assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
+    assert!(gate
+        .request(&peer, "login_complete", &compact)
+        .await?
+        .is_some());
+    assert!(gate
+        .request(&peer, "login_complete", &compact)
+        .await
+        .is_err());
     assert_eq!(gate.status(&peer)["uca_number"].as_str(), number);
     // The login here was on UDP. Its public bytes cannot stand in for a
     // distinct live carrier subscription, even with an exact device ref.
     let mut by_ref = json!({"identity":"uca:owner","uca_number":number,
         "carrierDevice":key_ref(b.public_key())?});
     assert!(gate.request(&peer, "login_begin", &by_ref).await.is_err());
-    assert!(gate.request(&new_peer, "login_begin", &by_ref).await.is_err());
+    assert!(gate
+        .request(&new_peer, "login_begin", &by_ref)
+        .await
+        .is_err());
     by_ref["public_key"] = STANDARD.encode(b.public_key()).into();
     assert!(gate.request(&peer, "login_begin", &by_ref).await.is_err());
     assert!(gate.request(&peer, "events", &Value::Null).await?.is_none());
@@ -268,7 +277,10 @@ async fn exercise(
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
     let fresh = begin(&mut gate, &peer, &b, number).await?;
     assert_ne!(fresh.challenge.nonce, proof.challenge.nonce);
-    assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
+    assert!(gate
+        .request(&peer, "login_complete", &compact)
+        .await
+        .is_err());
     assert!(gate
         .request(&peer, "login_complete", &serde_json::to_value(fresh)?)
         .await

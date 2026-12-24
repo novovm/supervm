@@ -16,10 +16,17 @@ pub fn bind_after_restart<T>(
     previous_local_port: Option<u16>,
     mut open: impl FnMut(SocketAddr) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if let Some(port) = previous_local_port.filter(|p| *p >= 1024 && bind.is_ipv4() && bind.port() == 0) {
+    if let Some(port) =
+        previous_local_port.filter(|p| *p >= 1024 && bind.is_ipv4() && bind.port() == 0)
+    {
         match open(SocketAddr::new(bind.ip(), port)) {
-            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|
-                matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)) => {}
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    )
+                }) => {}
             result => return result,
         }
     }
@@ -96,7 +103,11 @@ struct State {
 }
 /// One handle per UDP owner. Only its receiver can populate a mapping.
 #[derive(Default, Clone)]
-pub struct Mapping(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>);
+pub struct Mapping(
+    Arc<Mutex<State>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<tokio::sync::Notify>,
+);
 impl Mapping {
     /// One bounded refresh on the listener's original socket. Only a new
     /// response can satisfy this request, never the previous cached address.
@@ -117,8 +128,11 @@ impl Mapping {
         let start = Instant::now();
         {
             let mut state = self.0.lock().ok()?;
-            if [state.last, state.fresh_request].into_iter().flatten()
-                .any(|at| start.saturating_duration_since(at) < Duration::from_secs(2)) {
+            if [state.last, state.fresh_request]
+                .into_iter()
+                .flatten()
+                .any(|at| start.saturating_duration_since(at) < Duration::from_secs(2))
+            {
                 return None;
             }
             state.fresh_request = Some(start);
@@ -369,7 +383,8 @@ impl Bindings {
         // only the exact outstanding transaction, once, without ever
         // updating the chosen mapping, lease, or authentication state.
         if !self.late.is_empty() {
-            self.late.retain(|(_, _, sent)| now.saturating_duration_since(*sent) < LIFE);
+            self.late
+                .retain(|(_, _, sent)| now.saturating_duration_since(*sent) < LIFE);
             if let Some(i) = self.late.iter().position(|(source, request, _)| {
                 src == *source && mapped(bytes, request).is_some_and(|a| a.is_ipv4() == self.ipv4)
             }) {
@@ -393,8 +408,12 @@ impl Bindings {
                 self.handle.2.notify_waiters();
             }
         }
-        self.late = self.flights.iter().filter(|f| f.index != index)
-            .filter_map(|f| Some((f.sent?, f.wire, f.start))).collect();
+        self.late = self
+            .flights
+            .iter()
+            .filter(|f| f.index != index)
+            .filter_map(|f| Some((f.sent?, f.wire, f.start)))
+            .collect();
         self.flights.clear();
         self.active = false;
         true
@@ -431,10 +450,13 @@ pub async fn refresh_paired_path(
     control.try_send((own, at, tx)).ok()?;
     let ttl = Duration::from_secs(15);
     let addr = tokio::time::timeout(ttl, rx).await.ok()?.ok()??;
-    (at.elapsed() < ttl && addr.is_ipv4() && addr.ip() != own.ip()
-        && addr.port() >= 1024 && public(addr)).then_some((addr, at, handoff))
+    (at.elapsed() < ttl
+        && addr.is_ipv4()
+        && addr.ip() != own.ip()
+        && addr.port() >= 1024
+        && public(addr))
+    .then_some((addr, at, handoff))
 }
-
 
 /// Opaque remainder of a single binding race. No further requests are scheduled.
 pub struct Handoff(pub(crate) SocketAddr, pub(crate) Bindings);
@@ -442,10 +464,14 @@ pub struct Handoff(pub(crate) SocketAddr, pub(crate) Bindings);
 /// Sole reader before the socket passes to NativeEndpoint. No additional
 /// port, listener, polling timer or registration. Drop cancels the race.
 pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr> {
-    before_handshake_with_handoff(socket).await.map(|(addr, _)| addr)
+    before_handshake_with_handoff(socket)
+        .await
+        .map(|(addr, _)| addr)
 }
 
-pub async fn before_handshake_with_handoff(socket: &std::net::UdpSocket) -> Option<(SocketAddr, Handoff)> {
+pub async fn before_handshake_with_handoff(
+    socket: &std::net::UdpSocket,
+) -> Option<(SocketAddr, Handoff)> {
     let local = socket.local_addr().ok()?;
     let ipv4 = local.is_ipv4();
     socket.set_nonblocking(true).ok()?;
@@ -494,7 +520,9 @@ mod tests {
     async fn replacement_rejects_retired_socket_before_sending() {
         let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        assert!(replace_paired_path(&old, || old.try_clone(), &tx).await.is_none());
+        assert!(replace_paired_path(&old, || old.try_clone(), &tx)
+            .await
+            .is_none());
         assert!(rx.try_recv().is_err());
         assert!(std::net::UdpSocket::bind(old.local_addr().unwrap()).is_err());
     }

@@ -180,14 +180,25 @@ pub fn verified_carrier_invitation_v1(
     now: u64,
     verifier: &dyn TransportVerifier,
 ) -> Result<PeerSignedRelayRecordV1> {
-    ensure!(bytes.len() <= MAX_SERVICE_LEASE_BYTES, "oversized invitation");
+    ensure!(
+        bytes.len() <= MAX_SERVICE_LEASE_BYTES,
+        "oversized invitation"
+    );
     let record: PeerSignedRelayRecordV1 = serde_json::from_slice(bytes)?;
-    ensure!(record.relay_public_key == pin, "different invitation signer");
+    ensure!(
+        record.relay_public_key == pin,
+        "different invitation signer"
+    );
     let endpoints = verify_service_record(&record, now, MAX_BOOTSTRAP_LEASE_MS, verifier)?;
-    let route = endpoints.native_carrier_v8.context("missing carrier capability")?;
+    let route = endpoints
+        .native_carrier_v8
+        .context("missing carrier capability")?;
     let relays = &route.iroh.address.relays;
     ensure!(
-        !relays.is_empty() && relays.iter().all(|r| crate::iroh_transport::approved_read_relay(approved, r)),
+        !relays.is_empty()
+            && relays
+                .iter()
+                .all(|r| crate::iroh_transport::approved_read_relay(approved, r)),
         "unapproved invitation relay"
     );
     Ok(record)
@@ -694,7 +705,6 @@ pub use crate::product_service_file::{
 #[path = "product_service_host.rs"]
 mod host;
 pub(crate) use host::accept_mailbox_multiplex_lane;
-pub(crate) use host::{dispatch_self_owned_node_frame, request_paired_offer, PAIRED_COMPACT, PAIRED_V8};
 pub use host::{
     accept_service_offer_with_activation_v2, request_mailbox_continuous_v4,
     request_mailbox_continuous_v6, request_mailbox_multiplex_lane_v5,
@@ -703,6 +713,9 @@ pub use host::{
     serve_self_owned_node_selected_v4, serve_self_owned_node_selected_v7,
     serve_self_owned_node_selected_v8, serve_service_offer_selected_v2, serve_service_offer_v2,
     ServiceLeaseHostV1, ServiceLeaseOfferV2, ServiceOfferStepV2,
+};
+pub(crate) use host::{
+    dispatch_self_owned_node_frame, request_paired_offer, PAIRED_COMPACT, PAIRED_V8,
 };
 pub use host::{
     request_mailbox_offer_v1, request_mailbox_offer_v2, request_mailbox_offer_v3,

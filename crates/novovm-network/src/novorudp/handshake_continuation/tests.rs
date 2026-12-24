@@ -388,7 +388,10 @@ fn completed_cookie_tail_cannot_block_new_flight_or_repeat_verification() -> Res
     }
     assert!(receiver.pending.is_empty());
     let later = now + Duration::from_millis(500);
-    assert!(matches!(receiver.receive(source, &init, later)?, Received::Pending));
+    assert!(matches!(
+        receiver.receive(source, &init, later)?,
+        Received::Pending
+    ));
     assert_eq!(receiver.completed.len(), 1);
     for part in &flight {
         assert!(matches!(
@@ -438,9 +441,14 @@ fn overlapping_challenges_reassemble_without_renewing_the_flight() -> Result<()>
         }
     }
     assert_eq!(completed, 1);
-    assert!(matches!(receiver.receive(source, &second[0], now + LIFETIME)?, Received::Pending));
+    assert!(matches!(
+        receiver.receive(source, &second[0], now + LIFETIME)?,
+        Received::Pending
+    ));
     assert!(receiver.pending.is_empty());
-    assert!(receiver.receive(source, &second[0], later + LIFETIME).is_err());
+    assert!(receiver
+        .receive(source, &second[0], later + LIFETIME)
+        .is_err());
     Ok(())
 }
 
@@ -504,11 +512,22 @@ fn selective_repair_preserves_late_parts_deadline_and_completion() -> Result<()>
     let mut forged = retry[0].clone();
     forged[59] ^= 1;
     assert!(receiver.receive(source, &forged, later).is_err());
-    assert!(matches!(receiver.receive(source, &retry[0], later)?, Received::Pending));
-    let delayed = first.iter().find(|p| p[HEADER] == retry[1][HEADER]).unwrap();
-    assert!(matches!(receiver.receive(source, delayed, later)?, Received::Complete(data) if data == bytes));
+    assert!(matches!(
+        receiver.receive(source, &retry[0], later)?,
+        Received::Pending
+    ));
+    let delayed = first
+        .iter()
+        .find(|p| p[HEADER] == retry[1][HEADER])
+        .unwrap();
+    assert!(
+        matches!(receiver.receive(source, delayed, later)?, Received::Complete(data) if data == bytes)
+    );
     for part in retry.iter().chain(&first) {
-        assert!(matches!(receiver.receive(source, part, later)?, Received::Pending));
+        assert!(matches!(
+            receiver.receive(source, part, later)?,
+            Received::Pending
+        ));
         assert!(receiver.receive(source, part, now + LIFETIME).is_err());
     }
     assert!(receiver.pending.is_empty());
@@ -536,7 +555,9 @@ fn full_repair_sends_hole_first_without_trusting_mask() -> Result<()> {
     let mut indices: Vec<_> = full.iter().map(|p| p[HEADER]).collect();
     indices.sort_unstable();
     assert_eq!(indices, (0..first.len() as u8).collect::<Vec<_>>());
-    assert!(matches!(receiver.receive(source, &full[0], now)?, Received::Complete(actual) if actual == bytes));
+    assert!(
+        matches!(receiver.receive(source, &full[0], now)?, Received::Complete(actual) if actual == bytes)
+    );
     Ok(())
 }
 
@@ -554,7 +575,10 @@ fn paced_first_flight_repairs_missing_tail_first() -> Result<()> {
     for _ in 0..count {
         let packet = sender.datagram(&bytes)?;
         if usize::from(packet[HEADER]) != count - 1 {
-            assert!(matches!(receiver.receive(source, &packet, at)?, Received::Pending));
+            assert!(matches!(
+                receiver.receive(source, &packet, at)?,
+                Received::Pending
+            ));
         }
         let next = sender.accepted_at(at, retry);
         assert!(next > at);
@@ -564,6 +588,8 @@ fn paced_first_flight_repairs_missing_tail_first() -> Result<()> {
     challenge(&mut receiver, source, &mut sender, &bytes, at)?;
     let repair = sender.datagram(&bytes)?;
     assert_eq!(usize::from(repair[HEADER]), count - 1);
-    assert!(matches!(receiver.receive(source, &repair, at)?, Received::Complete(actual) if actual == bytes));
+    assert!(
+        matches!(receiver.receive(source, &repair, at)?, Received::Complete(actual) if actual == bytes)
+    );
     Ok(())
 }

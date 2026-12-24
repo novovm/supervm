@@ -76,7 +76,8 @@ impl ScopeId {
 
 fn random_id() -> Result<[u8; 16], PlannerError> {
     let mut bytes = [0; 16];
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes).map_err(|_| PlannerError::RandomUnavailable)?;
+    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes)
+        .map_err(|_| PlannerError::RandomUnavailable)?;
     Ok(bytes)
 }
 

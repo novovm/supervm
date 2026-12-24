@@ -32,15 +32,37 @@ fn reverse_application_dial_without_carrier_requires_confirmation() -> Result<()
     let now = Instant::now();
     let server = crate::test_identity::key(61);
     let client = crate::test_identity::key(62);
-    let mut y = NativeEndpoint::listen_clients(UdpSocket::bind("127.0.0.1:0")?,
-        server.clone(), 1, vec![17], budget())?;
+    let mut y = NativeEndpoint::listen_clients(
+        UdpSocket::bind("127.0.0.1:0")?,
+        server.clone(),
+        1,
+        vec![17],
+        budget(),
+    )?;
     y.enable_client_reconnect_v1()?;
-    let mut c = NativeEndpoint::connect_client(UdpSocket::bind("127.0.0.1:0")?,
-        client.clone(), NativePeer { key: server.public_key().to_vec(), address: y.local_addr()? },
-        budget(), 1000, now)?;
+    let mut c = NativeEndpoint::connect_client(
+        UdpSocket::bind("127.0.0.1:0")?,
+        client.clone(),
+        NativePeer {
+            key: server.public_key().to_vec(),
+            address: y.local_addr()?,
+        },
+        budget(),
+        1000,
+        now,
+    )?;
     drive_handshake(&mut c, &mut y, 1000, now, false)?;
-    let frame = |s| NovoRudpTransportFrameV0::new(NovoRudpTransportFrameKindV0::Data,
-        s, 17, 3, 4, 0, vec![9; 10]);
+    let frame = |s| {
+        NovoRudpTransportFrameV0::new(
+            NovoRudpTransportFrameKindV0::Data,
+            s,
+            17,
+            3,
+            4,
+            0,
+            vec![9; 10],
+        )
+    };
     let old = c.session_id(0).unwrap();
     c.try_send(0, &frame(old))?;
     y.poll(1010, now + Duration::from_millis(10), 64)?;

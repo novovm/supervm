@@ -696,15 +696,33 @@ impl NativeObjectLink {
         self.endpoint.peer_route(peer)
     }
     #[cfg(feature = "iroh-transport")]
-    pub(crate) fn reverse_application(&mut self, peer: usize,
-        client: Option<&crate::product_overlay::TransportIdentity>, now: Instant) -> Result<()> {
-        self.endpoint.reverse_application(peer, client, now, crate::native_application::PULSE_INTERVAL * 2)
+    pub(crate) fn reverse_application(
+        &mut self,
+        peer: usize,
+        client: Option<&crate::product_overlay::TransportIdentity>,
+        now: Instant,
+    ) -> Result<()> {
+        self.endpoint.reverse_application(
+            peer,
+            client,
+            now,
+            crate::native_application::PULSE_INTERVAL * 2,
+        )
     }
 
     #[cfg(feature = "iroh-transport")]
     pub(crate) fn finish_reverse_application(&mut self, now: Instant) -> Result<bool> {
-        let Some(change) = self.endpoint.finish_reverse_application(now) else { return Ok(false) };
-        let _ = self.process_poll(NativePoll { session_changes: vec![change], ..Default::default() }, now, 64)?;
+        let Some(change) = self.endpoint.finish_reverse_application(now) else {
+            return Ok(false);
+        };
+        let _ = self.process_poll(
+            NativePoll {
+                session_changes: vec![change],
+                ..Default::default()
+            },
+            now,
+            64,
+        )?;
         Ok(true)
     }
 
@@ -950,8 +968,12 @@ impl NativeObjectLink {
         if !self.endpoint.peer_uses_reliable_carrier(peer)
             && body.frame_count() == 1
             && logical_session.is_some_and(|id| {
-                [NativeApplicationRole::Client, NativeApplicationRole::Service].iter().any(|&role|
-                    self.application_owners.get(&(peer, stream, role)) == Some(&id))
+                [
+                    NativeApplicationRole::Client,
+                    NativeApplicationRole::Service,
+                ]
+                .iter()
+                .any(|&role| self.application_owners.get(&(peer, stream, role)) == Some(&id))
             })
         {
             sender.stagger_application_copies();

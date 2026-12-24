@@ -36,7 +36,11 @@ pub const MAX_UCA_QUERY_URI_BYTES: usize =
     super::MAX_PUBLIC_READ_BODY - HEADER - MLDSA65_SIGNATURE_BYTES;
 type Pins = (u64, [u8; 32], [u8; 32]);
 
-pub(super) fn issuance_wait(bytes: &[u8], now: u64, budget: std::time::Duration) -> Option<std::time::Duration> {
+pub(super) fn issuance_wait(
+    bytes: &[u8],
+    now: u64,
+    budget: std::time::Duration,
+) -> Option<std::time::Duration> {
     // Scheduling only. This never authorizes a locator.
     let issued = u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?);
     let wait = std::time::Duration::from_millis(issued.saturating_sub(now));

@@ -696,8 +696,13 @@ impl NativeLocatorDiscoveryV1 {
         // Only emit bounded facts. Do not expose peer addresses, errors or credentials.
         let started = tokio::time::Instant::now();
         let failure = |step: &str, error: &anyhow::Error| {
-            use crate::iroh_transport::{IrohConnectRefusedV1, IrohConnectUnavailableV1, IrohConnectionCapacityV1};
-            if sequence.is_some() || std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use crate::iroh_transport::{
+                IrohConnectRefusedV1, IrohConnectUnavailableV1, IrohConnectionCapacityV1,
+            };
+            if sequence.is_some()
+                || std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+            {
                 return;
             }
             let cause = if error.is::<IrohConnectRefusedV1>() {
@@ -711,7 +716,10 @@ impl NativeLocatorDiscoveryV1 {
             } else {
                 observer_cause(error)
             };
-            eprintln!("ASAS directory-open {index} {step} {cause} {}", started.elapsed().as_millis());
+            eprintln!(
+                "ASAS directory-open {index} {step} {cause} {}",
+                started.elapsed().as_millis()
+            );
         };
         let dial = std::sync::Mutex::new("dial");
         phase("dial");
@@ -737,12 +745,16 @@ impl NativeLocatorDiscoveryV1 {
                     );
                 }
             })
-            .await.inspect_err(|error| {
+            .await
+            .inspect_err(|error| {
                 failure(dial.lock().map(|step| *step).unwrap_or("dial"), error);
             })?
             .into();
         phase("connected");
-        stream.write_frame(NATIVE_DISCOVERY_ENTRY).await.inspect_err(|e| failure("entry", e))?;
+        stream
+            .write_frame(NATIVE_DISCOVERY_ENTRY)
+            .await
+            .inspect_err(|e| failure("entry", e))?;
         phase("authenticating");
         let mut channel = authenticate_structured_bound_session_observed(
             &mut stream,
@@ -752,7 +764,8 @@ impl NativeLocatorDiscoveryV1 {
             &mut HandshakeReplayCacheV1::new(8),
             &mut |_, _| Ok(()),
         )
-        .await.inspect_err(|e| {
+        .await
+        .inspect_err(|e| {
             use crate::bound_session::BoundSessionError::*;
             match e {
                 Transport(source) => failure("auth-io", source),
@@ -763,7 +776,8 @@ impl NativeLocatorDiscoveryV1 {
         phase("domain");
         let instance =
             select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None)
-                .await.inspect_err(|e| failure("domain", e))?;
+                .await
+                .inspect_err(|e| failure("domain", e))?;
         Ok((stream, channel, instance))
     }
 
@@ -792,8 +806,11 @@ impl NativeLocatorDiscoveryV1 {
                 seed,
                 publication.map(|record| record.sequence),
             )
-            .await.inspect_err(|_| {
-                if target.is_some() { lookup_trace(seed_index, "open", opened.elapsed()); }
+            .await
+            .inspect_err(|_| {
+                if target.is_some() {
+                    lookup_trace(seed_index, "open", opened.elapsed());
+                }
             })?;
         let mut client =
             DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
@@ -1023,7 +1040,10 @@ impl NativeLocatorDiscoveryV1 {
             lookup_trace(seed_index, "opened", opened.elapsed());
             let sent = tokio::time::Instant::now();
             let read_error = |_: &anyhow::Error| lookup_trace(seed_index, "read", opened.elapsed());
-            let mut reply = client.get_node_locator_v1(key).await.inspect_err(read_error)?;
+            let mut reply = client
+                .get_node_locator_v1(key)
+                .await
+                .inspect_err(read_error)?;
             // A listener may still be publishing after a move. Reuse this
             // authenticated stream on MISSING only, inside the original deadline.
             if let Some(first) = recovering.filter(|_| reply.is_none()) {
@@ -1033,22 +1053,39 @@ impl NativeLocatorDiscoveryV1 {
                 if self.seeds.len() == 1 || first.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     tokio::time::sleep(sent.elapsed()).await;
                 }
-                reply = client.get_node_locator_v1(key).await.inspect_err(read_error)?;
+                reply = client
+                    .get_node_locator_v1(key)
+                    .await
+                    .inspect_err(read_error)?;
             }
             if let Some(record) = reply {
                 let decode = || -> Result<_> {
-                    decode_node_locator_v1(&record.ciphertext, key, self.pins(), now_ms()?, identity)
-                        .inspect_err(|err| lookup_trace(seed_index, locator_failure(err), opened.elapsed()))
+                    decode_node_locator_v1(
+                        &record.ciphertext,
+                        key,
+                        self.pins(),
+                        now_ms()?,
+                        identity,
+                    )
+                    .inspect_err(|err| {
+                        lookup_trace(seed_index, locator_failure(err), opened.elapsed())
+                    })
                 };
                 let decoded = decode();
-                if recovering.is_some() && decoded.as_ref().is_err_and(|err| matches!(
-                    err.downcast_ref::<crate::product_directory::ProductDirectoryErrorV1>(),
-                    Some(crate::product_directory::ProductDirectoryErrorV1::NotYetValid)
-                )) {
+                if recovering.is_some()
+                    && decoded.as_ref().is_err_and(|err| {
+                        matches!(
+                            err.downcast_ref::<crate::product_directory::ProductDirectoryErrorV1>(),
+                            Some(crate::product_directory::ProductDirectoryErrorV1::NotYetValid)
+                        )
+                    })
+                {
                     // A freshly signed locator can arrive slightly before local time.
                     // Stay inside the same deadline and race the other seed. Verify
                     // the entire record again with actual wall time, never skew it.
-                    if let Some(wait) = node_locator::issuance_wait(&record.ciphertext, now_ms()?, sent.elapsed()) {
+                    if let Some(wait) =
+                        node_locator::issuance_wait(&record.ciphertext, now_ms()?, sent.elapsed())
+                    {
                         tokio::time::sleep(wait).await;
                         Some(decode()?)
                     } else {
@@ -1184,19 +1221,35 @@ impl NativeLocatorDiscoveryV1 {
                 let end = start + if recovering { slot * 2 } else { slot };
                 let attempt = |wait_online: bool| async move {
                     let opened = std::sync::OnceLock::new();
-                    let mark = || { let _ = opened.set(tokio::time::Instant::now()); };
+                    let mark = || {
+                        let _ = opened.set(tokio::time::Instant::now());
+                    };
                     let exchange = async {
-                        if wait_online && scope.is_relay_only()
+                        if wait_online
+                            && scope.is_relay_only()
                             && scope.connected_relay_address()?.relays.is_empty()
                         {
                             scope.online().await?;
                         }
-                        self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, Some(&mark)).await
+                        self.exchange(
+                            scope,
+                            identity,
+                            seed,
+                            Some((target, retry)),
+                            None,
+                            None,
+                            None,
+                            Some(&mark),
+                        )
+                        .await
                     };
                     read_within_budget(exchange, &opened, slot, end).await
                 };
                 let mut reply = attempt(recovering && (index != 0 || self.seeds.len() == 1)).await;
-                if recovering && tokio::time::Instant::now() < end && !matches!(reply, Ok(Ok(Some(_)))) {
+                if recovering
+                    && tokio::time::Instant::now() < end
+                    && !matches!(reply, Ok(Ok(Some(_))))
+                {
                     let event = match &reply {
                         Ok(Ok(None)) => "missing",
                         Ok(Err(_)) => "failed",
@@ -1468,7 +1521,8 @@ impl NativeLocatorDiscoveryV1 {
         pin: &[u8],
         verifier: &dyn crate::product_overlay::TransportVerifier,
     ) -> Result<[u8; 32]> {
-        let issued = u64::from_be_bytes(wire.get(8..16).context("short pairing proof")?.try_into()?);
+        let issued =
+            u64::from_be_bytes(wire.get(8..16).context("short pairing proof")?.try_into()?);
         ensure!(issued <= now_ms()?, "future pairing proof");
         // As in new_self_owned_bootstrap, validate the original signature and
         // domain at issuance. Do not return the record to a live route consumer.
@@ -1487,22 +1541,34 @@ impl NativeLocatorDiscoveryV1 {
         key: [u8; 32],
         pin: &[u8],
         verifier: &dyn crate::product_overlay::TransportVerifier,
-    ) -> Result<(PeerSignedRelayRecordV1, crate::carrier_stream::CarrierStreamV1<'s>,
-        crate::iroh_transport::IrohPathObserverV1, crate::bound_session::peer_time::PendingPeerTimeV8)> {
+    ) -> Result<(
+        PeerSignedRelayRecordV1,
+        crate::carrier_stream::CarrierStreamV1<'s>,
+        crate::iroh_transport::IrohPathObserverV1,
+        crate::bound_session::peer_time::PendingPeerTimeV8,
+    )> {
         use crate::product_service_lease::{request_paired_offer, verified_carrier_invitation_v1};
         scope.check_authority()?;
         ensure!(scope.is_relay_only(), "paired lookup requires relay scope");
-        let peer = IrohAddressV1 { endpoint_key: key, direct: Vec::new(), relays: self.relays.clone() };
+        let peer = IrohAddressV1 {
+            endpoint_key: key,
+            direct: Vec::new(),
+            relays: self.relays.clone(),
+        };
         IrohServiceEndpointV1::validate_address(&peer)?;
         // A stale relay stream may close before the first offer arrives.
         // Retry only this read-only selection, on the same pinned endpoint
         // and within the original deadline. Never retry validation or login.
         let mut retried = false;
-        let trace = std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let trace =
+            std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
         let dial = std::time::Instant::now();
         let (offer, stream, observer, pending) = loop {
             scope.check_authority()?;
-            ensure!(std::time::Instant::now() < deadline, "paired selection expired");
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "paired selection expired"
+            );
             // Share one retry across dial and read. A refused peer, a local
             // capacity error or an invalid offer must not start another dial.
             let lane = match scope.connect(&peer).await {
@@ -1515,16 +1581,28 @@ impl NativeLocatorDiscoveryV1 {
             let observer = lane.path_observer();
             let mut stream = lane.into();
             let pending = crate::bound_session::peer_time::paired_selection(deadline)?;
-            if trace { eprintln!("route-ms paired-dial={}", dial.elapsed().as_millis()); }
+            if trace {
+                eprintln!("route-ms paired-dial={}", dial.elapsed().as_millis());
+            }
             let read = std::time::Instant::now();
             match request_paired_offer(&mut stream).await {
                 Ok(offer) => {
-                    if trace { eprintln!("route-ms invitation-transfer={}", read.elapsed().as_millis()); }
-                    break (offer, stream, observer, pending)
-                },
-                Err(error) if !retried && crate::carrier_stream::is_carrier_io_failure(&error)
-                    && matches!(error.downcast_ref::<crate::product_service_lease::ServiceOfferStepV2>(),
-                        Some(crate::product_service_lease::ServiceOfferStepV2::Read)) =>
+                    if trace {
+                        eprintln!(
+                            "route-ms invitation-transfer={}",
+                            read.elapsed().as_millis()
+                        );
+                    }
+                    break (offer, stream, observer, pending);
+                }
+                Err(error)
+                    if !retried
+                        && crate::carrier_stream::is_carrier_io_failure(&error)
+                        && matches!(
+                            error
+                                .downcast_ref::<crate::product_service_lease::ServiceOfferStepV2>(),
+                            Some(crate::product_service_lease::ServiceOfferStepV2::Read)
+                        ) =>
                 {
                     retried = true;
                 }
@@ -1535,10 +1613,17 @@ impl NativeLocatorDiscoveryV1 {
         ensure!(offer.sources.is_empty(), "unexpected paired endorsements");
         let lease = offer.lease.context("paired service unavailable")?;
         let record = verified_carrier_invitation_v1(
-            &serde_json::to_vec(&lease)?, pin, &self.relays, now_ms()?, verifier,
+            &serde_json::to_vec(&lease)?,
+            pin,
+            &self.relays,
+            now_ms()?,
+            verifier,
         )?;
         let current = IrohServiceEndpointV1::from_record(&record)?;
-        ensure!(current.address.endpoint_key == key, "paired transport changed");
+        ensure!(
+            current.address.endpoint_key == key,
+            "paired transport changed"
+        );
         Ok((record, stream, observer, pending))
     }
 
@@ -1612,13 +1697,26 @@ mod tests {
         let mut header = [0u8; 16];
         header[8..16].copy_from_slice(&1250u64.to_be_bytes());
         let budget = Duration::from_millis(250);
-        assert_eq!(node_locator::issuance_wait(&header, 1000, budget), Some(budget));
+        assert_eq!(
+            node_locator::issuance_wait(&header, 1000, budget),
+            Some(budget)
+        );
         assert_eq!(node_locator::issuance_wait(&header, 999, budget), None);
-        assert_eq!(node_locator::issuance_wait(&header[..15], 1000, budget), None);
+        assert_eq!(
+            node_locator::issuance_wait(&header[..15], 1000, budget),
+            None
+        );
         use crate::product_directory::ProductDirectoryErrorV1 as E;
-        for (error, expected) in [(E::Expired, "expired"), (E::NotYetValid, "future"),
-            (E::InvalidSignature, "signature"), (E::RelayIdentityMismatch, "identity")] {
-            assert_eq!(locator_failure(&anyhow::Error::new(error).context("private")), expected);
+        for (error, expected) in [
+            (E::Expired, "expired"),
+            (E::NotYetValid, "future"),
+            (E::InvalidSignature, "signature"),
+            (E::RelayIdentityMismatch, "identity"),
+        ] {
+            assert_eq!(
+                locator_failure(&anyhow::Error::new(error).context("private")),
+                expected
+            );
         }
         assert_eq!(locator_failure(&anyhow::anyhow!("private")), "invalid");
     }
@@ -2235,8 +2333,15 @@ mod tests {
             sleep(slot * 3 / 4).await;
             1
         };
-        assert_eq!(read_within_budget(read, &opened, slot, end).await.unwrap(), 1);
-        assert!(read_within_budget(std::future::pending::<()>(), &opened, slot, end).await.is_err());
+        assert_eq!(
+            read_within_budget(read, &opened, slot, end).await.unwrap(),
+            1
+        );
+        assert!(
+            read_within_budget(std::future::pending::<()>(), &opened, slot, end)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

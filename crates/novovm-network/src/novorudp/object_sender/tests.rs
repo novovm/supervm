@@ -199,7 +199,13 @@ fn missing_feedback_rotates_past_the_tail_with_one_probe_per_deadline() -> Resul
     )?);
     let (config, pacing) = settings();
     let mut sender = NativeObjectSender::new(
-        body, a.session_id(), 11, config, pacing, now, Duration::from_secs(5),
+        body,
+        a.session_id(),
+        11,
+        config,
+        pacing,
+        now,
+        Duration::from_secs(5),
     )?;
     assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 2);
     let first = receive(&right, &mut b)?.sequence;

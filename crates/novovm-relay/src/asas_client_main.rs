@@ -95,7 +95,8 @@ fn run() -> Result<()> {
     let park =
         std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"));
     if park {
-        let delays = novovm_network::native_application::recovery::TransportBackoff::desktop_schedule_ms();
+        let delays =
+            novovm_network::native_application::recovery::TransportBackoff::desktop_schedule_ms();
         eprintln!("NOVONET recovery v1 {}", serde_json::to_string(&delays)?);
     }
     let result = loop {

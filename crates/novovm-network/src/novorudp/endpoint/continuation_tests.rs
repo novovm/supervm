@@ -57,10 +57,14 @@ fn receive_response(endpoint: &mut NativeEndpoint, socket: &UdpSocket) -> Result
                 // before blocking on the other socket on this same thread.
                 let report = endpoint.poll(1000, Instant::now(), 8)?;
                 if report.handshakes_sent == 0 {
-                    let due = report.next_handshake_send.context("missing response wake")?;
+                    let due = report
+                        .next_handshake_send
+                        .context("missing response wake")?;
                     std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    ensure!(endpoint.poll(1000, Instant::now(), 8)?.handshakes_sent > 0,
-                        "scheduled fragment did not leave the listener");
+                    ensure!(
+                        endpoint.poll(1000, Instant::now(), 8)?.handshakes_sent > 0,
+                        "scheduled fragment did not leave the listener"
+                    );
                 }
             }
             crate::novorudp::handshake_continuation::Received::Complete(wire) => return Ok(wire),

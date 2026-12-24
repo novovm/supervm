@@ -1065,7 +1065,10 @@ async fn serve_link_with_application(
         // because one generation failed. Keep its sequence/claim tables intact.
         if !report.session_changes.is_empty() && application_faulted {
             application_faulted = false;
-            crate::native_application::timing::record("application", format_args!("new-session-rearm"));
+            crate::native_application::timing::record(
+                "application",
+                format_args!("new-session-rearm"),
+            );
         }
         for changed in report.session_changes {
             servers.remove(&changed.peer);
@@ -1095,9 +1098,13 @@ async fn serve_link_with_application(
                 // Never retry failed work or reset a sequence on the current
                 // session. A dedicated carrier has no replacement UDP peers.
                 Err(error) => {
-                    let phase = error.downcast_ref::<crate::native_application::DispatchStep>()
+                    let phase = error
+                        .downcast_ref::<crate::native_application::DispatchStep>()
                         .map_or("dispatch", |step| step.0);
-                    crate::native_application::timing::record("application", format_args!("fault {phase}"));
+                    crate::native_application::timing::record(
+                        "application",
+                        format_args!("fault {phase}"),
+                    );
                     if matches!(admission, Admission::Udp { .. }) {
                         application_faulted = true;
                     } else {
@@ -1327,12 +1334,13 @@ async fn serve_link_with_application(
         if progress {
             continue;
         }
-        let maintenance =
-            if outbound == 0 && (application_faulted || !application.as_ref().is_some_and(|route| route.busy())) {
-                Duration::from_millis(200)
-            } else {
-                Duration::from_millis(10)
-            };
+        let maintenance = if outbound == 0
+            && (application_faulted || !application.as_ref().is_some_and(|route| route.busy()))
+        {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(10)
+        };
         tokio::select! {
             biased;
             Some((id, result)) = active.next(), if !active.is_empty() => {

@@ -911,7 +911,9 @@ impl NativeObjectSender {
                                 progress.initial_complete = progress.last_initial;
                             }
                         }
-                    } else if self.stagger_application_copies && !session.is_bound_reliable_carrier() {
+                    } else if self.stagger_application_copies
+                        && !session.is_bound_reliable_carrier()
+                    {
                         // Do not spend both copies of a control object in the
                         // same loss burst. An authenticated DONE may cancel
                         // the redundant copy before the next paced write.
@@ -1007,7 +1009,10 @@ impl NativeObjectSender {
                 now
             };
             self.feedback_deadline = self.feedback_due(now);
-            if self.stagger_application_copies && self.copy != 0 && !session.is_bound_reliable_carrier() {
+            if self.stagger_application_copies
+                && self.copy != 0
+                && !session.is_bound_reliable_carrier()
+            {
                 let gap = self.feedback_deadline.saturating_duration_since(now) / 8;
                 self.next_send = self.next_send.max(now + gap);
             }

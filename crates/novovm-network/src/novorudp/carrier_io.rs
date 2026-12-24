@@ -213,7 +213,8 @@ impl<'a> ScopedCarrierPump<'a> {
         let mut driver = Box::pin(async move {
             let (endpoint, mut pump) =
                 NativeCarrierPump::attach_continuous_v7(&mut stream, channel, streams)?;
-            tx.send(endpoint).map_err(|_| anyhow::anyhow!("carrier owner dropped"))?;
+            tx.send(endpoint)
+                .map_err(|_| anyhow::anyhow!("carrier owner dropped"))?;
             loop {
                 pump.progress().await?;
                 notify.send(()).await.context("carrier owner closed")?;

@@ -1,13 +1,14 @@
 //! Session admission reads fresh published state through the original node SDK.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use novovm_network::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use novovm_asas_plugin::UcaAuthorityConfigV1;
 use novovm_network::product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity};
+use novovm_network::product_overlay::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 // Leave the network's clock margin inside the one-use challenge window.
 // A faster return path must not depend on transit delay to make the signed
 // expiry plausible. Neither the client skew bound nor a pending proof grows.
-const LOGIN_WINDOW_MS: u64 = 30_000 - novovm_network::product_overlay::PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1;
+const LOGIN_WINDOW_MS: u64 =
+    30_000 - novovm_network::product_overlay::PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1;
 use novovm_protocol::{
     asas_login::{application_id, LoginChallengeV1, LoginProofV1, CONTEXT},
     native_query::{ApplicationGrantViewV1, UcaIdentityIdV1},
@@ -333,27 +334,42 @@ impl LoginGate {
         channels: [u8; 32],
     ) -> Result<Value> {
         self.sessions.retain(|_, s| s.peer.is_current());
-        self.pending.retain(|_, p| p.peer.is_current() && Instant::now() < p.until);
+        self.pending
+            .retain(|_, p| p.peer.is_current() && Instant::now() < p.until);
         let binding = (peer.id().to_owned(), peer.session_id());
-        ensure!(peer.native_continuation(carrier)? == channels
-            && !self.pending.contains_key(&binding) && !self.sessions.contains_key(&binding)
-            && self.pending.len() + self.sessions.len() < 64, "invalid native continuation");
-        let source = self.sessions.get(&(carrier.id().to_owned(), carrier.session_id()))
+        ensure!(
+            peer.native_continuation(carrier)? == channels
+                && !self.pending.contains_key(&binding)
+                && !self.sessions.contains_key(&binding)
+                && self.pending.len() + self.sessions.len() < 64,
+            "invalid native continuation"
+        );
+        let source = self
+            .sessions
+            .get(&(carrier.id().to_owned(), carrier.session_id()))
             .context("carrier not authenticated")?;
         let proof = &source.challenge;
         let selector = &proof.selector;
-        ensure!(proof.session == carrier.session_id()
-            && peer.native_continuation(&source.peer)? == channels
-            && peer.authenticates_mldsa65_key(&source.public_key)
-            && selector.device == key_ref(&source.public_key)?
-            && selector.service == key_ref(self.identity.public_key())?
-            && selector.application == application_id()
-            && (selector.chain_id, selector.genesis) == self.authority.domain(),
-            "continuation identity changed");
-        let view = self.authority.read(selector, source.number.as_deref()).await?;
-        ensure!(view.permits_device_at_observed_height(selector, proof.revision)
-            && carrier.is_current() && peer.native_continuation(&source.peer)? == channels,
-            "continuation grant revoked or channel retired");
+        ensure!(
+            proof.session == carrier.session_id()
+                && peer.native_continuation(&source.peer)? == channels
+                && peer.authenticates_mldsa65_key(&source.public_key)
+                && selector.device == key_ref(&source.public_key)?
+                && selector.service == key_ref(self.identity.public_key())?
+                && selector.application == application_id()
+                && (selector.chain_id, selector.genesis) == self.authority.domain(),
+            "continuation identity changed"
+        );
+        let view = self
+            .authority
+            .read(selector, source.number.as_deref())
+            .await?;
+        ensure!(
+            view.permits_device_at_observed_height(selector, proof.revision)
+                && carrier.is_current()
+                && peer.native_continuation(&source.peer)? == channels,
+            "continuation grant revoked or channel retired"
+        );
         let result = Self::authenticated(proof, source.number.as_deref());
         let session = Session {
             challenge: proof.clone(),
@@ -416,19 +432,33 @@ impl LoginGate {
                 uca_number: Option<String>,
             }
             let mut fields = input.clone();
-            if let Some(reference) = fields.as_object_mut().and_then(|v| v.remove("carrierDevice")) {
-                ensure!(peer.authenticated_udp_source().is_some() && fields.get("public_key").is_none(),
-                    "invalid handoff key reference");
+            if let Some(reference) = fields
+                .as_object_mut()
+                .and_then(|v| v.remove("carrierDevice"))
+            {
+                ensure!(
+                    peer.authenticated_udp_source().is_some() && fields.get("public_key").is_none(),
+                    "invalid handoff key reference"
+                );
                 let device: [u8; 32] = serde_json::from_value(reference)?;
-                let source = self.sessions.values().find(|s|
-                    s.peer.is_current() && s.peer.authenticated_udp_source().is_none()
-                    && s.peer.id() == peer.id() && s.peer.session_id() != peer.session_id()
-                    && s.challenge.selector.device == device
-                    && s.number.as_deref() == fields["uca_number"].as_str()
-                    && fields["identity"] == json!(s.challenge.selector.identity)
-                ).context("missing live carrier device")?;
-                ensure!(peer.authenticates_mldsa65_key(&source.public_key)
-                    && key_ref(&source.public_key)? == device, "handoff device mismatch");
+                let source = self
+                    .sessions
+                    .values()
+                    .find(|s| {
+                        s.peer.is_current()
+                            && s.peer.authenticated_udp_source().is_none()
+                            && s.peer.id() == peer.id()
+                            && s.peer.session_id() != peer.session_id()
+                            && s.challenge.selector.device == device
+                            && s.number.as_deref() == fields["uca_number"].as_str()
+                            && fields["identity"] == json!(s.challenge.selector.identity)
+                    })
+                    .context("missing live carrier device")?;
+                ensure!(
+                    peer.authenticates_mldsa65_key(&source.public_key)
+                        && key_ref(&source.public_key)? == device,
+                    "handoff device mismatch"
+                );
                 fields["public_key"] = json!(source.public_key);
             }
             if let Some(text) = fields["public_key"].as_str() {
@@ -498,7 +528,10 @@ impl LoginGate {
             // The one-use pending record already owns the exact challenge
             // and transport-bound key. Only the signature has to cross again.
             let proof: LoginProofV1 = if let Some(text) = input["signature64"].as_str() {
-                ensure!(input.as_object().is_some_and(|v| v.len() == 1), "mixed login proof");
+                ensure!(
+                    input.as_object().is_some_and(|v| v.len() == 1),
+                    "mixed login proof"
+                );
                 LoginProofV1 {
                     challenge: pending.challenge.clone(),
                     public_key: pending.public_key,

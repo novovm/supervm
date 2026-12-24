@@ -1360,7 +1360,9 @@ impl Owner {
             use novovm_network::product_rendezvous_owned::NativeMailboxListenerV7;
             let with_application = application.map(|route| {
                 novovm_network::novorudp::stun::bind_after_restart(
-                    settings.listen, last_dynamic_port(&config.root), |listen| {
+                    settings.listen,
+                    last_dynamic_port(&config.root),
+                    |listen| {
                         NativeMailboxListenerV7::bind_adaptive_with_application(
                             listen,
                             settings.advertised,

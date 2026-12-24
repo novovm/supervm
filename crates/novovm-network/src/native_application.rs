@@ -1,13 +1,13 @@
 //! Opaque off-chain application RPC on an owner's existing authenticated link.
 //! No socket, identity, encryption, discovery or transport retry is created here.
-pub mod recovery;
 pub mod paired;
+pub mod recovery;
 use crate::{
     novorudp::{
         fragments::{CompletedMessage, FragmentProfile, OutgoingMessage, ReassemblyLimits},
         object_link::{
-            NativeApplicationRole, NativeLaneConfig, NativeLinkPoll, NativeObjectLink, NativeSendCancellation,
-            NativeSendLimits, NativeSessionValidity,
+            NativeApplicationRole, NativeLaneConfig, NativeLinkPoll, NativeObjectLink,
+            NativeSendCancellation, NativeSendLimits, NativeSessionValidity,
         },
         object_sender::ObjectSendState,
     },
@@ -38,7 +38,9 @@ pub fn compact_login_challenge(mut value: serde_json::Value) -> Result<serde_jso
     Ok(value)
 }
 
-pub fn decode_login_challenge(mut value: serde_json::Value) -> Result<novovm_protocol::asas_login::LoginChallengeV1> {
+pub fn decode_login_challenge(
+    mut value: serde_json::Value,
+) -> Result<novovm_protocol::asas_login::LoginChallengeV1> {
     transform_login_challenge(&mut value, false)?;
     Ok(serde_json::from_value(value)?)
 }
@@ -46,9 +48,12 @@ pub fn decode_login_challenge(mut value: serde_json::Value) -> Result<novovm_pro
 fn transform_login_challenge(value: &mut serde_json::Value, encode: bool) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     for (path, len) in [
-        ("/selector/genesis", 32), ("/selector/application", 32),
-        ("/selector/service", 32), ("/selector/device", 32),
-        ("/session", 16), ("/nonce", 32),
+        ("/selector/genesis", 32),
+        ("/selector/application", 32),
+        ("/selector/service", 32),
+        ("/selector/device", 32),
+        ("/session", 16),
+        ("/nonce", 32),
     ] {
         let field = value.pointer_mut(path).context("missing challenge field")?;
         if encode {
@@ -72,27 +77,58 @@ pub fn native_handoff_receipt(
     login: &serde_json::Value,
     mut capabilities: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    ensure!(login["status"] == "authenticated"
-        && capabilities.get("ucaLogin") == Some(login)
-        && capabilities["workerNodeId"].is_string()
-        && capabilities["remoteRouteReady"] == true && capabilities["changeStream"] == 1
-        && capabilities["nativeIdlePulse"] == 1, "unconfirmed native handoff");
-    capabilities.as_object_mut().context("invalid capabilities")?.retain(|k, _|
-        matches!(k.as_str(), "workerNodeId" | "remoteRouteReady" | "changeStream"
-            | "nativeIdlePulse" | "nativeReversePulse" | "nativeIdlePulseMs" | "ucaLogin"));
+    ensure!(
+        login["status"] == "authenticated"
+            && capabilities.get("ucaLogin") == Some(login)
+            && capabilities["workerNodeId"].is_string()
+            && capabilities["remoteRouteReady"] == true
+            && capabilities["changeStream"] == 1
+            && capabilities["nativeIdlePulse"] == 1,
+        "unconfirmed native handoff"
+    );
+    capabilities
+        .as_object_mut()
+        .context("invalid capabilities")?
+        .retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "workerNodeId"
+                    | "remoteRouteReady"
+                    | "changeStream"
+                    | "nativeIdlePulse"
+                    | "nativeReversePulse"
+                    | "nativeIdlePulseMs"
+                    | "ucaLogin"
+            )
+        });
     Ok(capabilities)
 }
 
 /// Control replies on an existing authenticated subscription. The initial
 /// subscription and ordinary catalog reads must still return the full result.
 pub fn carrier_continuity_receipt(mut caps: serde_json::Value) -> Result<serde_json::Value> {
-    ensure!(caps["ucaLogin"]["status"] == "authenticated"
-        && caps["workerNodeId"].is_string() && caps["remoteRouteReady"] == true
-        && caps["changeStream"] == 1 && caps["nativeIdlePulse"] == 1,
-        "unconfirmed carrier subscription");
-    caps.as_object_mut().context("invalid continuity reply")?.retain(|k, _|
-        matches!(k.as_str(), "workerNodeId" | "remoteRouteReady" | "changeStream"
-            | "ucaLogin" | "privateBinding" | "nativeIdlePulse" | "nativeIdlePulseMs"));
+    ensure!(
+        caps["ucaLogin"]["status"] == "authenticated"
+            && caps["workerNodeId"].is_string()
+            && caps["remoteRouteReady"] == true
+            && caps["changeStream"] == 1
+            && caps["nativeIdlePulse"] == 1,
+        "unconfirmed carrier subscription"
+    );
+    caps.as_object_mut()
+        .context("invalid continuity reply")?
+        .retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "workerNodeId"
+                    | "remoteRouteReady"
+                    | "changeStream"
+                    | "ucaLogin"
+                    | "privateBinding"
+                    | "nativeIdlePulse"
+                    | "nativeIdlePulseMs"
+            )
+        });
     Ok(caps)
 }
 
@@ -129,7 +165,11 @@ fn pulse_trial_can_repair_missed_confirmation_without_changing_idle_cadence() {
     assert!(!reverse_pulse_due(1, Duration::ZERO, Some(false)));
     assert!(reverse_pulse_due(2, PULSE_INTERVAL / 3, Some(false)));
     assert!(!reverse_pulse_due(2, PULSE_INTERVAL / 3, None));
-    assert!(!reverse_pulse_due(TRIAL_SEQUENCES, PULSE_INTERVAL / 3, Some(true)));
+    assert!(!reverse_pulse_due(
+        TRIAL_SEQUENCES,
+        PULSE_INTERVAL / 3,
+        Some(true)
+    ));
     assert!(reverse_pulse_due(TRIAL_SEQUENCES, PULSE_INTERVAL, None));
 }
 
@@ -158,23 +198,33 @@ impl PairedPathRetry {
         self.delay = if std::mem::take(&mut self.paced_repair) {
             PULSE_INTERVAL * 2
         } else {
-            self.delay.saturating_mul(2).clamp(PULSE_INTERVAL * 2, PULSE_INTERVAL * 16)
+            self.delay
+                .saturating_mul(2)
+                .clamp(PULSE_INTERVAL * 2, PULSE_INTERVAL * 16)
         };
     }
 
     pub fn permits(&self, failed_at: Instant, pulse: Instant) -> bool {
-        pulse > failed_at && self.last.is_none_or(|at|
-            pulse.saturating_duration_since(at) >= self.delay)
+        pulse > failed_at
+            && self
+                .last
+                .is_none_or(|at| pulse.saturating_duration_since(at) >= self.delay)
     }
 
     /// A paired flight that used its entire transport budget has already
     /// occupied the only repair slot. Count that time as pacing for the
     /// next exchange, without resetting exponential backoff for short misses.
     /// The owner must classify the failure as transport-only before calling.
-    pub fn permits_after_flight(&mut self, failed_at: Instant, pulse: Instant, budget: Duration) -> bool {
+    pub fn permits_after_flight(
+        &mut self,
+        failed_at: Instant,
+        pulse: Instant,
+        budget: Duration,
+    ) -> bool {
         self.paced_repair = pulse > failed_at
-            && self.last.is_some_and(|at| failed_at.saturating_duration_since(at)
-                >= budget.max(PULSE_INTERVAL * 2));
+            && self.last.is_some_and(|at| {
+                failed_at.saturating_duration_since(at) >= budget.max(PULSE_INTERVAL * 2)
+            });
         self.paced_repair || self.permits(failed_at, pulse)
     }
 }
@@ -194,7 +244,9 @@ fn paired_repair_consumes_only_a_fresh_live_pulse_after_backoff() {
     assert!(retry.permits(second, second + PULSE_INTERVAL * 4));
     // A pulse consumed during a challenged flight cannot cause another dial.
     assert!(!retry.permits(second + PULSE_INTERVAL * 6, second + PULSE_INTERVAL * 5));
-    for _ in 0..4 { retry.attempted(second); }
+    for _ in 0..4 {
+        retry.attempted(second);
+    }
     let budget = Duration::from_secs(10);
     let end = second + budget;
     assert!(!retry.permits_after_flight(end, end, budget));
@@ -233,7 +285,13 @@ impl CarrierPulseWatch {
 
     /// The same authenticated carrier remains subscribed during UDP promotion.
     /// Never retire a healthy native path for a silent standby alone.
-    pub fn both_idle(&mut self, changes: u8, carrier: Option<Instant>, native: Option<Instant>, now: Instant) -> bool {
+    pub fn both_idle(
+        &mut self,
+        changes: u8,
+        carrier: Option<Instant>,
+        native: Option<Instant>,
+        now: Instant,
+    ) -> bool {
         self.expired(changes, carrier, now)
             && native.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL * 2)
     }
@@ -290,7 +348,9 @@ fn expired_idle_is_skippable_without_replaying_changes_or_resetting_dial_budget(
     assert_eq!(next, 3);
     let mut retry = PairedPathRetry::default();
     let now = Instant::now();
-    for _ in 0..5 { retry.attempted(now); }
+    for _ in 0..5 {
+        retry.attempted(now);
+    }
     assert!(!retry.permits(now, now + PULSE_INTERVAL));
     retry.authenticated();
     assert!(!retry.permits(now, now));
@@ -378,9 +438,13 @@ impl AuthenticatedApplicationPeerV1 {
     /// direction. This is a channel selector, never a bearer credential.
     /// Both peers must independently possess the same two live bindings.
     pub fn native_continuation(&self, carrier: &Self) -> Result<[u8; 32]> {
-        ensure!(self.authenticated_udp_source().is_some() && carrier.source.is_none()
-            && self.id == carrier.id && self.session != carrier.session,
-            "unrelated continuation channels");
+        ensure!(
+            self.authenticated_udp_source().is_some()
+                && carrier.source.is_none()
+                && self.id == carrier.id
+                && self.session != carrier.session,
+            "unrelated continuation channels"
+        );
         let mut hash = Sha256::new();
         hash.update(b"NOVOVM/NOVONET/native-continuation/v1\0");
         hash.update(carrier.channel_binding()?);
@@ -391,9 +455,14 @@ impl AuthenticatedApplicationPeerV1 {
     /// Pair subscriptions only after the service has authorized the same principal.
     /// No request bytes, credentials or private addresses cross this weak link.
     pub fn signal_loss_via(&self, standby: &Self, bit: u8) {
-        if self.authenticated_udp_source().is_none() || !standby.is_current()
-            || standby.source.is_some() || self.id != standby.id || self.session == standby.session
-            || !bit.is_power_of_two() || bit == IDLE_PULSE {
+        if self.authenticated_udp_source().is_none()
+            || !standby.is_current()
+            || standby.source.is_some()
+            || self.id != standby.id
+            || self.session == standby.session
+            || !bit.is_power_of_two()
+            || bit == IDLE_PULSE
+        {
             return;
         }
         let _ = self.recovery.set(RecoveryNotice {
@@ -410,11 +479,13 @@ impl AuthenticatedApplicationPeerV1 {
     }
     /// Opt in only after the authenticated subscription negotiated reverse dialing.
     pub fn enable_reverse_dial(&self) {
-        self.reverse_dial.store(true, std::sync::atomic::Ordering::Release);
+        self.reverse_dial
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     pub fn enable_separate_udp_pulses(&self) {
         if self.source.is_some() {
-            self.separate_pulses.store(true, std::sync::atomic::Ordering::Release);
+            self.separate_pulses
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
     pub fn enable_idle_pulse(&self) {
@@ -433,7 +504,8 @@ impl AuthenticatedApplicationPeerV1 {
     /// The caller already drained changes before starting its confirmation.
     /// Observe, but never consume, the new authenticated subscription pulse.
     pub fn carrier_pulse_pending(&self) -> bool {
-        self.source.is_none() && self.is_current()
+        self.source.is_none()
+            && self.is_current()
             && self.changes.load(std::sync::atomic::Ordering::Acquire) & IDLE_PULSE != 0
     }
     pub fn id(&self) -> &str {
@@ -707,11 +779,16 @@ impl NativeApplicationDispatcherV1 {
                 }
             }
             if let Some(reply) = &job.reply {
-                if link.try_send_until(job.peer, self.route.stream, reply, now, job.deadline)
-                    .context(DispatchStep("reply"))? {
+                if link
+                    .try_send_until(job.peer, self.route.stream, reply, now, job.deadline)
+                    .context(DispatchStep("reply"))?
+                {
                     if let Some(binding) = self.bindings.get_mut(&job.peer) {
                         if job.sequence == 0 && binding.peer.authenticated_udp_source().is_some() {
-                            timing::record("application", format_args!("udp-first-reply-queued bytes={}", reply.byte_len()));
+                            timing::record(
+                                "application",
+                                format_args!("udp-first-reply-queued bytes={}", reply.byte_len()),
+                            );
                         }
                         binding.busy = false;
                     }
@@ -723,15 +800,25 @@ impl NativeApplicationDispatcherV1 {
             index += 1;
         }
         for (&index, binding) in &mut self.bindings {
-            if !binding.peer.is_current() { continue; }
-            let pulse_enabled = binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire);
+            if !binding.peer.is_current() {
+                continue;
+            }
+            let pulse_enabled = binding
+                .peer
+                .pulse
+                .load(std::sync::atomic::Ordering::Acquire);
             // Give the server one head start half a pulse before corroboration.
             // A failed dial never counts as liveness; only fresh authenticated
             // reverse input can rearm. No standby or directory is required.
-            if !binding.busy && !binding.reverse_attempted
-                && binding.peer.reverse_dial.load(std::sync::atomic::Ordering::Acquire)
-                && binding.last_reverse.is_some_and(|at|
-                    now.saturating_duration_since(at) >= PULSE_INTERVAL + PULSE_INTERVAL / 2)
+            if !binding.busy
+                && !binding.reverse_attempted
+                && binding
+                    .peer
+                    .reverse_dial
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && binding.last_reverse.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= PULSE_INTERVAL + PULSE_INTERVAL / 2
+                })
                 && link.peer_last_authenticated(index).is_some_and(|t| {
                     let age = now.saturating_duration_since(t);
                     age >= PULSE_INTERVAL && age < DEADLINE
@@ -743,7 +830,12 @@ impl NativeApplicationDispatcherV1 {
                 }
             }
             if !binding.busy && lost_reverse_pulse(&mut binding.last_reverse, now) {
-                if let Some(target) = binding.peer.recovery.get().filter(|t| t.validity.is_current()) {
+                if let Some(target) = binding
+                    .peer
+                    .recovery
+                    .get()
+                    .filter(|t| t.validity.is_current())
+                {
                     if let Some(changes) = target.changes.upgrade() {
                         changes.fetch_or(target.bit, std::sync::atomic::Ordering::Release);
                     }
@@ -751,8 +843,13 @@ impl NativeApplicationDispatcherV1 {
             }
             // Hold business invalidations until the reply. Control pulses
             // have a separate sequence and must not wait for a worker.
-            let mut bits = if binding.busy { 0 } else { binding.peer.take_changes() };
-            if bits == 0 && pulse_enabled
+            let mut bits = if binding.busy {
+                0
+            } else {
+                binding.peer.take_changes()
+            };
+            if bits == 0
+                && pulse_enabled
                 && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
                 && link.peer_last_authenticated(index).is_some_and(|last| {
                     // A reverse ACK proves inbound liveness, not that the
@@ -765,18 +862,25 @@ impl NativeApplicationDispatcherV1 {
             if bits == 0 {
                 continue;
             }
-            let idle = pulse_enabled && bits == IDLE_PULSE
-                && binding.peer.separate_pulses.load(std::sync::atomic::Ordering::Acquire);
+            let idle = pulse_enabled
+                && bits == IDLE_PULSE
+                && binding
+                    .peer
+                    .separate_pulses
+                    .load(std::sync::atomic::Ordering::Acquire);
             let (kind, sequence, ttl) = if idle {
                 (PULSE, &mut binding.pulse_sequence, PULSE_INTERVAL)
             } else {
                 (CHANGED, &mut binding.change_sequence, DEADLINE)
             };
             let notice = encode(kind, binding.session, *sequence, &[bits], self.route.domain)?;
-            if link.try_send_until(index, self.route.stream, &notice, now, now + ttl)
-                .context(DispatchStep("notice"))? {
+            if link
+                .try_send_until(index, self.route.stream, &notice, now, now + ttl)
+                .context(DispatchStep("notice"))?
+            {
                 binding.last_notice = now;
-                *sequence = sequence.checked_add(1)
+                *sequence = sequence
+                    .checked_add(1)
                     .context("change sequence exhausted")?;
                 progress = true;
             } else if !idle {
@@ -824,7 +928,8 @@ impl NativeApplicationDispatcherV1 {
                 self.route.stream,
                 self.route.domain,
                 NativeApplicationRole::Service,
-            ).context(DispatchStep("attach"))?;
+            )
+            .context(DispatchStep("attach"))?;
             if binding.peer.authenticated_udp_source().is_some() {
                 timing::record("application", format_args!("udp-session-attached"));
             }
@@ -836,16 +941,29 @@ impl NativeApplicationDispatcherV1 {
             .expect("attached application peer");
         // Reverse pulses are control notices, never application requests. They
         // have their own sequence so a busy worker cannot consume a request ID.
-        if body.chunks.iter().flatten().take(8).copied().eq(CHANGED.iter().copied()) {
+        if body
+            .chunks
+            .iter()
+            .flatten()
+            .take(8)
+            .copied()
+            .eq(CHANGED.iter().copied())
+        {
             // Enqueued probes can expire before delivery. Only this stateless
             // control signal may skip gaps, never repeat or move backwards.
             let mut sequence = [0; 8];
-            for (byte, value) in sequence.iter_mut().zip(body.chunks.iter().flatten().skip(24)) {
+            for (byte, value) in sequence
+                .iter_mut()
+                .zip(body.chunks.iter().flatten().skip(24))
+            {
                 *byte = *value;
             }
             let sequence = u64::from_le_bytes(sequence);
             if binding.peer.authenticated_udp_source().is_some()
-                && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+                && binding
+                    .peer
+                    .pulse
+                    .load(std::sync::atomic::Ordering::Acquire)
                 && decode(body, binding.session, sequence)
                     .is_ok_and(|(kind, data)| &kind == CHANGED && data == [IDLE_PULSE])
                 && accept_idle_sequence(&mut binding.reverse_sequence, sequence)
@@ -854,7 +972,9 @@ impl NativeApplicationDispatcherV1 {
                 binding.reverse_attempted = false;
                 // A repair may follow a lost pulse or ACK. Only a new,
                 // authenticated sequence can elicit a prompt trial response.
-                if sequence < TRIAL_SEQUENCES || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
+                if sequence < TRIAL_SEQUENCES
+                    || now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
+                {
                     binding.peer.notify_change(IDLE_PULSE);
                 }
             }
@@ -928,7 +1048,11 @@ pub struct NativePulseTrial {
 impl NativePulseTrial {
     fn observe(&mut self, report: &NativeLinkPoll, notice: u64, now: Instant) -> bool {
         if let Some(pending) = &self.pending {
-            if let Some(done) = report.completed.iter().find(|c| Arc::ptr_eq(&c.body, pending)) {
+            if let Some(done) = report
+                .completed
+                .iter()
+                .find(|c| Arc::ptr_eq(&c.body, pending))
+            {
                 self.pending = None;
                 self.acknowledged = (done.state == ObjectSendState::Delivered).then_some(now);
                 if self.acknowledged.is_none() {
@@ -940,7 +1064,10 @@ impl NativePulseTrial {
         }
         // A later send is not evidence that the previous ACK expired.
         // Pair one fresh delivery with one authenticated forward advance.
-        if self.acknowledged.is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL) {
+        if self
+            .acknowledged
+            .is_some_and(|at| now.saturating_duration_since(at) >= PULSE_INTERVAL)
+        {
             self.acknowledged = None;
         }
         if self.acknowledged.is_none() || notice <= self.notice {
@@ -949,7 +1076,8 @@ impl NativePulseTrial {
         self.acknowledged = None;
         self.notice = notice;
         let previous = self.previous.replace(now);
-        !self.recovering || previous.is_some_and(|at| now.saturating_duration_since(at) < PULSE_INTERVAL * 2)
+        !self.recovering
+            || previous.is_some_and(|at| now.saturating_duration_since(at) < PULSE_INTERVAL * 2)
     }
 }
 
@@ -981,38 +1109,79 @@ impl NativeApplicationClientV1 {
 
     /// Arm a passive responder only for the original authenticated peer.
     /// No peer address or unverified key can be supplied by the caller.
-    pub fn listen_reverse(&self, link: &mut NativeObjectLink,
-        identity: &crate::product_overlay::TransportIdentity, now: Instant) -> Result<()> {
-        ensure!(self.pending.is_none() && self.peer == 0 && link.peer_count() == 1
-            && self.authenticated_peer()?.authenticated_udp_source().is_some()
-            && self.binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
-            && link.session_id(0) == Some(self.binding.session), "reverse listener not idle");
+    pub fn listen_reverse(
+        &self,
+        link: &mut NativeObjectLink,
+        identity: &crate::product_overlay::TransportIdentity,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.pending.is_none()
+                && self.peer == 0
+                && link.peer_count() == 1
+                && self
+                    .authenticated_peer()?
+                    .authenticated_udp_source()
+                    .is_some()
+                && self
+                    .binding
+                    .peer
+                    .pulse
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && link.session_id(0) == Some(self.binding.session),
+            "reverse listener not idle"
+        );
         link.reverse_application(0, Some(identity), now)
     }
 
     /// A fresh Finished permits login only. Never inherit business permissions.
     pub fn take_reverse(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<bool> {
-        ensure!(!self.failed && self.pending.is_none() && self.peer == 0 && link.peer_count() == 1
-            && self.binding.peer.is_current() && link.session_id(0) == Some(self.binding.session),
-            "reverse handoff not idle");
-        if !link.finish_reverse_application(now)? { return Ok(false); }
+        ensure!(
+            !self.failed
+                && self.pending.is_none()
+                && self.peer == 0
+                && link.peer_count() == 1
+                && self.binding.peer.is_current()
+                && link.session_id(0) == Some(self.binding.session),
+            "reverse handoff not idle"
+        );
+        if !link.finish_reverse_application(now)? {
+            return Ok(false);
+        }
         *self = Self::attach(link, 0, self.stream, self.domain)?;
         Ok(true)
     }
 
     /// Reopen a quiet UDP return path without resending any business frame.
     /// Only inbound authenticated traffic advances the owner's liveness clock.
-    pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
+    pub fn probe_idle_subscription(
+        &mut self,
+        link: &mut NativeObjectLink,
+        now: Instant,
+    ) -> Result<()> {
         self.send_pulse(link, now, None).map(|_| ())
     }
 
     pub fn begin_pulse_trial(&self, recovering: bool) -> Result<NativePulseTrial> {
-        ensure!(self.pending.is_none() && self.authenticated_peer()?.authenticated_udp_source().is_some()
-            && self.binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire),
-            "native trial requires an idle negotiated subscription");
+        ensure!(
+            self.pending.is_none()
+                && self
+                    .authenticated_peer()?
+                    .authenticated_udp_source()
+                    .is_some()
+                && self
+                    .binding
+                    .peer
+                    .pulse
+                    .load(std::sync::atomic::Ordering::Acquire),
+            "native trial requires an idle negotiated subscription"
+        );
         Ok(NativePulseTrial {
             session: self.binding.session,
-            notice: self.binding.change_sequence.saturating_add(self.binding.pulse_sequence),
+            notice: self
+                .binding
+                .change_sequence
+                .saturating_add(self.binding.pulse_sequence),
             pending: None,
             acknowledged: None,
             previous: None,
@@ -1022,11 +1191,23 @@ impl NativeApplicationClientV1 {
 
     /// Call after poll_subscribed. Its validated sequence advances independently
     /// of outbound delivery. Leave real change bits queued for the owner.
-    pub fn poll_pulse_trial(&mut self, link: &mut NativeObjectLink, trial: &mut NativePulseTrial,
-        report: &NativeLinkPoll, now: Instant) -> Result<bool> {
-        ensure!(self.pending.is_none() && self.authenticated_peer()?.session_id() == trial.session
-            && link.application_session_id(self.peer) == Some(trial.session), "native trial retired");
-        let notices = self.binding.change_sequence.saturating_add(self.binding.pulse_sequence);
+    pub fn poll_pulse_trial(
+        &mut self,
+        link: &mut NativeObjectLink,
+        trial: &mut NativePulseTrial,
+        report: &NativeLinkPoll,
+        now: Instant,
+    ) -> Result<bool> {
+        ensure!(
+            self.pending.is_none()
+                && self.authenticated_peer()?.session_id() == trial.session
+                && link.application_session_id(self.peer) == Some(trial.session),
+            "native trial retired"
+        );
+        let notices = self
+            .binding
+            .change_sequence
+            .saturating_add(self.binding.pulse_sequence);
         if trial.observe(report, notices, now) {
             return Ok(true);
         }
@@ -1038,7 +1219,12 @@ impl NativeApplicationClientV1 {
         Ok(false)
     }
 
-    fn send_pulse(&mut self, link: &mut NativeObjectLink, now: Instant, trial: Option<bool>) -> Result<Option<Arc<OutgoingMessage>>> {
+    fn send_pulse(
+        &mut self,
+        link: &mut NativeObjectLink,
+        now: Instant,
+        trial: Option<bool>,
+    ) -> Result<Option<Arc<OutgoingMessage>>> {
         let binding = &mut self.binding;
         if self.failed || !binding.peer.is_current()
             || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
@@ -1051,10 +1237,18 @@ impl NativeApplicationClientV1 {
         {
             return Ok(None);
         }
-        let notice = encode(CHANGED, binding.session, binding.reverse_sequence, &[IDLE_PULSE], self.domain)?;
+        let notice = encode(
+            CHANGED,
+            binding.session,
+            binding.reverse_sequence,
+            &[IDLE_PULSE],
+            self.domain,
+        )?;
         if link.try_send_until(self.peer, self.stream, &notice, now, now + PULSE_INTERVAL)? {
             binding.last_notice = now;
-            binding.reverse_sequence = binding.reverse_sequence.checked_add(1)
+            binding.reverse_sequence = binding
+                .reverse_sequence
+                .checked_add(1)
                 .context("reverse pulse sequence exhausted")?;
             return Ok(Some(notice));
         }
@@ -1131,18 +1325,34 @@ impl NativeApplicationClientV1 {
         let Some(body) = link.poll_complete(self.stream, now, 32)? else {
             return Ok(None);
         };
-        if self.binding.peer.separate_pulses.load(std::sync::atomic::Ordering::Acquire)
-            && body.chunks.iter().flatten().take(8).copied().eq(PULSE.iter().copied()) {
-            ensure!(body.peer == self.binding.peer.id
-                && link.application_session_id(self.peer) == Some(self.binding.session),
-                "pulse peer mismatch");
+        if self
+            .binding
+            .peer
+            .separate_pulses
+            .load(std::sync::atomic::Ordering::Acquire)
+            && body
+                .chunks
+                .iter()
+                .flatten()
+                .take(8)
+                .copied()
+                .eq(PULSE.iter().copied())
+        {
+            ensure!(
+                body.peer == self.binding.peer.id
+                    && link.application_session_id(self.peer) == Some(self.binding.session),
+                "pulse peer mismatch"
+            );
             let mut seq = [0; 8];
             for (byte, value) in seq.iter_mut().zip(body.chunks.iter().flatten().skip(24)) {
                 *byte = *value;
             }
             let seq = u64::from_le_bytes(seq);
             let (kind, payload) = decode(body, self.binding.session, seq)?;
-            ensure!(&kind == PULSE && payload == [IDLE_PULSE], "invalid idle pulse");
+            ensure!(
+                &kind == PULSE && payload == [IDLE_PULSE],
+                "invalid idle pulse"
+            );
             if accept_idle_sequence(&mut self.binding.pulse_sequence, seq) {
                 self.binding.peer.notify_change(IDLE_PULSE);
             }

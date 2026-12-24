@@ -188,7 +188,11 @@ impl Sender {
         }
         // Even a full sweep should start with the reported holes. The mask
         // is only a hint: retain every other slot once, in rotated order.
-        .or_else(|| holes.chain(rotated.filter(|&i| seen & (1 << i) != 0)).nth(self.next_part))
+        .or_else(|| {
+            holes
+                .chain(rotated.filter(|&i| seen & (1 << i) != 0))
+                .nth(self.next_part)
+        })
         .context("invalid handshake send slot")?;
         out.push(index as u8);
         let start = index * CHUNK;

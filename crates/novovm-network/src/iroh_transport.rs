@@ -700,8 +700,14 @@ impl IrohConfigV1 {
     /// the explicitly configured DNS resolver can still send UDP queries.
     #[cfg(windows)]
     pub fn physical_relay(&mut self, port: u16, password: &str) -> Result<&str> {
-        ensure!(self.relay_only && self.relays.len() == 1 && port != 0, "single relay required");
-        ensure!(password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()), "invalid local token");
+        ensure!(
+            self.relay_only && self.relays.len() == 1 && port != 0,
+            "single relay required"
+        );
+        ensure!(
+            password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid local token"
+        );
         self.relay_loopback = Some((port, password.to_owned()));
         self.relays[0].host_str().context("missing relay host")
     }
@@ -1430,9 +1436,15 @@ async fn bind_carrier_endpoint(
     // Only explicit platform-owned distribution services use a retained key.
     #[cfg(windows)]
     if let Some((port, token)) = &config.relay_loopback {
-        ensure!(config.relay_only && config.relays.len() == 1, "invalid physical relay scope");
-        builder = builder.proxy_url(format!("http://acode:{token}@127.0.0.1:{port}/").parse()
-            .map_err(|_| anyhow::anyhow!("invalid local connector"))?);
+        ensure!(
+            config.relay_only && config.relays.len() == 1,
+            "invalid physical relay scope"
+        );
+        builder = builder.proxy_url(
+            format!("http://acode:{token}@127.0.0.1:{port}/")
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid local connector"))?,
+        );
     }
     // Default clients and rendezvous epochs still generate fresh identities.
     if let Some(key) = &config.service_identity {

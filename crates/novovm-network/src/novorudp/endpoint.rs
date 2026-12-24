@@ -177,7 +177,8 @@ pub struct NativePoll {
 impl NativePoll {
     fn observe_send(&mut self, handshake: &NativeHandshake, now: Instant) {
         if let Some(due) = handshake.pending_send(now) {
-            self.next_handshake_send = Some(self.next_handshake_send.map_or(due, |old| old.min(due)));
+            self.next_handshake_send =
+                Some(self.next_handshake_send.map_or(due, |old| old.min(due)));
         }
     }
 
@@ -1045,7 +1046,10 @@ impl NativeEndpoint {
 
     #[cfg(feature = "iroh-transport")]
     pub fn accept_binding_handoff(&mut self, handoff: super::stun::Handoff) -> Result<()> {
-        anyhow::ensure!(self.stun.is_none() && self.local_addr()? == handoff.0, "binding socket mismatch");
+        anyhow::ensure!(
+            self.stun.is_none() && self.local_addr()? == handoff.0,
+            "binding socket mismatch"
+        );
         self.stun = Some(handoff.1);
         Ok(())
     }
