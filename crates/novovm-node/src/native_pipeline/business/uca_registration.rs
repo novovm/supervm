@@ -192,11 +192,17 @@ pub const DEFERRED_ENROLLMENT_VERSION: u32 = 16;
 pub(crate) fn deferred_effect_contract(
     policy: &super::direct_nov_fee::DirectNovFeePolicy,
 ) -> Result<NodeHash> {
-    Ok(Sha256::new()
+    Ok(deferred_effect_from_parent(phone_recovery_effect_contract(
+        policy,
+    )?))
+}
+
+pub(crate) fn deferred_effect_from_parent(previous: NodeHash) -> NodeHash {
+    Sha256::new()
         .chain_update(b"novovm/uca/v16/ordered-identity-and-deferred-reward/v1")
-        .chain_update(phone_recovery_effect_contract(policy)?)
+        .chain_update(previous)
         .finalize()
-        .into())
+        .into()
 }
 
 pub(crate) fn supports_deferred_enrollment(context: &BatchContext) -> bool {

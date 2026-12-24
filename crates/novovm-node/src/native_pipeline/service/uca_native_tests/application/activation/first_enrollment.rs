@@ -2300,6 +2300,7 @@ fn verify_offline(
         state,
     )?;
     assert_eq!(producer.first_enrollment_origin(raw)?, Some(origin));
+    assert!(!producer.supports_deferred_enrollment_at_latest_finalized(None)?);
     assert!(producer.finalized_enrollment_identity(&[]).is_err());
     let (local, proof) = producer
         .finalized_enrollment_identity(raw)?

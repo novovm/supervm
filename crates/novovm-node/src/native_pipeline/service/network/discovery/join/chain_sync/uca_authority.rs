@@ -98,6 +98,8 @@ struct AcceptedHead {
     phone_replacement: bool,
     phone_recovery: bool,
     first_enrollment: bool,
+    enrollment_rules: novovm_consensus::round_bft::wire::activation::BusinessRules,
+    deferred_enrollment: bool,
     transaction_count: u64,
 }
 
@@ -306,6 +308,8 @@ impl InstalledUcaAuthority {
             );
         }
         let accepted = AcceptedHead {
+            enrollment_rules: crate::native_pipeline::consensus::business_activation::rules(certified.execution_context()),
+            deferred_enrollment: crate::native_pipeline::business::uca_registration::supports_deferred_enrollment(certified.execution_context()),
             parent,
             point,
             timestamp_ms: certified.execution_context().timestamp_unix_ms,

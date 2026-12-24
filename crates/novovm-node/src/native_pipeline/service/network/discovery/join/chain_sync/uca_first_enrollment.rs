@@ -778,6 +778,77 @@ impl InstalledUcaAuthority {
         Ok(accepted.first_enrollment)
     }
 
+    /// Certified chain capability only. This does not attest that an individual
+    /// ingress is online, or that any request has been received.
+    /// A V14 parent needs the approved transition for the very next height.
+    /// A later payment head can use the same certificate and its finalized boundary.
+    pub fn supports_deferred_enrollment_at_latest_finalized(
+        &self,
+        activation: Option<
+            &crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+        >,
+    ) -> Result<bool> {
+        use crate::native_pipeline::business::uca_registration as reg;
+        use novovm_protocol::nov_network;
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let latest = self.certified_head(self.domain, height, policy, &header)?;
+        let supported = if let Some(cert) = activation {
+            let a = cert.activation;
+            ensure!(
+                self.domain == (nov_network::CHAIN_ID, nov_network::GENESIS)
+                    && self.protocol == nov_network::PROTOCOL
+                    && cert.predecessor.is_none()
+                    && cert.private_payment_profile.is_none()
+                    && a.context.height > 2
+                    && a.previous.semantic_version == reg::PHONE_RECOVERY_SEMANTIC_VERSION
+                    && a.previous.program == reg::phone_recovery_program_id()
+                    && a.previous.receipts == reg::founder_enrollment_receipt_codec()
+                    && a.next.semantic_version == reg::DEFERRED_ENROLLMENT_VERSION
+                    && a.next.program == a.previous.program
+                    && a.next.receipts == a.previous.receipts
+                    && a.next.effects == reg::deferred_effect_from_parent(a.previous.effects),
+                "unexpected deferred enrollment activation"
+            );
+            let before =
+                NonZeroU64::new(a.context.height - 1).context("missing activation parent")?;
+            ensure!(before <= height, "activation parent is not yet certified");
+            let parent = if before == height {
+                latest
+            } else {
+                self.certified_head(
+                    self.domain,
+                    before,
+                    EvidencePolicy::Historical,
+                    &self.local_header(before)?,
+                )?
+            };
+            self.verifier.verify_business_activation(
+                cert,
+                &parent.point,
+                parent.enrollment_rules,
+            )?;
+            if before < height {
+                let at = NonZeroU64::new(a.context.height).context("missing boundary")?;
+                let boundary = self
+                    .verifier
+                    .verify_header(&self.local_header(at)?, &parent.point)?;
+                ensure!(
+                    crate::native_pipeline::consensus::business_activation::rules(
+                        boundary.execution_context()
+                    ) == a.next,
+                    "finalized boundary did not activate deferred enrollment"
+                );
+            }
+            true
+        } else {
+            latest.deferred_enrollment
+        };
+        self.confirm_fresh_head(latest, policy, &header)?;
+        Ok(supported)
+    }
+
     /// Resolve a previously submitted request using the independently verified
     /// state cache. The caller owns synchronization via the existing connection.
     pub fn first_enrollment_origin(&self, raw: &[u8]) -> Result<Option<UcaOriginV1>> {
