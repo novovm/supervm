@@ -118,26 +118,42 @@ fn run() -> anyhow::Result<serde_json::Value> {
     guard.try_lock()?;
     let device = dir.join("enrollment.device");
     let receiving = dir.join("enrollment.receiving");
+    let identity_retained = dir.join("enrollment.identity").try_exists()?;
     let retained = dir.join("enrollment.review").try_exists()?;
     let sent = dir.join("enrollment.delivery").try_exists()?;
     let sealed = dir.join("enrollment.sealed").try_exists()?;
-    ensure!(retained || (!sent && !sealed), "restore original review");
+    ensure!(
+        !identity_retained || !retained,
+        "conflicting enrollment records"
+    );
+    ensure!(
+        identity_retained || retained || (!sent && !sealed),
+        "restore original review"
+    );
     let vault = input.treasury;
     if input.action == "keys" {
         ensure!(
-            !retained && input.signature.is_none() && input.digest.is_none(),
+            !identity_retained && !retained && input.signature.is_none() && input.digest.is_none(),
             "request retained"
         );
         let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
         let (device, receiving) = authority.enrollment_public_keys(&device, &receiving, true)?;
         return Ok(json!({"device":device,"receiving":receiving,"treasury":vault.account}));
     }
-    let raw = if !retained {
+    let mut identity_only = identity_retained;
+    let raw = if identity_retained {
+        ensure!(
+            input.signature.is_none(),
+            "identity request already retained"
+        );
+        retained_identity(dir)?
+    } else if !retained {
         ensure!(
             input.action == "prove" && input.digest.is_none(),
             "missing reviewed packet"
         );
         let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+        identity_only = authority.supports_deferred_enrollment_at_latest_finalized(None)?;
         let completed = authority.complete_isolated_enrollment(
             &input.public,
             input
@@ -149,7 +165,12 @@ fn run() -> anyhow::Result<serde_json::Value> {
             vault.account,
             input.height,
         )?;
-        retain_reviewed(dir, Some(&completed.signed.context("unsigned enrollment")?))?
+        let signed = zeroize::Zeroizing::new(completed.signed.context("unsigned enrollment")?);
+        if identity_only {
+            signed
+        } else {
+            retain_reviewed(dir, Some(&signed))?
+        }
     } else {
         retain_reviewed(dir, None)?
     };
@@ -169,6 +190,29 @@ fn run() -> anyhow::Result<serde_json::Value> {
         reviewed_request: &raw,
         view: &view,
     };
+    if identity_only {
+        match input.action.as_str() {
+            "prove" | "verify-retained" => {
+                ensure!(input.digest.is_none(), "unexpected request digest");
+                let (digest, delivery) = if identity_retained {
+                    owner.identity_status()?
+                } else {
+                    (owner.prepare_identity(None)?, false)
+                };
+                return Ok(json!({"digest":digest,"delivery":delivery}));
+            }
+            "check" | "submit" => {
+                ensure!(identity_retained, "missing identity request");
+                return owner.check_or_submit_identity(
+                    input.digest.context("missing identity request digest")?,
+                    input.action == "submit",
+                    None,
+                );
+            }
+            "certify" => ensure!(identity_retained, "missing identity request"),
+            _ => anyhow::bail!("unsupported identity action"),
+        }
+    }
     match input.action.as_str() {
         "verify-retained" => {
             ensure!(
@@ -200,11 +244,15 @@ fn run() -> anyhow::Result<serde_json::Value> {
         }
         "certify" => {
             use sha2::{Digest, Sha256};
-            let packet = novovm_wallet::enrollment_reward::reopen_windows_enrollment(
-                &dir.join("enrollment.sealed"),
-                &raw,
-                &view,
-            )?;
+            let packet = if identity_only {
+                raw
+            } else {
+                novovm_wallet::enrollment_reward::reopen_windows_enrollment(
+                    &dir.join("enrollment.sealed"),
+                    &raw,
+                    &view,
+                )?
+            };
             ensure!(
                 Some(<[u8; 32]>::from(Sha256::digest(&*packet))) == input.digest,
                 "packet changed"
