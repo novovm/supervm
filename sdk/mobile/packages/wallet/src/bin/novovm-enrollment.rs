@@ -84,11 +84,18 @@ fn run() -> anyhow::Result<serde_json::Value> {
         treasury: GenesisView,
         signature: Option<Vec<u8>>,
         digest: Option<[u8; 32]>,
+        activation: Option<String>,
     }
     let mut bytes = Vec::new();
     std::io::stdin().take(131073).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 131072, "oversized input");
     let input: Input = serde_json::from_slice(&bytes)?;
+    let activation = input
+        .activation
+        .as_deref()
+        .map(serde_json::from_str::<BusinessActivationConfig>)
+        .transpose()
+        .context("invalid enrollment activation certificate")?;
     let dir = &input.directory;
     ensure!(
         dir.is_absolute() && dir.is_dir() && input.public.len() == 1952,
@@ -153,7 +160,8 @@ fn run() -> anyhow::Result<serde_json::Value> {
             "missing reviewed packet"
         );
         let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
-        identity_only = authority.supports_deferred_enrollment_at_latest_finalized(None)?;
+        identity_only =
+            authority.supports_deferred_enrollment_at_latest_finalized(activation.as_ref())?;
         let completed = authority.complete_isolated_enrollment(
             &input.public,
             input
@@ -197,7 +205,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 let (digest, delivery) = if identity_retained {
                     owner.identity_status()?
                 } else {
-                    (owner.prepare_identity(None)?, false)
+                    (owner.prepare_identity(activation.as_ref())?, false)
                 };
                 return Ok(json!({"digest":digest,"delivery":delivery}));
             }
@@ -206,7 +214,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 return owner.check_or_submit_identity(
                     input.digest.context("missing identity request digest")?,
                     input.action == "submit",
-                    None,
+                    activation.as_ref(),
                 );
             }
             "certify" => ensure!(identity_retained, "missing identity request"),
