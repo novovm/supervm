@@ -792,7 +792,7 @@ impl InstalledNovRecipientState {
         let ctx = &parsed.context;
         ensure!(
             parsed.recovery_proofs.is_some()
-                && ctx.position.index == 0
+                && ctx.position.height >= 2
                 && ctx.position.height <= at.height,
             "unconfirmed enrollment position or missing recovery proofs"
         );

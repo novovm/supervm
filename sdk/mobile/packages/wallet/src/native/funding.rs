@@ -458,13 +458,18 @@ impl<'a> LocalRecoveryBody<'a> {
     /// Select the applicant slot locally. Only the certified inventory read
     /// below can establish its provenance, opening and unspent status.
     pub fn first_reward(raw: &'a [u8]) -> Result<Self> {
-        Self::enrollment_reward(raw, 0)
+        Self::select_reward(raw, 0, true)
     }
 
     /// Select the original applicant output at the expected paid prefix.
     /// Inventory reads still require a matching certified issuance record.
     pub fn enrollment_reward(raw: &'a [u8], prior_count: u64) -> Result<Self> {
+        Self::select_reward(raw, prior_count, false)
+    }
+
+    fn select_reward(raw: &'a [u8], prior_count: u64, first_only: bool) -> Result<Self> {
         use novovm_protocol::native_economics::reward::packet;
+        use novovm_protocol::nov_network::{CHAIN_ID, GENESIS};
         ensure!(
             packet::is_packet(raw) && packet::bounded_wire(raw),
             "invalid enrollment envelope"
@@ -473,8 +478,12 @@ impl<'a> LocalRecoveryBody<'a> {
         ensure!(
             parsed.recovery_proofs.is_some()
                 && parsed.context.prior_count == prior_count
-                && parsed.context.position.height.checked_sub(2).is_some_and(|max| prior_count <= max)
-                && parsed.context.position.index == 0,
+                && parsed.context.position.height >= 2
+                // A batch can assign several positions at one height. The
+                // resolver authenticates the spent ticket before crediting.
+                && ((parsed.context.position.index == 0
+                    && prior_count <= parsed.context.position.height - 2)
+                    || (!first_only && (parsed.context.chain, parsed.context.genesis) == (CHAIN_ID, GENESIS))),
             "expected enrollment prefix and recovery proofs"
         );
         Ok(Self {

@@ -9,6 +9,89 @@ use std::collections::BTreeSet;
 pub(crate) fn ticket_key(origin: UcaOriginV1) -> Vec<u8> {
     ticket(origin)
 }
+/// Only a certified state reader may supply this lookup. The caller must
+/// independently verify origin and the original signatures.
+pub(crate) fn reserved_rank(
+    reviewed: &[u8],
+    position: UcaOriginV1,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<(NodeHash, u64)> {
+    use novovm_protocol::nov_network::{CHAIN_ID, GENESIS};
+    let signed = SignedEconomicEnrollmentV1::decode(reviewed)?;
+    let (_, binding) = signed.check_shape()?;
+    ensure!(
+        binding.chain_id == CHAIN_ID
+            && binding.genesis == GENESIS
+            && signed.sponsor.is_none()
+            && signed.founder_asset_account.is_none(),
+        "invalid reward request"
+    );
+    let bytes = read(&ticket(position))?
+        .ok_or_else(|| anyhow::anyhow!("no finalized reward reservation"))?;
+    let fields: (u64, NodeHash, NodeHash, NodeHash) = postcard::from_bytes(&bytes)?;
+    ensure!(
+        postcard::to_allocvec(&fields)? == bytes
+            && fields.1 == NodeHash::from(Sha256::digest(reviewed))
+            && fields.2 == binding.enrollment_intent_digest
+            && fields.3 == binding.receiving_key_ref,
+        "reservation does not match request"
+    );
+    let (credential, public) = read_issued_credential(
+        CHAIN_ID,
+        &GENESIS,
+        ProofPositionV2::receiving(position),
+        &mut read,
+    )?;
+    ensure!(
+        credential.enrollment_hash == fields.1
+            && credential.account == binding.receiving_account()?
+            && public == signed.receiving_public_key,
+        "wrong enrollment recipient"
+    );
+    let total = u64::from_be_bytes(
+        read(&counter())?
+            .ok_or_else(|| anyhow::anyhow!("missing reservation count"))?
+            .as_slice()
+            .try_into()?,
+    );
+    private_economy::RewardSupply::capture(PIN, read)?.settle(fields.0, total)?;
+    Ok((PIN, fields.0))
+}
+
+pub(crate) fn verify_reserved(
+    owner: &AoemExecFacade,
+    raw: &[u8],
+    reviewed: &[u8],
+    parent: NodeHash,
+    position: UcaOriginV1,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
+    let (pin, rank) = reserved_rank(reviewed, position, &mut read)?;
+    let p = packet::decode(raw)?;
+    let c = &p.context;
+    ensure!(
+        raw.starts_with(b"NUIR\x08\x41")
+            && (c.chain, c.genesis)
+                == (
+                    novovm_protocol::nov_network::CHAIN_ID,
+                    novovm_protocol::nov_network::GENESIS
+                )
+            && p.request == reviewed
+            && c.parent == parent
+            && c.position == position
+            && p.economic_pin == pin
+            && c.prior_count == rank,
+        "stale reward or different reservation"
+    );
+    let signed = SignedEconomicEnrollmentV1::decode(reviewed)?;
+    let (_, binding) = signed.check_shape()?;
+    let proof = owner.verify_paid_first_enrollment(&signed, c.chain, c.genesis, position.height)?;
+    let payment = PaidEnrollment::verify(owner, signed, &proof, binding)?;
+    payment.check_reward_signatures(owner, &p)?;
+    payment.authenticate_treasury(c.chain, c.genesis, &p, read)?;
+    PaidEnrollment::verify_reward_proofs(owner, &p, &p.recovery_instances(rank)?)
+}
+
 pub(crate) struct Settlement {
     payment: PaidEnrollment,
     raw_hash: NodeHash,
