@@ -5,6 +5,7 @@ use super::{check_private_path, reopen_windows_enrollment, EnrollmentRewardReque
 use crate::NovNoteViewingKeyV1;
 use anyhow::{ensure, Context, Result};
 use novovm_exec::AoemExecFacade;
+pub use novovm_node::native_pipeline::consensus::business_activation::BusinessActivationConfig;
 use novovm_node::native_pipeline::service::network::{
     run_installed_uca_registration, submit_reviewed_registration, InstalledUcaAuthority,
 };
@@ -18,7 +19,11 @@ pub fn enrollment_view(directory: &Path, create: bool) -> Result<NovNoteViewingK
     let raw = if create && !path.try_exists()? {
         ensure!(
             !directory.join("enrollment.sealed").try_exists()?
-                && !directory.join("enrollment.delivery").try_exists()?,
+                && !directory.join("enrollment.delivery").try_exists()?
+                && !directory.join("enrollment.identity").try_exists()?
+                && !directory
+                    .join("enrollment.identity.delivery")
+                    .try_exists()?,
             "missing original view"
         );
         let view = NovNoteViewingKeyV1::generate()?;
@@ -42,6 +47,13 @@ pub fn retain_reviewed(
     directory: &Path,
     request: Option<&[u8]>,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    ensure!(
+        !directory.join("enrollment.identity").try_exists()?
+            && !directory
+                .join("enrollment.identity.delivery")
+                .try_exists()?,
+        "separate identity already retained"
+    );
     let path = directory.join("enrollment.review");
     if let Some(raw) = request {
         novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(raw)?;
@@ -56,6 +68,33 @@ pub fn retain_reviewed(
     }
 }
 
+fn identity_request(raw: &[u8]) -> Result<()> {
+    use novovm_protocol::{
+        native_economics::SignedEconomicEnrollmentV1,
+        nov_network::{CHAIN_ID, GENESIS},
+    };
+    let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+    let (_, binding) = signed.check_shape()?;
+    ensure!(
+        (binding.chain_id, binding.genesis) == (CHAIN_ID, GENESIS)
+            && signed.sponsor.is_none()
+            && signed.founder_asset_account.is_none(),
+        "not a native ordinary enrollment"
+    );
+    Ok(())
+}
+
+/// Read the original reviewed identity, never an outer reward envelope.
+pub fn retained_identity(directory: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    ensure!(
+        !directory.join("enrollment.review").try_exists()?,
+        "mixed enrollment records"
+    );
+    let raw = super::read_protected_packet(&directory.join("enrollment.identity"))?;
+    identity_request(&raw)?;
+    Ok(raw)
+}
+
 pub struct InstalledEnrollment<'a> {
     pub profile: &'a Path,
     pub profile_sha256: &'a str,
@@ -65,6 +104,108 @@ pub struct InstalledEnrollment<'a> {
 }
 
 impl InstalledEnrollment<'_> {
+    fn require_deferred(&self, activation: Option<&BusinessActivationConfig>) -> Result<()> {
+        let view = enrollment_view(self.directory, false)?;
+        ensure!(
+            view.public_key() == self.view.public_key(),
+            "different enrollment view"
+        );
+        ensure!(
+            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+                .supports_deferred_enrollment_at_latest_finalized(activation)?,
+            "missing certified deferred enrollment boundary"
+        );
+        Ok(())
+    }
+
+    /// Retain the signed NUIR06 before assigning a number or proving a reward.
+    pub fn prepare_identity(
+        &self,
+        activation: Option<&BusinessActivationConfig>,
+    ) -> Result<[u8; 32]> {
+        let _guard = self.reserve()?;
+        self.require_deferred(activation)?;
+        identity_request(self.reviewed_request)?;
+        for name in [
+            "enrollment.review",
+            "enrollment.sealed",
+            "enrollment.delivery",
+            "enrollment.rejected",
+            "enrollment.continued",
+            "enrollment.identity.delivery",
+        ] {
+            let path = self.directory.join(name);
+            check_private_path(&path)?;
+            ensure!(!path.try_exists()?, "existing enrollment journal");
+        }
+        let raw = super::store_windows(
+            &self.directory.join("enrollment.identity"),
+            self.reviewed_request,
+        )?;
+        ensure!(
+            raw.as_slice() == self.reviewed_request,
+            "different retained identity"
+        );
+        Ok(Sha256::digest(&*raw).into())
+    }
+
+    fn identity_record(&self) -> Result<([u8; 32], bool)> {
+        let raw = retained_identity(self.directory)?;
+        ensure!(
+            raw.as_slice() == self.reviewed_request,
+            "different identity review"
+        );
+        let digest = Sha256::digest(&*raw).into();
+        let marker = self.directory.join("enrollment.identity.delivery");
+        check_private_path(&marker)?;
+        let sent = marker.try_exists()?;
+        if sent {
+            check_delivery(&marker, digest)?;
+        }
+        Ok((digest, sent))
+    }
+
+    /// Local delivery fence only. It never establishes finality or a balance.
+    pub fn identity_status(&self) -> Result<([u8; 32], bool)> {
+        let _guard = self.reserve()?;
+        self.identity_record()
+    }
+
+    pub fn check_or_submit_identity(
+        &self,
+        digest: [u8; 32],
+        submit: bool,
+        activation: Option<&BusinessActivationConfig>,
+    ) -> Result<serde_json::Value> {
+        let _guard = self.reserve()?;
+        let (actual, sent) = self.identity_record()?;
+        ensure!(actual == digest, "identity digest mismatch");
+        let dispatch = submit && !sent;
+        if dispatch {
+            self.require_deferred(activation)?;
+            for name in [
+                "enrollment.sealed",
+                "enrollment.delivery",
+                "enrollment.rejected",
+                "enrollment.continued",
+            ] {
+                ensure!(
+                    !self.directory.join(name).try_exists()?,
+                    "reward already retained"
+                );
+            }
+        }
+        let marker = self.directory.join("enrollment.identity.delivery");
+        self.exchange_raw(
+            self.reviewed_request,
+            digest,
+            dispatch,
+            sent,
+            marker.clone(),
+            marker,
+        )
+    }
+
     /// Windows app host entry. The treasury certificate is public. Its key
     /// and epoch are checked against the same parent as the enrollment.
     pub fn prepare_reviewed(
@@ -267,13 +408,46 @@ impl InstalledEnrollment<'_> {
         }
         let dispatch = submit && (!sent || resume);
         let target = if resume { continued } else { marker.clone() };
+        if dispatch {
+            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+                .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
+        }
+        let observed = self.exchange_raw(&raw, reviewed_digest, dispatch, sent, target, marker)?;
+        // Only an authenticated status for a previously fenced request
+        // can establish a rejection. Never infer it from NotRecent or I/O.
+        if sent
+            && !retried
+            && !prior_rejection
+            && observed
+                .pointer("/result/answer/UcaRegistration")
+                .and_then(|v| v.as_str())
+                == Some("RetryVerification")
+        {
+            let mut journal = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(rejected)?;
+            journal.write_all(&reviewed_digest)?;
+            journal.sync_all()?;
+        }
+        Ok(observed)
+    }
+    fn exchange_raw(
+        &self,
+        raw: &[u8],
+        reviewed_digest: [u8; 32],
+        dispatch: bool,
+        sent: bool,
+        target: std::path::PathBuf,
+        fence: std::path::PathBuf,
+    ) -> Result<serde_json::Value> {
         // Keep a read-only handle denying writes/deletion for both route lookup
         // and submission. The SDK operator reopens this file for each read.
         use std::os::windows::fs::OpenOptionsExt;
         let mut stage = tempfile::Builder::new()
             .prefix(".nuir-")
             .tempfile_in(self.directory)?;
-        stage.write_all(&raw)?;
+        stage.write_all(raw)?;
         stage.flush()?;
         let file = stage.into_temp_path();
         let held = OpenOptions::new().read(true).share_mode(1).open(&file)?;
@@ -305,11 +479,6 @@ impl InstalledEnrollment<'_> {
             journal.sync_all()?;
             Ok(())
         };
-        if dispatch {
-            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
-                .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
-        }
-        let fence = self.directory.join("enrollment.delivery");
         let observed = if dispatch {
             submit_reviewed_registration(self.profile, self.profile_sha256, &file, commit)
         } else {
@@ -332,23 +501,6 @@ impl InstalledEnrollment<'_> {
                 journal.write_all(&reviewed_digest)?;
                 journal.sync_all()?;
             }
-        }
-        // Only an authenticated status for a previously fenced request
-        // can establish a rejection. Never infer it from NotRecent or I/O.
-        if sent
-            && !retried
-            && !prior_rejection
-            && observed
-                .pointer("/result/answer/UcaRegistration")
-                .and_then(|v| v.as_str())
-                == Some("RetryVerification")
-        {
-            let mut journal = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(rejected)?;
-            journal.write_all(&reviewed_digest)?;
-            journal.sync_all()?;
         }
         Ok(observed)
     }
