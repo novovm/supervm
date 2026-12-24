@@ -882,7 +882,7 @@ fn native_business_schedule(
     {
         #[cfg(feature = "iroh-transport")]
         return super::consensus::business_activation::BusinessSchedule::resident_b2(
-            config, template,
+            config, template, validators,
         )
         .map(Arc::new)
         .map(Some);

@@ -98,7 +98,8 @@ impl ExecutionFollower {
             .as_ref()
             .is_some_and(|i| i.version == 4)
         {
-            let (schedule, profile) = BusinessSchedule::genesis_b2(&config, &template)?;
+            let (schedule, profile) =
+                BusinessSchedule::genesis_b2(&config, &template, &validators)?;
             (Some(schedule), Some(profile))
         } else {
             let schedule = config

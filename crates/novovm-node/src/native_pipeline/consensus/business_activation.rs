@@ -260,6 +260,18 @@ pub fn review_activation_for(
             persistent_device_grant_rules(policy)?
         }
         uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION => first_enrollment_rules(policy)?,
+        uca_registration::DEFERRED_ENROLLMENT_VERSION => {
+            ensure!(
+                config
+                    .uca_initialization
+                    .as_ref()
+                    .is_some_and(|init| init.version == 4)
+                    && config.business_activation.is_none()
+                    && preceding.height >= 1,
+                "V16 requires the original B2 enrollment schedule"
+            );
+            deferred_rules(policy)?
+        }
         _ => anyhow::bail!("unsupported target business version"),
     };
     review_activation_subject(config, runtime, preceding, header, next, None)
@@ -342,6 +354,12 @@ fn review_activation_subject(
         check_payment_parent(anchor.execution_context(), &genesis.policy)?;
     }
     let previous = rules(anchor.execution_context());
+    if next.semantic_version == uca_registration::DEFERRED_ENROLLMENT_VERSION {
+        ensure!(
+            is_original_b2(anchor.execution_context()) && previous == genesis_rules,
+            "deferred enrollment requires a certified V14 parent on the approved B2 domain"
+        );
+    }
     ensure!(
         next.semantic_version != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
             || previous == persistent_device_grant_rules(&genesis.policy)?,
@@ -409,6 +427,24 @@ fn review_activation_subject(
         signing_key_file: config.signing_key_file.clone(),
         predecessor,
         private_payment_profile,
+    })
+}
+
+fn is_original_b2(ctx: &BatchContext) -> bool {
+    use novovm_protocol::nov_network;
+    ctx.chain_id == nov_network::CHAIN_ID
+        && ctx.genesis_config_commitment == nov_network::GENESIS
+        && ctx.protocol_commitment == nov_network::PROTOCOL
+        && ctx.semantic_version == uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION
+        && uca_registration::supports_phone_recovery(ctx)
+}
+
+fn deferred_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::phone_recovery_program_id(),
+        semantic_version: uca_registration::DEFERRED_ENROLLMENT_VERSION,
+        effects: uca_registration::deferred_effect_contract(policy)?,
+        receipts: uca_registration::founder_enrollment_receipt_codec(),
     })
 }
 
@@ -496,6 +532,7 @@ impl BusinessSchedule {
     pub(crate) fn genesis_b2(
         config: &crate::native_pipeline::service::config::ResidentConfig,
         genesis: &BatchContext,
+        validators: &ValidatorSet,
     ) -> Result<(Self, PrivateNovPaymentActivationProfileV1)> {
         let init = config
             .uca_initialization
@@ -503,13 +540,33 @@ impl BusinessSchedule {
             .ok_or_else(|| anyhow::anyhow!("missing B2 initialization"))?;
         ensure!(
             init.version == 4
-                && config.business_activation.is_none()
                 && genesis.genesis_config_commitment == init.expected_signing_domain
                 && genesis.protocol_commitment == config.genesis.protocol_commitment,
             "wrong B2 genesis domain"
         );
         init.validate_manifest(&config.genesis)?;
         check_payment_parent(genesis, &config.genesis.policy)?;
+        let mut boundaries = Vec::new();
+        if let Some(cert) = &config.business_activation {
+            let a = cert.activation;
+            ensure!(
+                is_original_b2(genesis)
+                    && cert.predecessor.is_none()
+                    && cert.private_payment_profile.is_none()
+                    && a.context.chain_id == genesis.chain_id
+                    && a.context.genesis_config_commitment == genesis.genesis_config_commitment
+                    && a.context.protocol_commitment == genesis.protocol_commitment
+                    && a.context.height > 2
+                    && a.previous == rules(genesis)
+                    && a.next == deferred_rules(&config.genesis.policy)?,
+                "invalid B2 enrollment activation"
+            );
+            boundaries.push(VerifiedBusinessActivation::verify(
+                a,
+                &cert.approvals,
+                validators,
+            )?);
+        }
         let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis)?;
         let next = private_payment_business_rules(
             &profile.payment_rules(&config.genesis.policy)?,
@@ -521,7 +578,7 @@ impl BusinessSchedule {
                 genesis_timestamp_ms: genesis.timestamp_unix_ms,
                 genesis_rules: rules(genesis),
                 genesis_payment: Some(next),
-                boundaries: Vec::new(),
+                boundaries,
             },
             profile,
         ))
@@ -536,8 +593,9 @@ impl BusinessSchedule {
     pub(crate) fn resident_b2(
         config: &crate::native_pipeline::service::config::ResidentConfig,
         genesis: &BatchContext,
+        validators: &ValidatorSet,
     ) -> Result<Self> {
-        let (mut schedule, profile) = Self::genesis_b2(config, genesis)?;
+        let (mut schedule, profile) = Self::genesis_b2(config, genesis, validators)?;
         let library = &config.library;
         // The pin comes from the operator, never the peer or the library itself.
         let library_sha256 = std::env::var("NOVOVM_B2_AOEM_SHA256")
@@ -610,6 +668,7 @@ impl BusinessSchedule {
                 boundary.next.semantic_version,
                 uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
                     | uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+                    | uca_registration::DEFERRED_ENROLLMENT_VERSION
             )
         })
     }
@@ -759,7 +818,13 @@ impl BusinessSchedule {
         {
             return false;
         }
-        candidate.height == height && rules(candidate) == activation.next
+        candidate.height == height
+            && (rules(candidate) == activation.next
+                || (activation.next.semantic_version
+                    == uca_registration::DEFERRED_ENROLLMENT_VERSION
+                    && height > boundary
+                    && parent.height.checked_add(1) == Some(height)
+                    && self.genesis_payment_at(height) == Some(rules(candidate))))
     }
 }
 
@@ -771,6 +836,9 @@ pub(crate) fn matches_configured(
 ) -> bool {
     schedule.map_or_else(
         || {
+            if uca_registration::supports_deferred_enrollment(candidate) {
+                return false;
+            }
             if uca_registration::is_economic_enrollment_profile(candidate) {
                 return candidate.height == context.height
                     && parent.height.checked_add(1) == Some(candidate.height);
@@ -791,6 +859,116 @@ mod tests {
     use novovm_consensus::round_bft::{
         crypto::ConsensusSigner, test_vectors::FixtureSigningKey, wire::Validator,
     };
+
+    #[test]
+    fn deferred_boundary_preserves_parent_and_payment_rules() -> Result<()> {
+        use novovm_protocol::nov_network;
+        let policy = test_fee_policy();
+        let key = FixtureSigningKey::from_bytes(&[8; 32]);
+        let validator = Validator::new(key.public_key(), 1)?;
+        let set = ValidatorSet::new_for_test(nov_network::CHAIN_ID, 1, 1, vec![validator.clone()])?;
+        let parent = ParentPoint {
+            height: 4,
+            block_hash: [1; 32],
+            decision_hash: [2; 32],
+            state_root: [3; 32],
+            receipt_batch_commitment: [4; 32],
+            state_version: 4,
+        };
+        let boundary = Context {
+            chain_id: nov_network::CHAIN_ID,
+            genesis_config_commitment: nov_network::GENESIS,
+            protocol_commitment: nov_network::PROTOCOL,
+            epoch: 1,
+            validator_set_hash: set.hash(),
+            height: 5,
+            parent_block_hash: parent.block_hash,
+            parent_decision_hash: parent.decision_hash,
+        };
+        let original = BatchContext {
+            chain_id: boundary.chain_id,
+            genesis_config_commitment: boundary.genesis_config_commitment,
+            protocol_commitment: boundary.protocol_commitment,
+            business_program: uca_registration::phone_recovery_program_id(),
+            semantic_version: uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION,
+            effect_contract: uca_registration::phone_recovery_effect_contract(&policy)?,
+            receipt_codec: uca_registration::founder_enrollment_receipt_codec(),
+            height: 5,
+            parent_height: 4,
+            parent_block_hash: parent.block_hash,
+            parent_state_root: parent.state_root,
+            parent_receipt_root: parent.receipt_batch_commitment,
+            parent_state_version: parent.state_version,
+            slot: 0,
+            timestamp_unix_ms: 5,
+        };
+        assert!(is_original_b2(&original));
+        assert!(!uca_registration::supports_deferred_enrollment(&original));
+        let a = BusinessActivation {
+            context: boundary,
+            previous: rules(&original),
+            next: deferred_rules(&policy)?,
+            parent_state_root: parent.state_root,
+            parent_receipt_root: parent.receipt_batch_commitment,
+            parent_state_version: parent.state_version,
+        };
+        assert!(VerifiedBusinessActivation::verify(a, &[], &set).is_err());
+        let approval = ActivationApproval {
+            signer: validator.id(),
+            signature: key.sign(&a.signing_bytes()?).to_bytes(),
+        };
+        let verified = VerifiedBusinessActivation::verify(a, &[approval], &set)?;
+        let payment = BusinessRules {
+            semantic_version: ECONOMIC_PAYMENT_VERSION,
+            ..rules(&original)
+        };
+        let schedule = BusinessSchedule {
+            #[cfg(feature = "iroh-transport")]
+            b2: None,
+            genesis_timestamp_ms: 0,
+            genesis_rules: rules(&original),
+            genesis_payment: Some(payment),
+            boundaries: vec![verified],
+        };
+        let mut next = original;
+        schedule.apply(&mut next, 5);
+        assert!(uca_registration::supports_deferred_enrollment(&next));
+        assert!(uca_registration::matches_profile(&next, &policy)?);
+        assert!(!uca_registration::supports_deferred_enrollment(
+            &BatchContext {
+                chain_id: 7,
+                ..next
+            }
+        ));
+        assert!(!matches_configured(None, &next, boundary, parent));
+        assert!(schedule.matches(&next, boundary, parent));
+        assert!(!schedule.matches(
+            &next,
+            boundary,
+            ParentPoint {
+                state_root: [9; 32],
+                ..parent
+            }
+        ));
+        assert!(!schedule.matches(&original, boundary, parent));
+        let pay = BatchContext {
+            semantic_version: ECONOMIC_PAYMENT_VERSION,
+            ..original
+        };
+        assert!(!schedule.matches(&pay, boundary, parent));
+        assert!(schedule.matches(
+            &BatchContext { height: 6, ..pay },
+            Context {
+                height: 6,
+                ..boundary
+            },
+            ParentPoint {
+                height: 5,
+                ..parent
+            }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn only_the_certified_parent_switches_business_rules() -> Result<()> {
