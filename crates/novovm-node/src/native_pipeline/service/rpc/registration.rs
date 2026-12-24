@@ -6,6 +6,7 @@ use crate::native_pipeline::{
     pipeline::{PipelineTicket, Submission},
 };
 use novovm_protocol::{
+    native_economics::reward::packet::is_packet,
     native_query::{RegistrationStatusV1, UcaIdentityIdV1},
     uca_enrollment::decode_registration_intake,
     uca_registration::RegistrationCommand,
@@ -172,13 +173,13 @@ impl RegistrationQueue {
         for raw in raws {
             let (intent, _) = decode_registration_intake(raw)?;
             let hash: Hash = Sha256::digest(raw).into();
-            winners.insert(intent.identity.as_str().to_owned(), hash);
+            winners.insert((intent.identity.as_str().to_owned(), is_packet(raw)), hash);
             ordered.push(hash);
         }
         self.observed_batch_size = self.observed_batch_size.max(ordered.len());
         for _ in 0..self.entries.len() {
             let entry = self.pop();
-            match winners.get(entry.identity.as_str()) {
+            match winners.get(&(entry.identity.as_str().to_owned(), is_packet(&entry.raw))) {
                 None => self.push(entry),
                 Some(winner) if winner != &entry.hash => {
                     self.record(entry.hash, RegistrationStatusV1::IdentityAlreadyRegistered)
@@ -243,7 +244,27 @@ impl RpcLifecycle {
             },
             "registration command is not active under these rules"
         );
-        if !(intent.valid_from_height..intent.valid_until_height).contains(&vote.height) {
+        // A settlement proves a historical registration at its original height.
+        // Its proof is live only at this exact parent. Never extend identity validity.
+        let (authorization_height, valid_until_height) =
+            if uca_registration::supports_deferred_enrollment(&context) && is_packet(raw) {
+                let parent = self.node.controller.parent();
+                let mut captured = context;
+                captured.parent_height = parent.height;
+                captured.parent_state_root = parent.state_root;
+                let packet = uca_registration::paid_enrollment::settlement::decode_settlement(
+                    &captured, raw,
+                )?;
+                (
+                    packet.context.position.height,
+                    vote.height
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("settlement height overflow"))?,
+                )
+            } else {
+                (vote.height, intent.valid_until_height)
+            };
+        if !(intent.valid_from_height..intent.valid_until_height).contains(&authorization_height) {
             queue.record(hash, RegistrationStatusV1::OutsideValidityWindow);
             anyhow::bail!("registration command not valid for the current height");
         }
@@ -278,7 +299,7 @@ impl RpcLifecycle {
             hash,
             identity: intent.identity,
             raw: raw.to_vec(),
-            valid_until_height: intent.valid_until_height,
+            valid_until_height,
             group_eligible: matches!(command, None | Some(RegistrationCommand::Register)),
             broadcast,
             fanout_remaining: None,
@@ -373,6 +394,7 @@ impl RpcLifecycle {
         }
         let mut identities = std::collections::BTreeSet::new();
         let mut selected = Vec::new();
+        let mut settlement = None;
         let mut hashes = Vec::new();
         let mut bytes = 0;
         let body_limit = super::super::uca_body_byte_limit(super::super::NATIVE_ASSET_MAX_ROWS);
@@ -382,6 +404,14 @@ impl RpcLifecycle {
                 || identities.contains(row.identity.as_str())
             {
                 continue;
+            }
+            // Never propose a mixed identity/settlement batch even when both
+            // groups have independently passed verification at the same parent.
+            if uca_registration::supports_deferred_enrollment(&context) {
+                let kind = is_packet(&row.raw);
+                if *settlement.get_or_insert(kind) != kind {
+                    continue;
+                }
             }
             if bytes + row.raw.len() > body_limit || selected.len() == limit {
                 break;
@@ -494,6 +524,7 @@ impl RpcLifecycle {
             .map(|(_, rows)| rows);
         let limit = retry_rows.map_or(target, |rows| rows.min(target));
         let mut distinct = std::collections::BTreeSet::new();
+        let mut settlement = None;
         let candidates: Vec<_> = self
             .registrations
             .entries
@@ -502,6 +533,10 @@ impl RpcLifecycle {
                 entry.group_eligible
                     && entry.valid_until_height > vote.height
                     && !(entry.verified && entry.parent == Some(parent))
+                    && (!uca_registration::supports_deferred_enrollment(&context) || {
+                        let kind = is_packet(&entry.raw);
+                        *settlement.get_or_insert(kind) == kind
+                    })
                     && distinct.insert(entry.identity.as_str())
             })
             .take(limit)
@@ -642,7 +677,7 @@ impl RpcLifecycle {
             1
         };
         let body_limit = super::super::native_decode_limits(self.batch_size, true).body_bytes;
-        let mut groups = BTreeMap::<Vec<bool>, (Vec<usize>, usize)>::new();
+        let mut groups = BTreeMap::<(bool, Vec<bool>), (Vec<usize>, usize)>::new();
         for (index, entry) in self.registrations.entries.iter_mut().enumerate() {
             if !entry.broadcast || !entry.verified {
                 continue;
@@ -662,14 +697,16 @@ impl RpcLifecycle {
                 .map(|(wanted, ready)| *wanted && *ready)
                 .collect();
             if requested.iter().any(|peer| *peer) {
-                let (rows, bytes) = groups.entry(requested).or_default();
+                let (rows, bytes) = groups
+                    .entry((is_packet(&entry.raw), requested))
+                    .or_default();
                 if rows.len() < limit && entry.raw.len() <= body_limit.saturating_sub(*bytes) {
                     rows.push(index);
                     *bytes += entry.raw.len();
                 }
             }
         }
-        for (requested, (indices, _)) in groups {
+        for ((_, requested), (indices, _)) in groups {
             if indices.is_empty() {
                 continue;
             }
