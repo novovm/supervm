@@ -383,55 +383,58 @@ impl InstalledUcaAuthority {
         );
         let (head, nodes) = self.current_economic_state()?;
         let treasury = signed.treasury_account;
-        let (position, prior_count, economic_pin) =
-            if let Some(position) = self.first_enrollment_origin(reviewed)? {
-                let device = read_mldsa_material(device_path, PurposeV1::Transport, chain)?;
-                ensure!(
-                    device.public_key == first.device_public_key
-                        && device.public_key != signed.receiving_public_key
-                        && first.root_public_key != signed.receiving_public_key
-                        && first.root_public_key != device.public_key
-                        && position.height <= head.point.height,
-                    "different certified enrollment device"
-                );
-                let (pin, rank) =
-                    paid_enrollment::settlement::reserved_rank(reviewed, position, |k| {
-                        read_state_value(&nodes, head.point.state_root, k)
-                    })?;
-                (position, rank, pin)
-            } else {
-                ensure!(
-                    !head.deferred_enrollment,
-                    "reward requires a finalized enrollment"
-                );
-                let quote = self.prepare_bound_enrollment(
-                    Root::Isolated(&first.root_public_key, &first.root_signature),
-                    device_path,
-                    receiving_path,
-                    treasury.as_bytes().try_into()?,
-                    Some(first.intent.registration.valid_from_height),
-                    NativeNodeEnrollmentMode::Review,
-                )?;
-                ensure!(
-                    quote.reward_covers_fee
-                        && binding == quote.binding
-                        && head.point.height == quote.verified_height
-                        && head.point.state_root == quote.verified_state_root,
-                    "certified enrollment parent changed"
-                );
-                (
-                    UcaOriginV1 {
-                        height: head
-                            .point
-                            .height
-                            .checked_add(1)
-                            .context("enrollment height overflow")?,
-                        index: 0,
-                    },
-                    quote.prior_count,
-                    quote.economic_pin,
-                )
-            };
+        let origin = self.first_enrollment_origin(reviewed)?;
+        check_reward_route(
+            head.point.height,
+            head.first_enrollment,
+            head.deferred_enrollment,
+            false,
+            origin,
+        )?;
+        let (position, prior_count, economic_pin) = if let Some(position) = origin {
+            let device = read_mldsa_material(device_path, PurposeV1::Transport, chain)?;
+            ensure!(
+                device.public_key == first.device_public_key
+                    && device.public_key != signed.receiving_public_key
+                    && first.root_public_key != signed.receiving_public_key
+                    && first.root_public_key != device.public_key
+                    && position.height <= head.point.height,
+                "different certified enrollment device"
+            );
+            let (pin, rank) =
+                paid_enrollment::settlement::reserved_rank(reviewed, position, |k| {
+                    read_state_value(&nodes, head.point.state_root, k)
+                })?;
+            (position, rank, pin)
+        } else {
+            let quote = self.prepare_bound_enrollment(
+                Root::Isolated(&first.root_public_key, &first.root_signature),
+                device_path,
+                receiving_path,
+                treasury.as_bytes().try_into()?,
+                Some(first.intent.registration.valid_from_height),
+                NativeNodeEnrollmentMode::Review,
+            )?;
+            ensure!(
+                quote.reward_covers_fee
+                    && binding == quote.binding
+                    && head.point.height == quote.verified_height
+                    && head.point.state_root == quote.verified_state_root,
+                "certified enrollment parent changed"
+            );
+            (
+                UcaOriginV1 {
+                    height: head
+                        .point
+                        .height
+                        .checked_add(1)
+                        .context("enrollment height overflow")?,
+                    index: 0,
+                },
+                quote.prior_count,
+                quote.economic_pin,
+            )
+        };
         paid_enrollment::PaidEnrollment::verify_for_export(
             &self.facade,
             reviewed,
@@ -501,12 +504,18 @@ impl InstalledUcaAuthority {
         first_only: bool,
     ) -> Result<()> {
         let (head, nodes) = self.current_economic_state()?;
-        ensure!(
-            head.first_enrollment
-                && head.point.height >= 1
-                && (!first_only || head.point.height == 1),
-            "requires matching certified enrollment state"
-        );
+        let origin = if first_only {
+            None
+        } else {
+            self.first_enrollment_origin(reviewed_request)?
+        };
+        check_reward_route(
+            head.point.height,
+            head.first_enrollment,
+            head.deferred_enrollment,
+            first_only,
+            origin,
+        )?;
         let parent = head.point.state_root;
         let read = |key: &[u8]| read_state_value(&nodes, parent, key);
         if first_only {
@@ -518,7 +527,7 @@ impl InstalledUcaAuthority {
                 parent,
                 read,
             )?;
-        } else if let Some(position) = self.first_enrollment_origin(reviewed_request)? {
+        } else if let Some(position) = origin {
             ensure!(position.height <= head.point.height, "future reservation");
             paid_enrollment::settlement::verify_reserved(
                 &self.facade,
@@ -529,10 +538,6 @@ impl InstalledUcaAuthority {
                 read,
             )?;
         } else {
-            ensure!(
-                !head.deferred_enrollment,
-                "reward requires a finalized enrollment"
-            );
             paid_enrollment::PaidEnrollment::verify_reward_at(
                 &self.facade,
                 raw,
@@ -549,4 +554,41 @@ impl InstalledUcaAuthority {
         );
         Ok(())
     }
+}
+
+// The last block can be a payment. A finalized identity always requires a
+// matching unspent reservation at this root, checked by reserved_rank.
+fn check_reward_route(
+    height: u64,
+    registration: bool,
+    deferred: bool,
+    first_only: bool,
+    origin: Option<UcaOriginV1>,
+) -> Result<()> {
+    let valid = if first_only {
+        height == 1 && registration && !deferred && origin.is_none()
+    } else if let Some(position) = origin {
+        position.height >= 2 && position.height <= height
+    } else {
+        height >= 1 && registration && !deferred
+    };
+    ensure!(
+        valid,
+        "requires matching certified enrollment state or finalized reservation"
+    );
+    Ok(())
+}
+
+#[test]
+fn payment_head_does_not_discard_finalized_reward_origin() {
+    let origin = Some(UcaOriginV1 {
+        height: 4,
+        index: 1,
+    });
+    assert!(check_reward_route(5, false, false, false, origin).is_ok());
+    assert!(check_reward_route(5, false, false, false, None).is_err());
+    assert!(check_reward_route(5, true, true, false, None).is_err());
+    assert!(check_reward_route(3, true, true, false, origin).is_err());
+    assert!(check_reward_route(5, false, false, true, origin).is_err());
+    assert!(check_reward_route(1, true, false, true, None).is_ok());
 }
