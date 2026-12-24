@@ -961,7 +961,7 @@ fn reward_writes_require_exactly_both_bound_notes_and_no_nullifier() -> Result<(
     let extra = private_note_state_key_v1(7, &[1; 32], &[4; 32])?;
     let foreign = private_note_state_key_v1(8, &[1; 32], &[2; 32])?;
     let spent = private_nullifier_state_key_v1(7, &[1; 32], &[5; 32])?;
-    let pair = RewardLeaves([(user.clone(), [6; 32]), (vault.clone(), [7; 32])]);
+    let pair = RewardLeaves([(user.clone(), [6; 32]), (vault.clone(), [7; 32])].into());
     let a = || put(&user, &[6; 32]);
     let b = || put(&vault, &[7; 32]);
     pair.check_writes(&[b(), put(b"identity", b"grant"), a()])?;

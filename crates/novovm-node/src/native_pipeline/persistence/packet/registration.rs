@@ -62,6 +62,21 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
         "origin archive command/receipt count mismatch"
     );
     let context = plan.context();
+    if business::supports_deferred_enrollment(context) {
+        let raws = plan
+            .raw_transactions_if_materialized()
+            .ok_or_else(|| anyhow::anyhow!("missing V16 origin transactions"))?;
+        if raws.iter().any(|r| reward_packet::is_packet(r)) {
+            let mut keys =
+                business::paid_enrollment::settlement::settlement_archive(context, raws, receipts)?;
+            keys.push(crate::native_pipeline::state::frontier::DeclaredAccess {
+                key: novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY.to_vec(),
+                may_put: false,
+                may_delete: false,
+            });
+            return validate_access(plan, &mut keys);
+        }
+    }
     let founder = business::supports_founder_enrollment(context);
     let paid = business::supports_paid_enrollment(context);
     if founder {

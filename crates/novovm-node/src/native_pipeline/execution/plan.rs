@@ -120,9 +120,9 @@ pub struct BatchPlan {
     commitment: NodeHash,
 }
 
-// Pin the two possible writes to an immutable single-row
+// Pin each output pair to its immutable signed
 // envelope. Business execution still authenticates the parent and proofs.
-struct RewardLeaves([(Vec<u8>, NodeHash); 2]);
+struct RewardLeaves(std::collections::BTreeMap<Vec<u8>, NodeHash>);
 
 impl RewardLeaves {
     fn from_source(context: &BatchContext, source: &BatchSource) -> Result<Option<Self>> {
@@ -133,6 +133,23 @@ impl RewardLeaves {
         let BatchSource::Raw(rows) = source else {
             return Ok(None);
         };
+        if reg::supports_deferred_enrollment(context) && rows.iter().any(|r| packet::is_packet(r)) {
+            let mut leaves = std::collections::BTreeMap::new();
+            for raw in rows {
+                let p = reg::paid_enrollment::settlement::decode_settlement(context, raw)?;
+                for out in p.outputs {
+                    let key = private_note_state_key_v1(
+                        context.chain_id,
+                        &context.genesis_config_commitment,
+                        &out.note_commitment,
+                    )?;
+                    if leaves.insert(key, out.recovery_ciphertext_digest).is_some() {
+                        bail!("duplicate settlement commitment")
+                    }
+                }
+            }
+            return Ok(Some(Self(leaves)));
+        }
         if rows.len() != 1
             || !reg::supports_paid_enrollment(context)
             || !reg::supports_phone_recovery(context)
@@ -151,11 +168,15 @@ impl RewardLeaves {
             )?;
             Ok((key, out.recovery_ciphertext_digest))
         });
-        Ok(Some(Self([user?, treasury?])))
+        let pair = [user?, treasury?];
+        if pair[0].0 == pair[1].0 {
+            bail!("duplicate reward commitment")
+        }
+        Ok(Some(Self(pair.into())))
     }
 
     fn check_writes(&self, changes: &[StateChange]) -> Result<()> {
-        let mut seen = [false; 2];
+        let mut seen = std::collections::BTreeSet::new();
         for change in changes {
             let (key, value) = match change {
                 StateChange::Put { key, value } => (key, value),
@@ -171,16 +192,14 @@ impl RewardLeaves {
             if !novovm_protocol::private_nov::is_private_nov_state_key(key) {
                 continue;
             }
-            let i = self
-                .0
-                .iter()
-                .position(|(k, d)| key == k && value.as_slice() == d)
-                .context("unexpected reward leaf or ciphertext digest")?;
-            if std::mem::replace(&mut seen[i], true) {
+            if !self.0.get(key).is_some_and(|d| value.as_slice() == d) {
+                bail!("unexpected reward leaf or ciphertext digest")
+            }
+            if !seen.insert(key) {
                 bail!("duplicate reward note");
             }
         }
-        if seen != [true; 2] {
+        if seen.len() != self.0.len() {
             bail!("incomplete reward note pair");
         }
         Ok(())
@@ -353,7 +372,7 @@ impl BatchPlan {
                     && !access.may_delete
                     && reward
                         .as_ref()
-                        .is_some_and(|leaves| leaves.0.iter().any(|(k, _)| *k == access.key))
+                        .is_some_and(|leaves| leaves.0.contains_key(&access.key))
                 {
                     continue;
                 }
@@ -361,13 +380,13 @@ impl BatchPlan {
             }
         }
         if let Some(leaves) = reward {
-            for (key, _) in leaves.0 {
-                if !declared_access
-                    .iter()
-                    .any(|a| a.key == key && a.may_put && !a.may_delete)
-                {
-                    bail!("missing reward note declaration");
-                }
+            let matched = declared_access
+                .iter()
+                .filter(|a| a.may_put && !a.may_delete && leaves.0.contains_key(&a.key))
+                .count();
+            // Duplicate declaration keys are rejected after sorting below.
+            if matched != leaves.0.len() {
+                bail!("missing reward note declaration");
             }
         }
         // Callers cannot declare a legacy key, even for reading. The plan

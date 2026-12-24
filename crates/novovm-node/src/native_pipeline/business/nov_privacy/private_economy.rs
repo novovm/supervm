@@ -380,11 +380,13 @@ fn reward_transcript(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,
+    reserved: bool,
 ) -> Result<(Supply, AssetAccountAuthorityV2, NodeHash)> {
     let ctx = &packet.context;
     ensure!(
-        ctx.position.height.checked_sub(2).is_some_and(|max| ctx.prior_count <= max)
-            && ctx.position.index == 0
+        ctx.position.height >= 2
+            && (reserved
+                || (ctx.position.index == 0 && ctx.prior_count <= ctx.position.height - 2))
             && request != [0; 32]
             && packet.recovery_proofs.is_some(),
         "invalid enrollment reward position after H1"
@@ -475,10 +477,7 @@ pub(crate) fn read_enrollment_reward_at(
     use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
     let packet = packet::decode(raw)?;
     let ctx = &packet.context;
-    ensure!(
-        ctx.position == position,
-        "wrong enrollment reward position"
-    );
+    ensure!(ctx.position == position, "wrong enrollment reward position");
     ensure!(
         ctx.chain == chain && ctx.genesis == genesis && packet.claims[0].account == *account,
         "wrong reward account or domain"
@@ -497,10 +496,27 @@ pub(crate) fn read_enrollment_reward_at(
         genesis,
         ctx.position.height,
     )?;
+    let (credential, public) =
+        crate::native_pipeline::business::uca_registration::paid_enrollment::read_issued_credential(
+            chain,
+            &genesis,
+            novovm_protocol::uca_number::ProofPositionV2::receiving(ctx.position),
+            |key| read_state_value(reader, root, key),
+        )?;
+    let digest = NodeHash::from(Sha256::digest(raw));
+    let reserved = credential.enrollment_hash != digest;
+    if reserved {
+        use crate::native_pipeline::business::uca_registration::paid_enrollment::settlement::ticket_key;
+        ensure!(
+            read_state_value(reader, root, &ticket_key(position))?.as_deref() == Some(&digest[..]),
+            "unsettled or replaced enrollment reward"
+        );
+    }
     let (_, _, statement) = reward_transcript(
         &packet,
         Sha256::digest(transcript).into(),
         intent.receiving_key_ref,
+        reserved,
     )?;
     let expected = IssueSourceV1 {
         role: IssueRoleV1::EnrollmentReward,
@@ -520,18 +536,12 @@ pub(crate) fn read_enrollment_reward_at(
             && item.recovery_ciphertext == packet.ciphertexts[0],
         "first enrollment reward source mismatch"
     );
-    let (credential, public) =
-        crate::native_pipeline::business::uca_registration::paid_enrollment::read_issued_credential(
-            chain,
-            &genesis,
-            novovm_protocol::uca_number::ProofPositionV2::receiving(ctx.position),
-            |key| read_state_value(reader, root, key),
-        )?;
     ensure!(
         credential.account == *account
             && credential.key_ref == intent.receiving_key_ref
             && public == command.receiving_public_key
-            && credential.enrollment_hash == NodeHash::from(Sha256::digest(raw)),
+            && credential.enrollment_hash
+                == NodeHash::from(Sha256::digest(if reserved { packet.request } else { raw })),
         "first reward differs from authenticated receiving credential"
     );
     Ok(item)
@@ -545,11 +555,27 @@ pub(crate) fn reward_effects(
     request: NodeHash,
     management_key_ref: NodeHash,
 ) -> Result<Vec<StateChange>> {
+    issue_effects(packet, request, management_key_ref, false)
+}
+pub(crate) fn settlement_effects(
+    packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+    request: NodeHash,
+    management_key_ref: NodeHash,
+) -> Result<Vec<StateChange>> {
+    issue_effects(packet, request, management_key_ref, true)
+}
+fn issue_effects(
+    packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+    request: NodeHash,
+    management_key_ref: NodeHash,
+    reserved: bool,
+) -> Result<Vec<StateChange>> {
     use super::private_allocations::view_authority;
     let ctx = &packet.context;
     let domain = packet.economic_pin;
     let binding = private_nov_owner_reference(&packet.claims[0].account);
-    let (supply, controller, statement) = reward_transcript(packet, request, management_key_ref)?;
+    let (supply, controller, statement) =
+        reward_transcript(packet, request, management_key_ref, reserved)?;
     let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
     writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
     for (tag, value) in [(0u8, request), (1, binding)] {

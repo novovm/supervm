@@ -122,7 +122,9 @@ impl PaidEnrollment {
         let max_prior = height.checked_sub(2).context("reward before H2")?;
         let ctx = &packet.context;
         ensure!(
-            ctx.position.height == height && ctx.position.index == 0 && ctx.prior_count <= max_prior,
+            ctx.position.height == height
+                && ctx.position.index == 0
+                && ctx.prior_count <= max_prior,
             "invalid enrollment reward position"
         );
         // Prepare only binds the proposed prefix. Execution independently reads
@@ -133,7 +135,7 @@ impl PaidEnrollment {
         Ok(())
     }
 
-    fn verify_reward_proofs(
+    pub(super) fn verify_reward_proofs(
         owner: &AoemExecFacade,
         packet: &Packet<'_>,
         instances: &[[u128; 13]; 2],

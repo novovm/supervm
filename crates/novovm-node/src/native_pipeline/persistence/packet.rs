@@ -1121,7 +1121,9 @@ fn decode_plan(input: &mut Reader<'_>, budget: PacketBudget) -> Result<BatchPlan
     if crate::native_pipeline::business::uca_registration::supports_paid_enrollment(&context)
         && raw
             .iter()
-            .any(|r| novovm_protocol::native_economics::reward::packet::is_packet(r))
+            .any(|r| novovm_protocol::native_economics::reward::packet::is_packet(r) ||
+            (crate::native_pipeline::business::uca_registration::supports_deferred_enrollment(&context) &&
+            novovm_protocol::native_economics::reward::packet::is_economic_wire(r)))
     {
         take_reward_guard(&mut access)?;
         return BatchPlan::from_archived_origin(context, raw, access, budget.plan());

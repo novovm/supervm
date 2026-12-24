@@ -42,7 +42,10 @@ pub(crate) struct OriginPlan {
     plan: BatchPlan,
     rows: OriginRows,
 }
-pub(crate) struct OriginRows(Vec<AuthorizedRow>);
+pub(crate) struct OriginRows(
+    Vec<AuthorizedRow>,
+    Vec<paid_enrollment::settlement::Settlement>,
+);
 struct AuthorizedRow {
     proof: RegistrationProof,
     origin: UcaOriginV1,
@@ -119,6 +122,33 @@ impl OriginPlan {
                 "registration body exceeds budget"
             );
             approved_max_bytes = approved_max_bytes.max(raw.len());
+        }
+        if supports_deferred_enrollment(&context)
+            && raws.iter().any(|r| reward_packet::is_packet(r))
+        {
+            use paid_enrollment::settlement::Settlement;
+            let mut settlements = Vec::with_capacity(raws.len());
+            let mut access = Vec::new();
+            for raw in &raws {
+                let (checked, keys) = Settlement::prepare(&context, owner, raw)?;
+                access.extend(keys);
+                settlements.push(checked);
+            }
+            paid_enrollment::merge_access(&mut access);
+            let plan = BatchPlan::from_reviewed_origin(
+                context,
+                raws,
+                access,
+                PlanBudget {
+                    transaction_bytes: approved_max_bytes,
+                    ..budget
+                },
+                ReviewedOrigin(()),
+            )?;
+            return Ok(Self {
+                plan,
+                rows: OriginRows(Vec::new(), settlements),
+            });
         }
         let mut rows = Vec::with_capacity(raws.len());
         let mut access = Vec::with_capacity(raws.len() * row_keys);
@@ -320,7 +350,7 @@ impl OriginPlan {
         )?;
         Ok(Self {
             plan,
-            rows: OriginRows(rows),
+            rows: OriginRows(rows, Vec::new()),
         })
     }
     pub(crate) fn plan(&self) -> &BatchPlan {
@@ -643,6 +673,10 @@ impl OriginInput {
             "origin capture domain mismatch"
         );
         let mut changes = Vec::new();
+        if !self.rows.1.is_empty() {
+            ensure!(self.rows.0.is_empty(), "mixed settlement and identity");
+            return paid_enrollment::settlement::Settlement::execute(self.rows.1, self.input);
+        }
         let mut receipts = Vec::with_capacity(self.rows.0.len());
         let mut reservation: Option<StateChange> = None;
         for row in self.rows.0 {

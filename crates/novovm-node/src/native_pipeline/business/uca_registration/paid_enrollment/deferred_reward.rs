@@ -16,17 +16,17 @@ use novovm_protocol::{
 // Domain::economic_domain from verified H0 issuance.json (SHA-256
 // feb67b5b2dff82a1d1a673af13725fd617a1e8df9e642ccdd56e01483b6beb8e).
 // Used for planning only. Execute reconstructs it from authenticated state.
-const PIN: NodeHash = [
+pub(super) const PIN: NodeHash = [
     0x78, 0xa0, 0xaf, 0x5c, 0xa0, 0x68, 0x70, 0x0e, 0x8e, 0xfc, 0xc4, 0xeb, 0xa5, 0xef, 0xb2, 0xd0,
     0x36, 0x6a, 0x98, 0x01, 0xe0, 0xe3, 0x6e, 0x7d, 0x7b, 0x40, 0x22, 0x1e, 0xe4, 0x08, 0x9f, 0x19,
 ];
 const PREFIX: &[u8] = b"novovm/private-economy/v1/deferred/";
 
-fn counter() -> Vec<u8> {
+pub(super) fn counter() -> Vec<u8> {
     [PREFIX, &PIN[..], b"/count"].concat()
 }
 
-fn ticket(origin: UcaOriginV1) -> Vec<u8> {
+pub(super) fn ticket(origin: UcaOriginV1) -> Vec<u8> {
     [PREFIX, &PIN[..], b"/origin/", &origin.to_bytes()[..]].concat()
 }
 
