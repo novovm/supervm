@@ -72,6 +72,11 @@ fn declarations_for(
     let mut access = reward_access(p)?;
     access.extend(credential_access(binding, p.context.position, false)?);
     access.push(DeclaredAccess {
+        key: private_economy::supply_keys(PIN)?[0].clone(),
+        may_put: true,
+        may_delete: false,
+    });
+    access.push(DeclaredAccess {
         key: counter(),
         may_put: false,
         may_delete: false,
@@ -137,7 +142,7 @@ impl Settlement {
             "wrong settlement capture"
         );
         let supply_key = private_economy::supply_keys(PIN)?[0].clone();
-        let mut supply: Option<Vec<u8>> = None;
+        let mut supply = private_economy::RewardSupply::capture(PIN, |key| input.read(key))?;
         let reserved = u64::from_be_bytes(
             input
                 .read(&counter())?
@@ -184,20 +189,14 @@ impl Settlement {
                     && public == payment.receiving_public_key,
                 "wrong issued recipient"
             );
-            let read = |k: &[u8]| {
-                if k == supply_key.as_slice() {
-                    if let Some(value) = &supply {
-                        return Ok(Some(value.clone()));
-                    }
-                }
-                input.read(k)
-            };
-            let (_, _, _, contribution) = private_economy::verified_supply(PIN, read)?;
-            ensure!(
-                contribution == 0,
-                "unsupported contribution in reward settlement"
-            );
-            let instances = payment.check_reward_parent(ctx, &p, read)?;
+            payment.authenticate_treasury(
+                ctx.chain_id,
+                ctx.genesis_config_commitment,
+                &p,
+                |k| input.read(k),
+            )?;
+            supply.settle(p.context.prior_count, reserved)?;
+            let instances = p.recovery_instances(p.context.prior_count)?;
             ensure!(
                 payment.verified_deliveries.as_deref() == Some(&instances),
                 "changed reward delivery"
@@ -214,10 +213,6 @@ impl Settlement {
                 let StateChange::Put { key, value } = change else {
                     anyhow::bail!("unexpected settlement erasure")
                 };
-                if key == supply_key {
-                    supply = Some(value);
-                    continue;
-                }
                 ensure!(
                     keys.insert(key.clone()) && input.read(&key)?.is_none(),
                     "duplicate settlement output or authority"
@@ -228,7 +223,7 @@ impl Settlement {
         }
         writes.push(StateChange::Put {
             key: supply_key,
-            value: supply.ok_or_else(|| anyhow::anyhow!("missing supply update"))?,
+            value: supply.encode(),
         });
         Ok(ExecutedRegistration {
             effects: input.stage(&writes)?,

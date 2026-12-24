@@ -612,10 +612,14 @@ fn issue_effects(
             value: out.recovery_ciphertext_digest.to_vec(),
         });
     }
-    writes.push(StateChange::Put {
-        key: supply_keys(domain)?[0].clone(),
-        value: supply.encode(),
-    });
+    // The transcript uses the certified reservation rank. V16 supply is
+    // advanced once per batch from the actual parent, never from that rank.
+    if !reserved {
+        writes.push(StateChange::Put {
+            key: supply_keys(domain)?[0].clone(),
+            value: supply.encode(),
+        });
+    }
     Ok(writes)
 }
 
@@ -632,6 +636,50 @@ pub(crate) fn economic_declarations(
         );
     access.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(access)
+}
+
+pub(crate) struct RewardSupply(Supply);
+
+impl RewardSupply {
+    pub(crate) fn capture(
+        pin: NodeHash,
+        read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Self> {
+        let (count, issued, fees, contribution) = verified_supply(pin, read)?;
+        ensure!(
+            contribution == 0,
+            "unsupported contribution in reward settlement"
+        );
+        Ok(Self(Supply {
+            founder_bound: true,
+            count,
+            issued,
+            fees,
+        }))
+    }
+
+    pub(crate) fn settle(&mut self, rank: u64, reserved: u64) -> Result<()> {
+        ensure!(
+            rank < reserved && self.0.count < reserved,
+            "unreserved settlement"
+        );
+        // Existing monthly and issuance proofs require the exact aggregate
+        // schedule prefix. Allow any order that preserves both gross and fee.
+        let expected = enrollment_amounts(rank, EnrollmentFeeSource::Reward)?;
+        let next = enrollment_amounts(self.0.count, EnrollmentFeeSource::Reward)?;
+        ensure!(
+            expected.recipient_atoms == next.recipient_atoms
+                && expected.treasury_atoms == next.treasury_atoms
+                && expected.total_issuance_atoms == next.total_issuance_atoms,
+            "reward tier not ready"
+        );
+        self.0.reward()?;
+        Ok(())
+    }
+
+    pub(crate) fn encode(self) -> Vec<u8> {
+        self.0.encode()
+    }
 }
 
 pub(crate) fn verified_supply(
@@ -1699,6 +1747,29 @@ mod tests {
         assert!(Cursor::decode(&record(4), policy).is_err());
         assert!(Cursor::decode(&record(11), policy).is_err());
         assert!(Cursor::decode(&record(5), policy).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_supply_uses_paid_count_not_highest_ticket() -> Result<()> {
+        let mut supply = RewardSupply(Supply {
+            founder_bound: true,
+            issued: INITIAL_SUPPLY_ATOMS,
+            ..Default::default()
+        });
+        supply.settle(99, 101)?;
+        assert_eq!(supply.0.count, 1);
+        supply.0.check_contribution(0)?;
+        let before = supply.0.encode();
+        assert!(supply.settle(100, 101).is_err());
+        assert!(supply.settle(1, 1).is_err());
+        assert_eq!(supply.0.encode(), before);
+        for rank in 0..99 {
+            supply.settle(rank, 101)?;
+        }
+        supply.settle(100, 101)?;
+        supply.0.check_contribution(0)?;
+        assert_eq!(supply.0.count, 101);
         Ok(())
     }
 

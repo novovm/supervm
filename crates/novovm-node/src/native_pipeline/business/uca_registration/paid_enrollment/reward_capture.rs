@@ -162,6 +162,22 @@ impl PaidEnrollment {
         packet: &Packet<'_>,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<[[u128; 13]; 2]> {
+        self.authenticate_treasury(chain, genesis, packet, &mut read)?;
+        let (count, ..) = private_economy::verified_supply(packet.economic_pin, &mut read)?;
+        ensure!(
+            count == packet.context.prior_count,
+            "wrong reward tier prefix"
+        );
+        Ok(packet.recovery_instances(count)?)
+    }
+
+    pub(super) fn authenticate_treasury(
+        &self,
+        chain: u64,
+        genesis: NodeHash,
+        packet: &Packet<'_>,
+        mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
         let c = &packet.context;
         let bytes = read(&receiving_prefix(chain, &genesis, FOUNDER_UCA_ORIGIN))?
             .context("missing founder receiving record")?;
@@ -183,8 +199,6 @@ impl PaidEnrollment {
             pin == packet.economic_pin,
             "unauthenticated reward supply hint"
         );
-        let (count, ..) = private_economy::verified_supply(pin, &mut read)?;
-        ensure!(count == c.prior_count, "wrong reward tier prefix");
         let account =
             TreasuryAccount::try_from(self.treasury.as_bytes()).map_err(anyhow::Error::msg)?;
         let current = read_account_authority_with(chain, &genesis, &account, &mut read)?;
@@ -201,7 +215,7 @@ impl PaidEnrollment {
                 && digest == NodeHash::from(Sha256::digest(claim.signing_bytes()?)),
             "unauthorized or superseded treasury receiver"
         );
-        Ok(packet.recovery_instances(count)?)
+        Ok(())
     }
 }
 
