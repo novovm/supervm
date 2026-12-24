@@ -2300,8 +2300,14 @@ fn verify_offline(
         state,
     )?;
     assert_eq!(producer.first_enrollment_origin(raw)?, Some(origin));
-    let proof = producer.prove_first_enrollment(raw, origin)?;
+    assert!(producer.finalized_enrollment_identity(&[]).is_err());
+    let (local, proof) = producer
+        .finalized_enrollment_identity(raw)?
+        .context("missing certified identity")?;
     let checked = verifier.verify_first_enrollment(raw, &proof)?;
+    assert_eq!(local.origin, checked.origin);
+    assert_eq!(local.request_hash, checked.request_hash);
+    assert_eq!(local.number, checked.number);
     assert_eq!(checked.origin, origin);
     assert_eq!(checked.number, origin.to_string());
     assert_eq!(

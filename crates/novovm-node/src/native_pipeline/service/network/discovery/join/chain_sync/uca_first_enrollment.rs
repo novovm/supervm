@@ -823,6 +823,26 @@ impl InstalledUcaAuthority {
         Ok(Some(origin))
     }
 
+    /// Resolve the exact committed request against the certified snapshot.
+    /// None means absent at this snapshot, never rejection or permission to resend.
+    /// The returned proof can be checked independently with verify_first_enrollment.
+    pub fn finalized_enrollment_identity(
+        &self,
+        raw: &[u8],
+    ) -> Result<Option<(VerifiedFirstEnrollment, Vec<u8>)>> {
+        let Some(origin) = self.first_enrollment_origin(raw)? else {
+            return Ok(None);
+        };
+        let proof = self.prove_first_enrollment(raw, origin)?;
+        let identity = self.verify_first_enrollment(raw, &proof)?;
+        ensure!(
+            identity.origin == origin
+                && identity.request_hash == <[u8; 32]>::from(Sha256::digest(raw)),
+            "certified enrollment identity differs from the original request"
+        );
+        Ok(Some((identity, proof)))
+    }
+
     /// Export both original proof formats from independently synchronized
     /// state. The signed request selects its actual finalized transaction.
     /// A pending enrollment has no proof bytes yet.
