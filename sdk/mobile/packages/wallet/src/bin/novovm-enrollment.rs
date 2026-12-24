@@ -171,7 +171,10 @@ fn run() -> anyhow::Result<serde_json::Value> {
     };
     match input.action.as_str() {
         "verify-retained" => {
-            ensure!(sealed && retained && input.digest.is_none(), "missing original packet");
+            ensure!(
+                sealed && retained && input.digest.is_none(),
+                "missing original packet"
+            );
             let (digest, delivery) = owner.verify_retained()?;
             Ok(json!({"digest":digest,"delivery":delivery}))
         }
@@ -206,27 +209,18 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 Some(<[u8; 32]>::from(Sha256::digest(&*packet))) == input.digest,
                 "packet changed"
             );
-            let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
-            let Some([identity, receiving]) = authority.prove_economic_enrollment(&packet)? else {
+            let mut authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+            let Some((verified, _)) = authority.finalized_enrollment_identity(&packet)? else {
                 return Ok(json!({"pending":true}));
             };
-            let verified = authority.verify_first_enrollment(&packet, &identity)?;
-            let wallet = authority.verify_paid_receiving(&packet, &receiving)?;
             ensure!(
-                verified.number == wallet.owner_number
-                    && verified.enrollment_id == wallet.enrollment_id
-                    && verified.origin == wallet.position.transaction()
-                    && verified.block_hash == wallet.block_hash
-                    && verified.state_root == wallet.state_root
-                    && wallet.asset_public_key == signed.receiving_public_key
-                    && verified.device_scope.identity == first.intent.registration.identity,
-                "enrollment proofs disagree"
+                verified.device_scope.identity == first.intent.registration.identity,
+                "enrollment identity proof mismatch"
             );
-            authority.verify_node_enrollment(
-                &verified.number,
-                &first.device_public_key,
-                &wallet.receiving_number,
-            )?;
+            ensure!(
+                authority.permits_uca_peer(&verified.number, &first.device_public_key)?,
+                "enrollment device grant is inactive"
+            );
             Ok(
                 json!({"number":verified.number,"height":verified.origin.height,
                 "identity":verified.device_scope.identity,"block":verified.block_hash,"state":verified.state_root,
