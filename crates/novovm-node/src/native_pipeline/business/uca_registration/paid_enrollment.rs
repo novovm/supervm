@@ -401,5 +401,7 @@ impl PaidEnrollment {
     }
 }
 
+mod deferred_reward;
+pub(crate) use deferred_reward::deferred_access;
 mod reward_capture;
 pub(crate) use reward_capture::{reward_access, reward_writes};
