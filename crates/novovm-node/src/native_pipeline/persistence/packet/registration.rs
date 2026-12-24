@@ -87,6 +87,12 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 let packet = reward_packet::is_packet(&raw)
                     .then(|| reward_packet::decode(&raw))
                     .transpose()?;
+                if business::supports_deferred_enrollment(context) {
+                    ensure!(
+                        packet.is_none(),
+                        "unexpected inline reward after activation"
+                    );
+                }
                 if let Some(evidence) = &packet {
                     ensure!(paid && !founder, "reward outside paid enrollment");
                     business::paid_enrollment::check_reward_context(context, index, evidence)?;
@@ -160,6 +166,16 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                         &packet,
                         &binding,
                         Sha256::digest(&transcript).into(),
+                    )?);
+                    expected.push(crate::native_pipeline::state::frontier::DeclaredAccess {
+                        key: novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
+                            .to_vec(),
+                        may_put: false,
+                        may_delete: false,
+                    });
+                } else if business::supports_deferred_enrollment(context) {
+                    expected.extend(business::paid_enrollment::deferred_access(
+                        context, &payment, &binding, origin,
                     )?);
                     expected.push(crate::native_pipeline::state::frontier::DeclaredAccess {
                         key: novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY

@@ -187,12 +187,36 @@ pub(crate) fn phone_recovery_effect_contract(
     Ok(hash.finalize().into())
 }
 
-pub(crate) fn supports_phone_recovery(context: &BatchContext) -> bool {
-    context.protocol_commitment
-        == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+pub const DEFERRED_ENROLLMENT_VERSION: u32 = 16;
+
+pub(crate) fn deferred_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    Ok(Sha256::new()
+        .chain_update(b"novovm/uca/v16/ordered-identity-and-deferred-reward/v1")
+        .chain_update(phone_recovery_effect_contract(policy)?)
+        .finalize()
+        .into())
+}
+
+pub(crate) fn supports_deferred_enrollment(context: &BatchContext) -> bool {
+    use novovm_protocol::nov_network;
+    context.chain_id == nov_network::CHAIN_ID
+        && context.genesis_config_commitment == nov_network::GENESIS
+        && context.protocol_commitment == nov_network::PROTOCOL
         && context.business_program == phone_recovery_program_id()
-        && context.semantic_version == PHONE_RECOVERY_SEMANTIC_VERSION
+        && context.semantic_version == DEFERRED_ENROLLMENT_VERSION
         && context.receipt_codec == founder_enrollment_receipt_codec()
+        && context.height > 1
+}
+
+pub(crate) fn supports_phone_recovery(context: &BatchContext) -> bool {
+    supports_deferred_enrollment(context)
+        || context.protocol_commitment
+            == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+            && context.business_program == phone_recovery_program_id()
+            && context.semantic_version == PHONE_RECOVERY_SEMANTIC_VERSION
+            && context.receipt_codec == founder_enrollment_receipt_codec()
 }
 
 pub(crate) fn supports_phone_replacement(context: &BatchContext) -> bool {
@@ -311,7 +335,9 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_phone_recovery(context) {
+            == if supports_deferred_enrollment(context) {
+                deferred_effect_contract(policy)?
+            } else if supports_phone_recovery(context) {
                 phone_recovery_effect_contract(policy)?
             } else if supports_phone_replacement(context) {
                 phone_replacement_effect_contract(policy)?

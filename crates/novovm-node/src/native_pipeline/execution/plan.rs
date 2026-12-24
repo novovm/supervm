@@ -375,7 +375,9 @@ impl BatchPlan {
         // any existing record before handing the captured tree to business code.
         if crate::native_pipeline::business::uca_registration::supports_paid_enrollment(&context)
             && matches!(&source, BatchSource::Raw(rows) if rows.iter().any(|r|
-                novovm_protocol::native_economics::reward::packet::is_packet(r)))
+                novovm_protocol::native_economics::reward::packet::is_packet(r)
+                || (crate::native_pipeline::business::uca_registration::supports_deferred_enrollment(&context)
+                    && novovm_protocol::native_economics::reward::packet::is_economic_wire(r))))
         {
             if declared_access.len() >= budget.access_keys {
                 bail!("no room for reward non-membership guard");

@@ -158,6 +158,12 @@ impl OriginPlan {
                         paid || founder,
                         "economic enrollment is unavailable under these rules"
                     );
+                    if supports_deferred_enrollment(&context) {
+                        ensure!(
+                            packet.is_none(),
+                            "expected the signed application without a reward packet"
+                        );
+                    }
                     if let Some(evidence) = &packet {
                         ensure!(paid && !founder, "reward outside paid enrollment");
                         paid_enrollment::check_reward_context(&context, index, evidence)?;
@@ -243,7 +249,11 @@ impl OriginPlan {
                         )?);
                         Some(verified)
                     } else {
-                        if paid {
+                        if supports_deferred_enrollment(&context) {
+                            access.extend(paid_enrollment::deferred_access(
+                                &context, &signed, &binding, origin,
+                            )?);
+                        } else if paid {
                             access.extend(paid_enrollment::declarations(
                                 &context, &signed, &binding, origin,
                             )?);
@@ -634,6 +644,7 @@ impl OriginInput {
         );
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.rows.0.len());
+        let mut reservation: Option<StateChange> = None;
         for row in self.rows.0 {
             let intent = match &row.proof {
                 RegistrationProof::Legacy(proof) => proof.intent(),
@@ -692,26 +703,52 @@ impl OriginInput {
                             NodeHash::from(Sha256::digest(&raw)) == *request_hash,
                             "wrong captured enrollment"
                         );
-                        let packet = reward_packet::decode(&raw)?;
-                        // Supply and current viewing credentials must be authenticated
-                        // before deriving either HPKE verifier instance. Never take
-                        // instance words directly from a prover or a transport hint.
-                        let instances = payment.check_reward_parent(context, &packet, |key| {
-                            Ok(self.input.read(key)?.map(|v| v.to_vec()))
-                        })?;
-                        ensure!(
-                            instances[0][0] == u128::from(context.chain_id)
-                                && instances[0][1..3] == instances[1][1..3]
-                                && instances[0][9..11] != instances[1][9..11],
-                            "inconsistent recovery domains or duplicate reward commitment"
-                        );
-                        changes.extend(payment.stage_reward(
-                            instances,
-                            &packet,
-                            proof.intent_digest(),
-                            *request_hash,
-                            |key| Ok(self.input.read(key)?.map(|v| v.to_vec())),
-                        )?);
+                        if supports_deferred_enrollment(context) {
+                            let (writes, next) = payment.stage_deferred(
+                                context,
+                                row.origin,
+                                *request_hash,
+                                proof.intent_digest(),
+                                |key| {
+                                    if let Some(StateChange::Put { key: k, value }) = &reservation {
+                                        if k.as_slice() == key {
+                                            return Ok(Some(value.clone()));
+                                        }
+                                    }
+                                    Ok(self.input.read(key)?.map(|v| v.to_vec()))
+                                },
+                            )?;
+                            let StateChange::Put { key, .. } = &next else {
+                                anyhow::bail!("missing reservation counter");
+                            };
+                            if let Some(StateChange::Put { key: previous, .. }) = &reservation {
+                                ensure!(previous == key, "changed reservation counter");
+                            }
+                            reservation = Some(next);
+                            changes.extend(writes);
+                        } else {
+                            let packet = reward_packet::decode(&raw)?;
+                            // Supply and current viewing credentials must be authenticated
+                            // before deriving either HPKE verifier instance. Never take
+                            // instance words directly from a prover or a transport hint.
+                            let instances =
+                                payment.check_reward_parent(context, &packet, |key| {
+                                    Ok(self.input.read(key)?.map(|v| v.to_vec()))
+                                })?;
+                            ensure!(
+                                instances[0][0] == u128::from(context.chain_id)
+                                    && instances[0][1..3] == instances[1][1..3]
+                                    && instances[0][9..11] != instances[1][9..11],
+                                "inconsistent recovery domains or duplicate reward commitment"
+                            );
+                            changes.extend(payment.stage_reward(
+                                instances,
+                                &packet,
+                                proof.intent_digest(),
+                                *request_hash,
+                                |key| Ok(self.input.read(key)?.map(|v| v.to_vec())),
+                            )?);
+                        }
                     }
                     changes.extend(stage_new_identity(
                         intent,
@@ -762,6 +799,7 @@ impl OriginInput {
             });
             changes.extend(origin_changes(intent, row.origin)?);
         }
+        changes.extend(reservation);
         Ok(ExecutedRegistration {
             effects: self.input.stage(&changes)?,
             receipts,
