@@ -48,6 +48,12 @@ fn native_nuap_successor_progress() -> Result<()> {
 }
 
 #[test]
+#[ignore = "real AOEM, keep one follower offline across two finalized heights"]
+fn native_nuap_successor_quorum_continues_without_fourth() -> Result<()> {
+    run_grants(Scenario::Lagging)
+}
+
+#[test]
 #[ignore = "real AOEM, one issuer with adjacent grants and adjacent revocations"]
 fn native_nuap_successor_same_issuer() -> Result<()> {
     run_grants(Scenario::SameIssuer)
@@ -60,6 +66,7 @@ fn native_nuap_admission_overlap() -> Result<()> {
 }
 
 enum Scenario {
+    Lagging,
     Admission,
     ExactAck,
     Stale,
@@ -79,7 +86,7 @@ fn submit(owner: &mut RpcLifecycle, signed: &SignedApplicationGrantV1) -> Result
 }
 
 fn run_grants(scenario: Scenario) -> Result<()> {
-    let hold = !matches!(scenario, Scenario::Natural);
+    let hold = !matches!(scenario, Scenario::Natural | Scenario::Lagging);
     let stale = matches!(scenario, Scenario::Stale);
     let same_issuer = matches!(scenario, Scenario::SameIssuer);
     let serial = std::env::var_os("NOVOVM_TEST_NUAP_SERIAL").is_some();
@@ -299,6 +306,17 @@ fn run_grants(scenario: Scenario) -> Result<()> {
         let first = leader(height)?;
         let next = leader(height + 1)?;
         ensure!(first != next);
+        // Do not poll this validator at all until the other three have both
+        // journal ACKs. Its original store, transport and signer stay intact.
+        let mut offline = if matches!(scenario, Scenario::Lagging) && height == 1 {
+            Some(
+                (0..owners.len())
+                    .find(|&i| i != first && i != next)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let previous = owners[next].node.controller.successor_metrics();
         let mut parent_token = Some(submit(&mut owners[next], &commands[&height])?);
         let mut child_token = None;
@@ -308,11 +326,14 @@ fn run_grants(scenario: Scenario) -> Result<()> {
         loop {
             ensure!(
                 start.elapsed() < gate,
-                "missed H{height} deadline hold={hold} released={released} child_sent={child_sent} metrics={:?}",
-                owners[next].node.controller.successor_metrics()
+                "missed H{height} deadline hold={hold} released={released} child_sent={child_sent} parent_pending={} metrics={:?} first={} next={}",
+                parent_token.is_some(),
+                owners[next].node.controller.successor_metrics(),
+                owners[first].status(),
+                owners[next].status()
             );
             for (i, rpc) in owners.iter_mut().enumerate() {
-                if !released && i != first && i != next {
+                if offline == Some(i) || (!released && i != first && i != next) {
                     continue;
                 }
                 rpc.poll(Instant::now())?;
@@ -376,6 +397,15 @@ fn run_grants(scenario: Scenario) -> Result<()> {
                         .successor_selection()?
                         .context("lost parent candidate")?;
                     ensure!(pin.parent.height == height && pin.source_round == 0);
+                    let excluded = controller.parent_application_ids(&pin)?;
+                    ensure!(
+                        excluded.len() == 1
+                            && excluded.contains(&commands[&height].intent.command_id()?)
+                    );
+                    ensure!(!excluded.contains(&commands[&(height + 1)].intent.command_id()?));
+                    let mut other = pin.clone();
+                    other.parent.receipt_batch_commitment[0] ^= 1;
+                    ensure!(controller.parent_application_ids(&other).is_err());
                     ensure!(controller.has_successor_target(height + 1));
                     // Check persistent authority while the child is ready and
                     // only two validators could possibly have voted.
@@ -409,6 +439,24 @@ fn run_grants(scenario: Scenario) -> Result<()> {
                     released = true;
                     continue;
                 }
+            }
+            if let Some(late) = offline {
+                ensure!(owners[late].node.controller.progress.parent() == head);
+                let decided = controller.progress.parent();
+                if decided.height == height + 1
+                    && owners.iter().enumerate().all(|(i, rpc)| {
+                        i == late || rpc.node.controller.progress.head() == Some(decided)
+                    })
+                {
+                    println!(
+                        "three_durable={} offline={late} offline_height={} elapsed_us={}",
+                        decided.height,
+                        head.height,
+                        start.elapsed().as_micros()
+                    );
+                    offline = None;
+                }
+                continue;
             }
             if child_sent
                 && parent_token.is_none()

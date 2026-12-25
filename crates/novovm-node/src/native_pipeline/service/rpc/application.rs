@@ -18,6 +18,7 @@ use novovm_protocol::uca_application::SignedApplicationGrantV1;
 
 pub(super) const MAX_ROWS: usize = novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS;
 const ACCESS_KEYS_PER_ROW: usize = 35;
+const ROW_TURN: Duration = Duration::from_micros(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ApplicationPosition {
@@ -170,7 +171,7 @@ pub(super) struct ApplicationSelection {
 }
 
 /// References only: missing facts or stale authority still fail in capture.
-fn selection_window<'a>(
+pub(super) fn selection_window<'a>(
     order: impl IntoIterator<Item = &'a Hash>,
     pending: &BTreeMap<Hash, Pending>,
     batch_size: usize,
@@ -290,14 +291,14 @@ impl RpcLifecycle {
         let start = Instant::now();
         loop {
             let before = work.rows.len();
-            let done = self.poll_application_row(work, broadcast)?;
+            let done = self.poll_application_row(work, broadcast, start)?;
             if done
                 || work.rows.len() == before
                 || !work
                     .read
                     .as_ref()
                     .is_some_and(ApplicationRead::has_local_rows)
-                || start.elapsed() >= Duration::from_micros(250)
+                || start.elapsed() >= ROW_TURN
             {
                 return Ok(done);
             }
@@ -308,6 +309,7 @@ impl RpcLifecycle {
         &mut self,
         work: &mut ApplicationWork,
         broadcast: bool,
+        started: Instant,
     ) -> Result<bool> {
         let parent = self.node.controller.parent();
         let _timing = profile::span(NuapPhase::NuapAdmissionPoll);
@@ -358,6 +360,7 @@ impl RpcLifecycle {
                             work.rows.iter().map_while(|row| {
                                 row.as_ref().ok().map(|(input, admitted)| (input, admitted))
                             }),
+                            started,
                         )?);
                     }
                     work.read.as_mut().expect("application read").poll(
@@ -365,11 +368,12 @@ impl RpcLifecycle {
                         input,
                         admitted,
                         &mut self.admission.made_progress,
+                        started,
                     )
                 })();
                 match result {
                     Ok(None) => None,
-                    Ok(Some(())) => Some(Ok(())),
+                    Ok(Some(id)) => Some(Ok(id)),
                     Err(e) if e.is::<StateReadFailed>() || self.projection_error.is_some() => {
                         return Err(e);
                     }
@@ -405,13 +409,15 @@ impl RpcLifecycle {
             }
         }
         let row = work.rows.pop_front().expect("application row");
-        let command_id = row
-            .as_ref()
-            .ok()
-            .and_then(|(_, admitted)| admitted.checked_application()?.intent().command_id().ok());
-        let result = result.and_then(|()| {
+        let command_id = result.as_ref().ok().copied().or_else(|| {
+            row.as_ref().ok().and_then(|(_, admitted)| {
+                admitted.checked_application()?.intent().command_id().ok()
+            })
+        });
+        // No yield or queue mutation between preflight and taking this exact row.
+        let result = result.and_then(|id| {
             let (input, admitted) = row?;
-            self.admit_application_checked(input, admitted, broadcast)
+            self.admit_application_checked(input, admitted, id, broadcast)
         });
         if let Some(hash) =
             command_id.filter(|hash| result.is_err() && !self.pending.contains_key(hash))
@@ -427,15 +433,14 @@ impl RpcLifecycle {
         &mut self,
         input: AdmissionInput,
         admitted: AdmittedTransfer,
+        hash: Hash,
         broadcast: bool,
     ) -> Result<Hash> {
         ensure!(
             self.supports_application() && self.node.pipeline.owns_admitted(&admitted),
             "application owner/profile mismatch"
         );
-        let checked = reattach(&input, &admitted)?;
         let key = position(&admitted)?;
-        let hash = uca_application::application_command_id(checked.intent())?;
         ensure!(
             !matches!(
                 self.application_receipts.get(&hash),
@@ -584,30 +589,22 @@ impl RpcLifecycle {
         controller.successor_selection()
     }
 
-    // Only skip commands actually in the locally executed parent. In
-    // particular a different grant by the same identity stays eligible.
-    fn parent_application_ids(&self, selection: &SuccessorSelection) -> Result<BTreeSet<Hash>> {
-        let (id, basis) = selection.basis.context("missing local application basis")?;
-        let input = self
+    pub(super) fn application_window(&self, excluded: Option<&BTreeSet<Hash>>) -> VecDeque<Hash> {
+        let key_limit = self
             .node
-            .controller
-            .successor_parent_input(id)
-            .context("successor parent input retired")?;
-        let mut ids = BTreeSet::new();
-        if let Message::Body {
-            context,
-            raw_transactions,
-        } = input.as_ref()
-        {
-            ensure!(*context == basis, "successor input context changed");
-            for raw in raw_transactions
+            .pipeline
+            .capture_budget()
+            .keys
+            .min(ASSET_PLAN_ACCESS_KEYS)
+            .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
+        selection_window(
+            self.order
                 .iter()
-                .filter(|raw| raw.starts_with(b"NUAP"))
-            {
-                ids.insert(SignedApplicationGrantV1::decode(raw)?.intent.command_id()?);
-            }
-        }
-        Ok(ids)
+                .filter(|id| excluded.is_none_or(|set| !set.contains(*id))),
+            &self.pending,
+            self.batch_size,
+            key_limit,
+        )
     }
 
     /// Both heights use the same ordered grant selector and authenticated
@@ -661,26 +658,12 @@ impl RpcLifecycle {
                     && s.selected.is_empty()
                     && s.revision != self.pool_revision)
         }) {
-            let key_limit = self
-                .node
-                .pipeline
-                .capture_budget()
-                .keys
-                .min(ASSET_PLAN_ACCESS_KEYS)
-                .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
             crate::native_pipeline::profile::application_stage("nuap_window", position.height);
             let excluded = successor
                 .as_ref()
-                .map(|s| self.parent_application_ids(s))
+                .map(|s| self.node.controller.parent_application_ids(s))
                 .transpose()?;
-            let hashes = selection_window(
-                self.order
-                    .iter()
-                    .filter(|id| excluded.as_ref().is_none_or(|set| !set.contains(*id))),
-                &self.pending,
-                self.batch_size,
-                key_limit,
-            );
+            let hashes = self.application_window(excluded.as_ref());
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
@@ -716,6 +699,7 @@ impl RpcLifecycle {
                             let row = self.pending.get(h)?;
                             Some((&row.input, row.admitted.as_ref()?))
                         }),
+                        start,
                     )?);
                 }
                 selection
@@ -727,6 +711,7 @@ impl RpcLifecycle {
                         &entry.input,
                         admitted,
                         &mut self.admission.made_progress,
+                        start,
                     )
             })();
             match result {
@@ -734,7 +719,10 @@ impl RpcLifecycle {
                     self.application_selection = Some(selection);
                     return Ok(true);
                 }
-                Ok(Some(())) => selection.selected.push(hash),
+                Ok(Some(id)) => {
+                    ensure!(id == hash, "selected application changed");
+                    selection.selected.push(hash);
+                }
                 Err(e) if e.is::<StateReadFailed>() => return Err(e),
                 Err(_) if successor.is_some() => {
                     // A different decision may make this command valid.
@@ -760,12 +748,7 @@ impl RpcLifecycle {
             {
                 selection.read = None;
             }
-            if !selection
-                .read
-                .as_ref()
-                .is_some_and(ApplicationRead::has_local_rows)
-                || start.elapsed() >= Duration::from_micros(250)
-            {
+            if start.elapsed() >= ROW_TURN {
                 self.application_selection = Some(selection);
                 return Ok(true);
             }

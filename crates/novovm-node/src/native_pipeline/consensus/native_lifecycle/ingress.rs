@@ -257,6 +257,15 @@ impl NativeLifecycle {
         })
     }
 
+    /// Same peer, same live delivery. These IDs are not evidence of receipt.
+    pub(crate) fn inflight_application_ids(&self, peer: usize) -> BTreeSet<Hash> {
+        self.deliveries[peer]
+            .iter()
+            .filter(|delivery| delivery.realtime && !delivery.retiring)
+            .flat_map(|delivery| delivery.unfinalized_commands.iter().copied())
+            .collect()
+    }
+
     /// Only authoritative projected receipts can discharge a gossip obligation.
     /// A retired send keeps its byte charge and drains under its original TTL.
     pub(crate) fn retire_finalized_gossip(
@@ -567,11 +576,17 @@ mod tests {
             ensure!(node.deliveries[0][0].admitted);
             let charge = node.bytes[0];
             enqueue(node, 3)?;
+            ensure!(
+                node.inflight_application_ids(0)
+                    == BTreeSet::from([[1; 32], [2; 32], [3; 32], [4; 32]])
+            );
+            ensure!(node.inflight_application_ids(1).is_empty());
             ensure!(!node.transactions_available_recipients()[0]);
             node.retire_finalized_gossip(|id| *id == [1; 32] || *id == [3; 32])?;
             ensure!(!node.transactions_available_recipients()[0]);
             ensure!(node.deliveries[0].iter().all(|d| d.realtime && !d.retiring));
             node.retire_finalized_gossip(|id| *id == [2; 32])?;
+            ensure!(node.inflight_application_ids(0) == BTreeSet::from([[4; 32]]));
             ensure!(node.deliveries[0][0].retiring && node.bytes[0] > charge);
             ensure!(!node.transactions_available_recipients()[0]);
             node.poll_io(1001, start + Duration::from_millis(1))?;

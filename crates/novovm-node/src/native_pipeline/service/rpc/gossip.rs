@@ -26,6 +26,34 @@ impl Default for RepairHints {
 }
 
 impl RepairHints {
+    // A new proposer may have lost its pool. Re-offer only the proposal
+    // window. Older omissions, including later heights, keep their own debt.
+    fn repair_window(
+        &mut self,
+        peer: usize,
+        window: VecDeque<Hash>,
+        pending: &mut BTreeMap<Hash, Pending>,
+        queued: &BTreeSet<Hash>,
+        inflight: &BTreeSet<Hash>,
+    ) {
+        let bit = 1_u64 << peer;
+        for hash in window {
+            if queued.contains(&hash) || inflight.contains(&hash) {
+                continue;
+            }
+            if let Some(entry) = pending.get_mut(&hash) {
+                if entry.gossip_missing & bit == 0 {
+                    self.replace(entry.gossip_missing, entry.gossip_missing | bit);
+                    entry.gossip_missing |= bit;
+                }
+            }
+        }
+        if self.mask & bit != 0 {
+            self.peer_turn = peer;
+            self.prefer_repair = true;
+        }
+    }
+
     fn replace(&mut self, old: u64, new: u64) {
         for peer in 0..64 {
             let bit = 1_u64 << peer;
@@ -229,26 +257,21 @@ impl RpcLifecycle {
     /// A previous reservation does not establish that the new proposer still
     /// holds the row. Reuse the original per-peer repair mask once per ACK.
     pub(super) fn repair_application_leader(&mut self) -> Result<()> {
-        if self.pending.is_empty() || self.projection_error.is_some() {
+        if self.application_rows == 0 || self.projection_error.is_some() {
             return Ok(());
         }
         let Some(peer) = self.node.controller.current_leader_peer()? else {
             return Ok(());
         };
         ensure!(peer < 64, "leader outside RPC repair mask");
-        let bit = 1_u64 << peer;
-        for (hash, entry) in &mut self.pending {
-            if matches!(entry.position, PendingPosition::Application(_))
-                && !self.gossip_queued.contains(hash)
-                && entry.gossip_missing & bit == 0
-            {
-                self.gossip_repair
-                    .replace(entry.gossip_missing, entry.gossip_missing | bit);
-                entry.gossip_missing |= bit;
-            }
-        }
-        self.gossip_repair.peer_turn = peer;
-        self.gossip_repair.prefer_repair = true;
+        let window = self.application_window(None);
+        self.gossip_repair.repair_window(
+            peer,
+            window,
+            &mut self.pending,
+            &self.gossip_queued,
+            &self.node.controller.inflight_application_ids(peer),
+        );
         Ok(())
     }
 
@@ -970,6 +993,44 @@ mod tests {
         assert!(repaired.into_iter().eq(order));
         assert_eq!(hints.next_peer(&reopened), None);
         assert_eq!(hints.mask, 0);
+    }
+
+    #[test]
+    fn nuap_round_change_repairs_only_one_window_and_keeps_real_debt() {
+        // H469..472 geometry. This tests scheduling, not signature authority.
+        let order: VecDeque<_> = (0..3078u32)
+            .map(|i| {
+                let mut h = [0; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                h
+            })
+            .collect();
+        let mut pending = order
+            .iter()
+            .map(|h| (*h, application_row(*h, 0)))
+            .collect::<BTreeMap<_, _>>();
+        let window = application::selection_window(&order, &pending, 1024, ASSET_PLAN_ACCESS_KEYS);
+        assert_eq!(window.len(), 908);
+        let mut hints = RepairHints::default();
+        let tail = *order.back().unwrap();
+        pending.get_mut(&tail).unwrap().gossip_missing = 0b11;
+        hints.replace(0, 0b11);
+        for _ in 0..2 {
+            hints.repair_window(
+                0,
+                window.clone(),
+                &mut pending,
+                &BTreeSet::from([order[0]]),
+                &BTreeSet::from([order[1]]),
+            );
+        }
+        assert_eq!(hints.counts[..2], [907, 1]);
+        let (rows, _) = select_repair(&order, &pending, 0, 1024);
+        assert!(rows
+            .into_iter()
+            .eq(window.iter().copied().skip(2).chain([tail])));
+        assert_eq!(pending[&tail].gossip_missing, 0b11);
+        assert_eq!(hints.next_peer(&[true, true]), Some(0));
     }
 
     #[test]

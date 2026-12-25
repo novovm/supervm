@@ -52,7 +52,15 @@ impl ApplicationRead {
             pipeline.owns_admitted(admitted),
             "foreign application verifier owner"
         );
-        let checked = reattach(input, admitted)?;
+        // Plan reads from the verifier's intent. Poll binds the actual signed
+        // bytes before this row can pass preflight.
+        ensure!(
+            matches!(input, AdmissionInput::Application(_)),
+            "application input required"
+        );
+        let checked = admitted
+            .checked_application()
+            .context("missing application fact")?;
         ensure!(
             checked.intent().selector.chain_id == candidate.chain_id
                 && checked.intent().selector.genesis == candidate.genesis_config_commitment,
@@ -93,18 +101,15 @@ impl ApplicationRead {
         parent: ParentPoint,
         candidate: &BatchContext,
         rows: impl Iterator<Item = (&'a AdmissionInput, &'a AdmittedTransfer)>,
+        started: Instant,
     ) -> Result<Self> {
         let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
         let mut keys = BTreeSet::new();
         let mut commands = VecDeque::new();
         let limit = union_limit(pipeline.capture_budget());
-        let started = std::time::Instant::now();
         for (input, admitted) in rows.take(MAX_ROWS) {
             // Respect the existing native UCA local-turn latency budget.
-            if !commands.is_empty()
-                && (keys.len() >= limit
-                    || started.elapsed() >= std::time::Duration::from_micros(250))
-            {
+            if !commands.is_empty() && (keys.len() >= limit || started.elapsed() >= ROW_TURN) {
                 break;
             }
             let (id, row) = match Self::prepare(pipeline, parent, candidate, input, admitted) {
@@ -168,14 +173,15 @@ impl ApplicationRead {
         input: &AdmissionInput,
         admitted: &AdmittedTransfer,
         made_progress: &mut bool,
-    ) -> Result<Option<()>> {
-        if self.state.is_none() && !self.poll_capture(pipeline, made_progress)? {
+        started: Instant,
+    ) -> Result<Option<Hash>> {
+        if self.state.is_none() && !self.poll_capture(pipeline, made_progress, started)? {
             return Ok(None);
         }
         let checked = reattach(input, admitted)?;
+        let id = checked.intent().command_id()?;
         ensure!(
-            pipeline.owns_admitted(admitted)
-                && self.commands.front() == Some(&checked.intent().command_id()?),
+            pipeline.owns_admitted(admitted) && self.commands.front() == Some(&id),
             "application capture order mismatch"
         );
         ApplicationGrantAccessV1::new(checked.intent().selector.clone())?.preflight(
@@ -195,7 +201,7 @@ impl ApplicationRead {
                 )
                 .context(StateReadFailed)?;
         }
-        Ok(Some(()))
+        Ok(Some(id))
     }
 
     pub(super) fn has_local_rows(&self) -> bool {
@@ -210,6 +216,7 @@ impl ApplicationRead {
         &mut self,
         pipeline: &CandidatePipeline,
         made_progress: &mut bool,
+        started: Instant,
     ) -> Result<bool> {
         let capture = self
             .capture
@@ -222,17 +229,22 @@ impl ApplicationRead {
             self.wait = None;
             capture.accept(nodes).context(StateReadFailed)?;
             self.ticket = None;
-            // Resume the verified frontier in this turn. The single advance below
-            // still yields after at most one new nonblocking read request.
+            // Resume the verified frontier before yielding to another I/O ticket.
         }
         let seed = self
             .seed
             .as_ref()
             .and_then(|lease| pipeline.read_seed_material(lease, &self.context, &self.parent));
-        match capture
-            .advance_with_seed(64, seed)
-            .context(StateReadFailed)?
-        {
+        // Drain available edges within the caller's turn. Never spin on I/O.
+        let step = loop {
+            let step = capture
+                .advance_with_seed(64, seed)
+                .context(StateReadFailed)?;
+            if !matches!(step, CaptureStep::More) || started.elapsed() >= ROW_TURN {
+                break step;
+            }
+        };
+        match step {
             CaptureStep::More => {
                 // A bounded frontier turn ran and left more local edges ready.
                 // Yield to consensus, but do not classify it as an idle I/O wait.

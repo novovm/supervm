@@ -250,8 +250,11 @@ impl NativeLifecycle {
             .reuse_remote_successor_admitted(message, pipeline, &self.progress, admitted)
     }
 
-    pub(crate) fn successor_parent_input(&self, id: Hash) -> Option<Arc<Message>> {
-        self.bodies.response(id, &self.progress)
+    pub(crate) fn parent_application_ids(
+        &self,
+        selection: &SuccessorSelection,
+    ) -> Result<BTreeSet<Hash>> {
+        self.bodies.parent_application_ids(selection)
     }
 
     pub fn successor_selection(&self) -> Result<Option<SuccessorSelection>> {
