@@ -398,6 +398,10 @@ impl UcaInitializationConfigV2 {
                 &self.approvals,
                 issue,
             )?;
+            #[cfg(feature = "consensus-qualification")]
+            if novovm_protocol::nov_network::ISOLATED_V4 {
+                manifest.v4_commitments(self)?;
+            }
             ensure!(
                 verified.state().root() == self.expected_initial_root
                     && verified.final_commitment() == self.expected_final_commitment,
@@ -472,6 +476,44 @@ pub struct VerifiedUcaGenesisV2 {
     signing_domain: NodeHash,
     final_commitment: NodeHash,
     state: StagedStateUpdate,
+}
+
+#[cfg(feature = "consensus-qualification")]
+impl UcaGenesisManifestV2 {
+    /// Reuse the signed allocation roles and the node's canonical seat ordering.
+    pub fn v4_commitments(&self, init: &UcaInitializationConfigV2) -> Result<[NodeHash; 3]> {
+        use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::AllocationReview;
+        use novovm_protocol::nov_network as net;
+        let (set, _) = self.genesis.validated_allocations()?;
+        let transport = self.genesis.transport_bindings(&set)?;
+        let signing = self.signing_domain_for_version(4)?;
+        ensure!(
+            init.version == 4 && init.issuance.is_some() && init.expected_signing_domain == signing,
+            "isolated V4 requires signed issuance"
+        );
+        let (domain, ..) = AllocationReview::initial_roles(self, signing)?;
+        let pins = [
+            set.hash(),
+            transport.canonical_commitment(),
+            domain.economic_domain()?,
+        ];
+        if net::ISOLATED_V4 {
+            let [validators, transport, economy] = pins;
+            ensure!(
+                net::matches_genesis(
+                    self.genesis.chain_id,
+                    init.expected_signing_domain,
+                    self.genesis.protocol_commitment,
+                    validators,
+                    transport
+                ) && init.expected_initial_root == net::INITIAL_ROOT
+                    && init.expected_final_commitment == net::FINAL_COMMITMENT
+                    && economy == net::ECONOMY,
+                "isolated V4 signed initialization does not match the build"
+            );
+        }
+        Ok(pins)
+    }
 }
 
 impl VerifiedUcaGenesisV2 {

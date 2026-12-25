@@ -15,5 +15,6 @@ sha2 = "0.10"
 
 
 [features]
+consensus-qualification = []
 k13-uca32-six-research = ["k13-uca32"]
 k13-uca32 = []

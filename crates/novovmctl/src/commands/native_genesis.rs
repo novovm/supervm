@@ -560,6 +560,24 @@ fn verify(
     report.metadata["aoem_library_sha256"] = json!(hex(&expected_library));
     report.metadata["observed_initial_root"] = json!(hex(&verified.state().root()));
     report.metadata["observed_final_commitment"] = json!(hex(&verified.final_commitment()));
+    #[cfg(feature = "consensus-qualification")]
+    if material.version == 4
+        && (genesis.chain_id != novovm_protocol::nov_network::CHAIN_ID
+            || novovm_protocol::nov_network::ISOLATED_V4)
+    {
+        let [validators, transport, economy] = manifest
+            .v4_commitments(&material)
+            .map_err(|error| CtlError::IntegrationFailed(format!("V4 commitments: {error:#}")))?;
+        report.metadata["isolated_v4_build"] = json!({
+            "NOVOVM_ISOLATED_V4_CHAIN": genesis.chain_id.to_string(),
+            "NOVOVM_ISOLATED_V4_GENESIS": hex(&domain),
+            "NOVOVM_ISOLATED_V4_INITIAL_ROOT": hex(&verified.state().root()),
+            "NOVOVM_ISOLATED_V4_FINAL_COMMITMENT": hex(&verified.final_commitment()),
+            "NOVOVM_ISOLATED_V4_VALIDATOR_SET": hex(&validators),
+            "NOVOVM_ISOLATED_V4_TRANSPORT_BINDINGS": hex(&transport),
+            "NOVOVM_ISOLATED_V4_ECONOMY": hex(&economy),
+        });
+    }
     // Derived output still requires independent operator review. It is not a
     // complete service configuration or authority to install a chain.
     let material = if let Some(directory) = &args.initialization_pages_dir {

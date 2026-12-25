@@ -1,19 +1,26 @@
 #[cfg(all(feature = "iroh-transport", feature = "consensus-qualification"))]
 fn main() -> anyhow::Result<()> {
+    if novovm_protocol::nov_network::ISOLATED_V4 {
+        return std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(run)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("online verification worker panicked"))?;
+    }
+    run()
+}
+
+#[cfg(all(feature = "iroh-transport", feature = "consensus-qualification"))]
+fn run() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     use novovm_node::native_pipeline::service::client::operator::online_nuap;
-    if args.first().is_some_and(|mode| mode == "--reader-id") {
-        let [_, path, pin] = args.as_slice() else {
-            anyhow::bail!("--reader-id trust.json trust_sha256")
-        };
-        println!(
-            "{}",
-            online_nuap::reader_id(std::path::Path::new(path), pin)?
-        );
-        return Ok(());
-    }
     let (mode, args) = match args.as_slice() {
-        [mode, tail @ ..] if matches!(mode.as_str(), "--submit" | "--series" | "--unordered") => {
+        [mode, tail @ ..]
+            if matches!(
+                mode.as_str(),
+                "--reader-id" | "--submit" | "--series" | "--unordered"
+            ) =>
+        {
             (mode.as_str(), tail)
         }
         other => ("", other),
@@ -35,6 +42,13 @@ fn main() -> anyhow::Result<()> {
         .map(std::path::PathBuf::from)
         .collect::<Vec<_>>();
     let call = match mode {
+        "--reader-id" => {
+            println!(
+                "{}",
+                online_nuap::reader_id(std::path::Path::new(path), pin, &requests)?
+            );
+            return Ok(());
+        }
         "--submit" => online_nuap::submit,
         "--series" => online_nuap::series,
         "--unordered" => online_nuap::unordered,

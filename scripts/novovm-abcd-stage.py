@@ -31,7 +31,41 @@ def save(path, data):
 NATIVE_ASSET_MAX_ROWS = 1024
 
 
-def check_body_read(a, trust, row_count):
+def check_isolated_v4(a, trust):
+    # novovmctl flattens verification metadata into data. The pinned --reader-id
+    # binary independently checks the compiled network and each supplied command.
+    require((a.online_order or a.reconcile) and not getattr(a, 'handoff', False)
+            and getattr(a, 'isolated_v4_h0', None) and getattr(a, 'isolated_v4_h0_pin', None),
+            'isolated V4 requires --online-order and a pinned H0 report')
+    chain = trust['client']['chain_id']
+    require(type(chain) is int and 0 < chain < 2**64 and chain not in (4342385803560443, 7875411804)
+            and trust['parent']['height'] >= 2, 'wrong isolated V4 chain or parent')
+    report = json.loads(checked(a.isolated_v4_h0, a.isolated_v4_h0_pin))
+    data = report['data']
+    require(report['ok'] is True and report['command'] == 'native-genesis'
+            and data['action'] == 'verify-approvals'
+            and data['identity_and_asset_approvals_verified'] is True
+            and data['expected_domain_verified'] is True, 'unverified V4 H0')
+    g, init = trust['genesis'], trust['initialization']
+    require(data['review_only_startup_fragment'] == dict(genesis=g, uca_initialization=init)
+            and g['chain_id'] == chain and init['version'] == 4 and len(g['allocations']) == 2
+            and init.get('issuance'), 'isolated V4 startup mismatch')
+    build = data.get('isolated_v4_build', {})
+    fields = ('GENESIS', 'INITIAL_ROOT', 'FINAL_COMMITMENT', 'VALIDATOR_SET',
+              'TRANSPORT_BINDINGS', 'ECONOMY')
+    prefix = 'NOVOVM_ISOLATED_V4_'
+    require(isinstance(build, dict) and set(build) == {prefix + f for f in ('CHAIN', *fields)}
+            and build[prefix + 'CHAIN'] == str(chain)
+            and all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) and v != '0'*64
+                    for v in (build[prefix + f] for f in fields)), 'invalid isolated V4 build pins')
+    require(g['genesis_config_commitment'] == init['expected_signing_domain'], 'wrong V4 genesis')
+    for key, name in (('GENESIS', 'signing_domain'), ('INITIAL_ROOT', 'initial_root'),
+                      ('FINAL_COMMITMENT', 'final_commitment')):
+        require(build[prefix + key] == data['observed_' + name] == bytes(init['expected_' + name]).hex(),
+                'isolated V4 commitment mismatch')
+
+
+def check_body_read(a, trust, row_count, manifest=None):
     require(a.body_config and a.body_config_pin, 'pinned verifier node config required')
     cfg = json.loads(checked(a.body_config, a.body_config_pin))
     grant = cfg.get('qualification_body_read')
@@ -59,8 +93,10 @@ def check_body_read(a, trust, row_count):
                 now + a.observe_seconds * 1000 < grant['expires_ms'], 'body read time window')
     valid_window()
     require(re.fullmatch(r'novovm-mldsa65:[0-9a-f]{64}', grant['reader']), 'invalid reader')
-    result = subprocess.run([a.exe, '--reader-id', a.trust, a.trust_pin],
-                            capture_output=True, timeout=a.observe_seconds)
+    reader = [a.exe, '--reader-id', a.trust, a.trust_pin]
+    if manifest is not None:
+        reader.append('-')
+    result = subprocess.run(reader, input=manifest, capture_output=True, timeout=a.observe_seconds)
     require(result.returncode == 0 and result.stdout.strip() == grant['reader'].encode(),
             'body reader mismatch or identity unavailable')
     valid_window()
@@ -77,8 +113,13 @@ def run(a):
     client = json.loads(checked(a.client, a.client_pin))
     for field in ('chain_id', 'protocol', 'genesis', 'validator_epoch', 'validators'):
         require(client[field] == trust['client'][field], field)
-    require(client['chain_id'] == 7875411804 and not trust['genesis']['allocations']
-            and client['chain_id'] == trust['genesis']['chain_id'], 'wrong chain')
+    isolated = (getattr(a, 'isolated_v4_h0', None) is not None
+                or getattr(a, 'isolated_v4_h0_pin', None) is not None)
+    if isolated:
+        check_isolated_v4(a, trust)
+    else:
+        require(client['chain_id'] == 7875411804 and not trust['genesis']['allocations']
+                and client['chain_id'] == trust['genesis']['chain_id'], 'wrong chain')
     require(a.observe_seconds >= 45, 'observation cannot shorten the gate')
     rows = [json.loads(line) for line in checked(a.index, a.index_pin).splitlines()]
     require(rows and len({bytes(r['command']) for r in rows}) == len(rows), 'duplicate')
@@ -97,9 +138,11 @@ def run(a):
     attempt = base/'stage.attempt'
     pins = dict(chain_id=client['chain_id'], parent=trust['parent'], index=a.index_pin,
                 trust=a.trust_pin, client=a.client_pin, exe=a.exe_pin)
+    if isolated:
+        pins['isolated_v4_h0'] = a.isolated_v4_h0_pin
     if a.reconcile:
         require(attempt.read_bytes() == a.index_pin.encode(), 'attempt mismatch')
-        if alternate or (base/'outbox.json').exists():
+        if alternate or isolated or (base/'outbox.json').exists():
             require(json.loads((base/'outbox.json').read_bytes()) == pins, 'outbox mismatch')
         verifier = a.exe
         name = base/f'reconcile-{time.time_ns()}'
@@ -127,7 +170,7 @@ def run(a):
         with open(path, 'r+b') as f:
             os.fsync(f.fileno())
     if a.online_order:
-        check_body_read(a, trust, len(rows))
+        check_body_read(a, trust, len(rows), manifest if isolated else None)
     require(json.loads(a.progress.read_bytes())['head'] == trust['parent'], 'unexpected parent')
     save(base/'outbox.json', json.dumps(pins).encode())
     save(attempt, a.index_pin.encode())
@@ -218,6 +261,8 @@ if __name__ == '__main__':
     p.add_argument('--verifier', type=Path, help='read-only replacement for --reconcile only')
     p.add_argument('--verifier-pin', help='independently approved SHA256 of the read-only verifier')
     p.add_argument('--online-order', action='store_true', help='requires authorized finalized body reads')
+    p.add_argument('--isolated-v4-h0', type=Path, help='isolated V4 native-genesis verify-approvals report')
+    p.add_argument('--isolated-v4-h0-pin', help='independently approved SHA256 of that report')
     p.add_argument('--body-config', type=Path, help='verifier node config used at startup')
     p.add_argument('--body-config-pin', help='approved SHA256 of that exact node config')
     p.add_argument('progress', type=Path)

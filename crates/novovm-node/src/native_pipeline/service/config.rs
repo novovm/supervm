@@ -72,7 +72,7 @@ pub struct ResidentConfig {
     /// never affect NOVONET admission, discovery, voting or ordinary reads.
     #[serde(default)]
     pub scoped_finalized_body_reads: BTreeMap<u64, ScopedFinalizedBodyRead>,
-    /// Local disclosure restricted to the identity-only NUAP qualification domain.
+    /// Scoped NUAP disclosure in an isolated qualification domain only.
     #[serde(default)]
     pub qualification_body_read: Option<QualificationBodyRead>,
     /// Enables export of raw native tree data reachable from the published state root.
@@ -142,8 +142,8 @@ impl QualificationBodyRead {
         scoped: &BTreeMap<u64, ScopedFinalizedBodyRead>,
     ) -> Result<()> {
         ensure!(
-            domain.identity_only()
-                && domain.allocations.is_empty()
+            ((domain.identity_only() && domain.allocations.is_empty())
+                || (domain.isolated_v4() && !domain.allocations.is_empty()))
                 && domain.chain_id == self.chain_id
                 && domain.genesis_config_commitment == self.genesis
                 && !public
@@ -407,6 +407,10 @@ impl ResidentConfig {
     // entry points additionally require the two protected custody files.
     pub(super) fn validate_manifest(&self) -> Result<()> {
         if let Some(grant) = &self.qualification_body_read {
+            ensure!(
+                !self.genesis.isolated_v4() || self.business_activation.is_none(),
+                "isolated V4 NUAP qualification requires the original V14 business profile"
+            );
             grant.validate(
                 &self.genesis,
                 self.public_finalized_bodies,
@@ -567,6 +571,15 @@ pub fn identity_only_protocol() -> Hash {
 }
 
 impl GenesisConfig {
+    pub(crate) fn isolated_v4(&self) -> bool {
+        use novovm_protocol::nov_network as net;
+        cfg!(feature = "consensus-qualification")
+            && net::ISOLATED_V4
+            && self.protocol_commitment == net::PROTOCOL
+            && self.chain_id == net::CHAIN_ID
+            && self.genesis_config_commitment == net::GENESIS
+    }
+
     pub(crate) fn identity_only(&self) -> bool {
         cfg!(feature = "consensus-qualification")
             && self.protocol_commitment == identity_only_protocol()

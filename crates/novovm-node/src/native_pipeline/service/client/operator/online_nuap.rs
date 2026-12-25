@@ -7,6 +7,7 @@ use crate::native_pipeline::{
     service::{config::GenesisConfig, native_asset_plan_budget},
 };
 use native_query::ApplicationCommandStatusV1;
+use novovm_protocol::nov_network as net;
 use novovm_protocol::uca_application::SignedApplicationGrantV1;
 use receipt_proof::{Download, FinalityVerifier};
 use sha2::{Digest, Sha256};
@@ -159,20 +160,54 @@ struct Trust {
     parent: ParentPoint,
 }
 
-/// Open exactly the verifier's pinned identity without connecting or submitting.
-pub fn reader_id(path: &Path, pin: &str) -> Result<String> {
+const TRUST_BYTES: usize = if net::ISOLATED_V4 {
+    crate::native_pipeline::service::config::MAX_STARTUP_DOCUMENT_BYTES
+} else {
+    MAX_CLIENT_CONFIG_BYTES
+};
+
+fn qualification_client(config: &ClientConfig) -> bool {
+    if net::ISOLATED_V4 {
+        config.chain_id == net::CHAIN_ID
+            && config.genesis == net::GENESIS
+            && config.protocol == net::PROTOCOL
+            && std::env::var_os("NOVOVM_ABCD_ORDER_HINT").is_none()
+    } else {
+        config.protocol == crate::native_pipeline::service::config::identity_only_protocol()
+            && (7_000_000_000..8_000_000_000).contains(&config.chain_id)
+    }
+}
+
+/// Check the verifier's identity and the signed requests' domain before
+/// creating a submission marker. No network, signing or state mutation.
+pub fn reader_id(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<String> {
     let path = path.canonicalize()?;
-    let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
+    let bytes = read_bounded(&path, TRUST_BYTES)?;
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == pin,
         "trust pin mismatch"
     );
     let trust: Trust = serde_json::from_slice(&bytes)?;
-    ensure!(
-        trust.client.protocol == crate::native_pipeline::service::config::identity_only_protocol()
-            && (7_000_000_000..8_000_000_000).contains(&trust.client.chain_id),
-        "qualification only"
-    );
+    ensure!(qualification_client(&trust.client), "qualification only");
+    if net::ISOLATED_V4 {
+        ensure!(
+            trust.parent.height >= 2 && !requests.is_empty(),
+            "missing V4 history or requests"
+        );
+        trust
+            .initialization
+            .validate_manifest(&trust.genesis)?
+            .v4_commitments(&trust.initialization)?;
+        let limit = native_asset_plan_budget().transaction_bytes;
+        for file in requests {
+            let raw = read_bounded(file, limit)?;
+            let selector = SignedApplicationGrantV1::decode(&raw)?.intent.selector;
+            ensure!(
+                selector.chain_id == net::CHAIN_ID && selector.genesis == net::GENESIS,
+                "wrong NUAP domain"
+            );
+        }
+    }
     let (identity, _) = trust
         .client
         .identity(path.parent().context("trust directory")?)?;
@@ -207,7 +242,7 @@ fn run(
 ) -> Result<Value> {
     let started = Instant::now();
     let path = path.canonicalize()?;
-    let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
+    let bytes = read_bounded(&path, TRUST_BYTES)?;
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == sha256,
         "trust pin mismatch"
@@ -221,7 +256,13 @@ fn run(
 
     receipt_proof::validate_parent(&parent)?;
     ensure!(
-        genesis.identity_only()
+        qualification_client(&config)
+            && (genesis.identity_only()
+                || (genesis.isolated_v4()
+                    && initialization.version == 4
+                    && parent.height >= 2
+                    && discover
+                    && series))
             && config.chain_id == genesis.chain_id
             && config.genesis == genesis.genesis_config_commitment
             && config.protocol == genesis.protocol_commitment
@@ -342,7 +383,12 @@ fn run(
                             body_start.elapsed().as_micros()
                         )
                     })?;
-                let busy = matches!(&reply, Answer::Error(native_query::QueryError::Busy));
+                // A new head may require rechecking device authority between
+                // chunks. Keep the existing deadline, digest and offset.
+                if matches!(&reply, Answer::Error(native_query::QueryError::Busy)) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let hint = if let Answer::FinalizedBody(chunk) = &reply {
                     chunks += 1;
                     let total = chunk.total_bytes as usize;
@@ -374,9 +420,6 @@ fn run(
                         reconstructed = true;
                         break bytes;
                     }
-                }
-                if busy {
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             };
             let transport::Message::Body {
@@ -547,11 +590,7 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
         "submission pin"
     );
     let config: ClientConfig = serde_json::from_slice(&bytes)?;
-    ensure!(
-        config.protocol == crate::native_pipeline::service::config::identity_only_protocol()
-            && (7_000_000_000..8_000_000_000).contains(&config.chain_id),
-        "qualification only"
-    );
+    ensure!(qualification_client(&config), "qualification only");
     let (id, domain) = config.identity(path.parent().context("config directory")?)?;
     let mut client = config.connect(id, domain)?;
     let budget = native_asset_plan_budget();

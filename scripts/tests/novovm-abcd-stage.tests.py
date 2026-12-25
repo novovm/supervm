@@ -37,10 +37,106 @@ class StageFaults(unittest.TestCase):
                                  index=base/'index', progress=base/'progress',
                                  observe_seconds=120, reconcile=False, online_order=False,
                                  verifier=None, verifier_pin=None,
+                                 isolated_v4_h0=None, isolated_v4_h0_pin=None,
                                  body_config=None, body_config_pin=None)
         for name in ('exe', 'client', 'index', 'trust'):
             pin = hashlib.sha256(getattr(self.a, name).read_bytes()).hexdigest()
             setattr(self.a, name+'_pin', pin)
+
+    @patch('subprocess.run')
+    def test_isolated_v4_pins_before_attempt(self, call):
+        # Exercise only the Python boundary. The archived inputs stay unchanged.
+        a = self.a
+        trust = json.loads(a.trust.read_bytes())
+        g, init = trust['genesis'], trust['initialization']
+        a.trust = self.root/'trust'
+        a.isolated_v4_h0 = self.root/'h0'
+        a.online_order = True
+        prefix = 'NOVOVM_ISOLATED_V4_'
+        build = {prefix + k: hashlib.sha256(k.encode()).hexdigest()
+                 for k in ('VALIDATOR_SET', 'TRANSPORT_BINDINGS', 'ECONOMY')}
+        data = dict(action='verify-approvals', expected_domain_verified=True,
+                    identity_and_asset_approvals_verified=True, isolated_v4_build=build,
+                    review_only_startup_fragment=dict(genesis=g, uca_initialization=init))
+        for k, name in [('GENESIS', 'signing_domain'), ('INITIAL_ROOT', 'initial_root'),
+                        ('FINAL_COMMITMENT', 'final_commitment')]:
+            build[prefix + k] = data['observed_'+name] = bytes(init['expected_'+name]).hex()
+        report = dict(ok=True, command='native-genesis', data=data)
+
+        def pin(name, value):
+            raw = json.dumps(value).encode()
+            getattr(a, name).write_bytes(raw)
+            setattr(a, name+'_pin', hashlib.sha256(raw).hexdigest())
+
+        def rejected(reason):
+            with self.assertRaisesRegex(ValueError, reason):
+                stage(a)
+            self.assertFalse((self.root/'outbox.json').exists() or (self.root/'stage.attempt').exists())
+
+        init.update(version=4, issuance={'proof': []})
+        g['allocations'] = [{}, {}]
+        for chain in (4342385803560443, 7875411804, 7875411805):
+            trust['client']['chain_id'] = g['chain_id'] = chain
+            build[prefix + 'CHAIN'] = str(chain)
+            pin('trust', trust)
+            pin('client', trust['client'])
+            pin('isolated_v4_h0', report)
+            if chain != 7875411805:
+                rejected('wrong isolated V4 chain')
+        a.online_order = False
+        rejected('requires --online-order')
+        a.online_order = True
+        a.isolated_v4_h0_pin = None
+        rejected('pinned H0')
+        a.isolated_v4_h0_pin = '0'*64
+        rejected('h0')
+        for key, value, reason in [('CHAIN', str(chain+1), 'build pins'),
+                                   ('ECONOMY', 'A'*64, 'build pins'),
+                                   ('INITIAL_ROOT', 'a'*64, 'commitment mismatch')]:
+            old, build[prefix + key] = build[prefix + key], value
+            pin('isolated_v4_h0', report)
+            rejected(reason)
+            build[prefix + key] = old
+        data['expected_domain_verified'] = False
+        pin('isolated_v4_h0', report)
+        rejected('unverified V4 H0')
+        data['expected_domain_verified'] = True
+        approvals, init['approvals'] = init['approvals'], []
+        pin('isolated_v4_h0', report)
+        rejected('startup mismatch')
+        init['approvals'] = approvals
+        pin('isolated_v4_h0', report)
+        call.assert_not_called()
+
+        cfg_path = samples.parent/'windows/C.json'
+        if not cfg_path.exists():
+            return
+        cfg = json.loads(cfg_path.read_bytes())
+        rejected('pinned verifier')
+        a.body_config = self.root/'config'
+        cfg.update(genesis=g, uca_initialization=init)
+        grant = cfg['qualification_body_read']
+        grant['chain_id'] = chain
+        pin('body_config', cfg)
+        with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
+            call.return_value = subprocess.CompletedProcess([], 1, b'', b'wrong input domain')
+            rejected('reader mismatch')
+            self.assertEqual(call.call_args.args[0], [a.exe, '--reader-id', a.trust, a.trust_pin, '-'])
+            call.side_effect = [subprocess.CompletedProcess([], 0, grant['reader'].encode(), b''),
+                                subprocess.TimeoutExpired('interrupted', 120)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stage(a)
+            self.assertEqual([x.args[0][1] for x in call.call_args_list],
+                             ['--reader-id', '--reader-id', '--submit'])
+            self.assertEqual(call.call_args_list[-2].kwargs['input'], call.call_args.kwargs['input'])
+        self.assertEqual(json.loads((self.root/'outbox.json').read_bytes())['isolated_v4_h0'],
+                         a.isolated_v4_h0_pin)
+        a.reconcile = True
+        report['timestamp_unix_ms'] = 1
+        pin('isolated_v4_h0', report)
+        with self.assertRaisesRegex(ValueError, 'outbox mismatch'):
+            stage(a)
+        self.assertEqual(call.call_count, 3)
 
     @patch('subprocess.run')
     def test_reconcile_separate_verifier(self, call):
@@ -113,7 +209,7 @@ class StageFaults(unittest.TestCase):
         with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
             call.return_value = subprocess.CompletedProcess([], 0, b'wrong reader', b'')
             rejected('reader mismatch')
-            self.assertEqual(call.call_args.args[0][1], '--reader-id')
+            self.assertEqual(call.call_args.args[0], [a.exe, '--reader-id', a.trust, a.trust_pin])
             call.side_effect = [subprocess.CompletedProcess([], 0, grant['reader'].encode(), b''),
                                 subprocess.TimeoutExpired('interrupted', 120)]
             with self.assertRaises(subprocess.TimeoutExpired):

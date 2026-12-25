@@ -212,14 +212,27 @@ impl RpcLifecycle {
                 };
             }
         }
-        let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
         if let Query::FinalizedBody(selector) = query {
             if let Some(grant) = &self.node.qualification_body_read {
+                // Bootstrap permits some finalized reads, but does not
+                // authorize disclosure to a qualification reader.
+                let reader = peer_id.filter(|_| {
+                    self.node.v14_node_startup.is_none()
+                        || (cfg!(feature = "consensus-qualification")
+                            && novovm_protocol::nov_network::ISOLATED_V4)
+                });
                 let authorized = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-                    .is_some_and(|ms| grant.permits(peer_id, selector.height, ms));
+                    .is_some_and(|ms| grant.permits(reader, selector.height, ms));
+                if authorized && self.node.bootstrap_limited() {
+                    return Ok(Answer::Error(if self.refreshing_device_authority() {
+                        QueryError::Busy
+                    } else {
+                        QueryError::Unavailable
+                    }));
+                }
                 if authorized
                     && !self.node.controller.is_recovering()
                     && self.projection_error.is_none()
@@ -232,6 +245,7 @@ impl RpcLifecycle {
                     ));
                 }
             }
+            let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
             let access = self.node.scoped_finalized_body_reads.get(&selector.height);
             if let Some(access) = access.filter(|access| {
                 !self.node.public_finalized_bodies

@@ -1470,6 +1470,9 @@ impl RpcLifecycle {
 
     #[cfg(feature = "consensus-qualification")]
     fn record_application_hint(&self, height: u64, hashes: impl Iterator<Item = Hash>) {
+        if novovm_protocol::nov_network::ISOLATED_V4 {
+            return;
+        }
         if let Some(grant) = self.node.qualification_body_read.as_ref() {
             if let Err(error) = record_order_hint(grant, height, hashes) {
                 eprintln!("local NUAP order hint unavailable: {error}");

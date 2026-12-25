@@ -76,7 +76,27 @@ impl ArchiveQueries {
                     APPLICATION_SEMANTIC_VERSION_V1,
                 };
                 let context = block.stored().context();
-                if context.business_program != application_program_id_v1()
+                if novovm_protocol::nov_network::ISOLATED_V4 {
+                    use crate::native_pipeline::business::uca_registration;
+                    use novovm_protocol::{nov_network as net, uca_application::SignedApplicationGrantV1};
+                    // V14 also executes other business under this profile. Disclose
+                    // only a complete block of canonical grants for the pinned domain.
+                    let rows = block.stored().raw_transactions();
+                    if !cfg!(feature = "consensus-qualification")
+                        || context.chain_id != net::CHAIN_ID
+                        || context.genesis_config_commitment != net::GENESIS
+                        || context.semantic_version != uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION
+                        || !uca_registration::supports_phone_recovery(context)
+                        || block.stored().spend_outputs().is_some()
+                        || rows.is_empty()
+                        || !rows.iter().all(|raw| SignedApplicationGrantV1::decode(raw).is_ok_and(|tx| {
+                            tx.intent.selector.chain_id == net::CHAIN_ID
+                                && tx.intent.selector.genesis == net::GENESIS
+                        }))
+                    {
+                        return None;
+                    }
+                } else if context.business_program != application_program_id_v1()
                     || context.receipt_codec != application_receipt_codec_v1()
                     || context.semantic_version != APPLICATION_SEMANTIC_VERSION_V1
                 {
