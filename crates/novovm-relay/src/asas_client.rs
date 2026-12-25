@@ -168,9 +168,20 @@ impl ClientConfigV1 {
             .discovery
             .clone()
             .context("directory profile required")?;
-        let identity = self.identity()?;
-        let endpoint =
-            IrohEndpointOwnerV1::bind(self.fallback_config(&discovery)?, || Ok(())).await?;
+        let carrier = self.fallback_config(&discovery)?;
+        Self::signed_directory_candidates(discovery, self.identity()?, position, carrier).await
+    }
+
+    /// Only signed locator candidates. The caller must check the current
+    /// device grant before binding a service key, including on first use.
+    pub async fn signed_directory_candidates(
+        discovery: NativeLocatorDiscoveryV1,
+        identity: novovm_network::product_overlay::TransportIdentity,
+        position: novovm_protocol::uca_number::ProofPositionV2,
+        carrier: novovm_network::iroh_transport::IrohConfigV1,
+    ) -> Result<Vec<Vec<u8>>> {
+        discovery.validate()?;
+        let endpoint = IrohEndpointOwnerV1::bind(carrier, || Ok(())).await?;
         let candidate =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         let output = candidate.clone();

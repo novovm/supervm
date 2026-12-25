@@ -36,6 +36,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> acode-pair <profile-sha256> (one JSON line on stdin)");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> resolve-uca-peer <profile-sha256> <uca-number> <transport-custody-file>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-peer <profile-sha256> <uca-number> <raw-transport-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file> <approved-economic-domain-hex>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
@@ -495,10 +496,10 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("ASAS scope checks require installed chain verification");
-    } else if action == "check-uca-peer" {
+    } else if action == "check-uca-peer" || action == "resolve-uca-peer" {
         ensure!(
             args.len() == 5,
-            "expected profile digest, UCA number and raw transport public key file"
+            "expected profile digest, UCA number and transport file"
         );
         #[cfg(feature = "iroh-transport")]
         {
@@ -506,14 +507,27 @@ fn main() -> Result<()> {
             use sha2::{Digest, Sha256};
 
             let number = args[3].to_str().context("UCA number")?;
-            let key = read_mldsa_public_key(Path::new(&args[4]))?;
-            ensure!(key.iter().any(|b| *b != 0), "invalid device public key");
-            let mut authority =
-                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
-            let (address, grant) = authority
-                .authorized_uca_peer(number, &key)?
-                .context("UCA peer device not authorized")?;
-            serde_json::json!({
+            let pin = args[2].to_str().context("profile SHA-256")?;
+            let (key, address, grant) = if action == "resolve-uca-peer" {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(Box::pin(InstalledUcaAuthority::resolve_uca_peer(
+                        config,
+                        pin,
+                        number,
+                        Path::new(&args[4]),
+                    )))?
+            } else {
+                let key = read_mldsa_public_key(Path::new(&args[4]))?;
+                ensure!(key.iter().any(|b| *b != 0), "invalid device public key");
+                let mut authority = InstalledUcaAuthority::open(config, pin)?;
+                let (address, grant) = authority
+                    .authorized_uca_peer(number, &key)?
+                    .context("UCA peer device not authorized")?;
+                (key, address, grant)
+            };
+            let mut result = serde_json::json!({
                 "uca_number": number,
                 "authorized": true,
                 "device_sha256": format!("{:x}", Sha256::digest(&key)),
@@ -521,7 +535,11 @@ fn main() -> Result<()> {
                 "height": address.certified_height,
                 "state_root": novovm_node::native_pipeline::service::rpc::hex(&address.state_root),
                 "issuer_key_ref": novovm_node::native_pipeline::service::rpc::hex(&grant.issuer_key_ref),
-            })
+            });
+            if action == "resolve-uca-peer" {
+                result["server_key"] = serde_json::json!(key);
+            }
+            result
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("UCA peer checks require installed chain verification");

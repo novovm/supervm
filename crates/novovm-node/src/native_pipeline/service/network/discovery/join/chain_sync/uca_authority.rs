@@ -196,6 +196,83 @@ impl InstalledUcaAuthority {
         })
     }
 
+    /// Resolve a first contact without trusting a caller-supplied ASAS key.
+    /// The installed profile owns both the directory pins and the local chain.
+    pub async fn resolve_uca_peer(
+        path: &Path,
+        pin: &str,
+        number: &str,
+        transport: &Path,
+    ) -> Result<(
+        Vec<u8>,
+        ResolvedUcaAddressV2,
+        novovm_protocol::native_query::ApplicationGrantViewV1,
+    )> {
+        use novovm_network::discovery_control::{NativeLocatorDiscoveryV1, NativeLocatorSeedV1};
+        use novovm_relay::asas_client::ClientConfigV1;
+        let mut authority = Self::open(path, pin)?;
+        let target = authority.resolve_uca_address(number)?;
+        let profile = &authority.profile;
+        let base = profile_base(path)?;
+        let identity = novovm_relay::transport_identity::load_transport_identity(
+            transport,
+            profile.chain_id,
+            &base.join(&profile.library).canonicalize()?,
+            &profile.library_sha256,
+        )?;
+        let sources = super::super::prepare_seed_candidates(
+            profile,
+            &identity,
+            super::super::read_seeds(base, profile),
+        )?;
+        let discovery = NativeLocatorDiscoveryV1 {
+            chain_id: profile.chain_id,
+            genesis: profile.genesis,
+            protocol: profile.protocol,
+            nameserver: profile.nameserver,
+            secondary_nameserver: profile.secondary_nameserver,
+            https_nameservers: profile.https_nameservers.clone(),
+            relays: profile.relays.clone(),
+            seeds: sources
+                .iter()
+                .flatten()
+                .flat_map(|source| source.routes())
+                .map(|candidate| NativeLocatorSeedV1 {
+                    transport_key: candidate.key.clone(),
+                    contact: candidate.route.clone(),
+                    dynamic_probe: None,
+                    observer_probe: None,
+                })
+                .collect(),
+        };
+        let carrier = discovery.carrier_config()?;
+        let candidates = ClientConfigV1::signed_directory_candidates(
+            discovery,
+            identity,
+            target.position,
+            carrier,
+        )
+        .await?;
+        let mut selected = None;
+        for key in candidates {
+            if let Some((address, grant)) = authority.authorized_uca_peer(number, &key)? {
+                ensure!(
+                    address.identity == target.identity
+                        && address.position == target.position
+                        && address.certified_height == target.certified_height
+                        && address.state_root == target.state_root,
+                    "UCA head changed during discovery"
+                );
+                ensure!(
+                    selected.is_none(),
+                    "ambiguous authorized UCA service devices"
+                );
+                selected = Some((key, address, grant));
+            }
+        }
+        selected.context("no signed directory key authorized at the certified UCA position")
+    }
+
     fn statement(
         &self,
         review: &UcaAuthorityReviewV1,
