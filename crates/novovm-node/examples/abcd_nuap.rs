@@ -289,22 +289,20 @@ fn h2_issuer(
     // Keep the installed wallet's protected H2 envelope in its owner process.
     #[cfg(all(windows, feature = "wallet-inventory-test"))]
     if Path::new(enrollment).is_dir() {
-        use novovm_wallet::enrollment_reward::{
-            installed::{enrollment_view, retain_reviewed},
-            reopen_windows_enrollment,
+        use novovm_wallet::enrollment_reward::installed::{
+            enrollment_view, retain_reviewed, InstalledEnrollment,
         };
-        use sha2::{Digest, Sha256};
         let directory = Path::new(enrollment);
         let reviewed = retain_reviewed(directory, None)?;
         let view = enrollment_view(directory, false)?;
-        let protected =
-            reopen_windows_enrollment(&directory.join("enrollment.sealed"), &reviewed, &view)?;
-        ensure!(
-            bounded_input(directory.join("enrollment.delivery"), 32)?
-                == Sha256::digest(&*protected)[..],
-            "wrong H2 delivery digest"
-        );
-        return verify(&protected);
+        let owner = InstalledEnrollment {
+            profile: Path::new(profile),
+            profile_sha256: pin,
+            directory,
+            reviewed_request: &reviewed,
+            view: &view,
+        };
+        return verify(&owner.delivered_packet()?);
     }
     verify(&bounded_input(enrollment, packet::MAX_PACKET)?)
 }

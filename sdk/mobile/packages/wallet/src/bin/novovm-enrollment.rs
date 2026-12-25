@@ -138,6 +138,20 @@ fn run() -> anyhow::Result<serde_json::Value> {
         "restore original review"
     );
     let reward_action = input.action.strip_prefix("reward-");
+    // A V14 application and its reward were finalized as one envelope.
+    // It has no separate identity delivery. Allow readback only.
+    let combined_inventory = input.action == "inventory";
+    if combined_inventory {
+        ensure!(
+            retained
+                && sent
+                && sealed
+                && !identity_retained
+                && input.digest.is_some()
+                && input.signature.is_none(),
+            "missing delivered enrollment or unexpected signature"
+        );
+    }
     if let Some(action) = reward_action {
         ensure!(
             identity_retained
@@ -254,20 +268,28 @@ fn run() -> anyhow::Result<serde_json::Value> {
     }
     let action = reward_action.unwrap_or(input.action.as_str());
     match action {
-        "inventory" if reward_action.is_some() => {
+        "inventory" if combined_inventory || reward_action.is_some() => {
             use novovm_wallet::native::{
                 funding::{recover_enrollment_reward_at, ExistingAccountView},
                 InstalledNovRecipientState,
             };
             ensure!(sent && sealed, "missing reward delivery");
-            let (_, delivered) = owner.verify_retained()?;
-            ensure!(delivered, "missing reward delivery marker");
-            let bytes = novovm_wallet::enrollment_reward::reopen_windows_enrollment(
-                &dir.join("enrollment.sealed"),
-                &raw,
-                &view,
-            )?;
+            let bytes = owner.delivered_packet()?;
             let packet = novovm_protocol::native_economics::reward::packet::decode(&bytes)?;
+            if combined_inventory {
+                let mut authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+                let (verified, _) = authority
+                    .finalized_enrollment_identity(&bytes)?
+                    .context("missing finalized enrollment envelope")?;
+                ensure!(
+                    Some(verified.request_hash) == input.digest
+                        && verified.origin == packet.context.position
+                        && verified.device_scope == first.intent.device_scope
+                        && authority
+                            .permits_uca_peer(&verified.number, &first.device_public_key)?,
+                    "enrollment digest, position or device mismatch"
+                );
+            }
             let account = binding.receiving_account()?;
             let mut state = InstalledNovRecipientState::open(
                 &input.profile,
@@ -296,13 +318,28 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 &bytes,
                 packet.context.prior_count,
             )?;
-            Ok(json!({
+            let mut inventory = json!({
                 "height":holding.authority.height,
                 "state":holding.authority.state_root,
                 "reward_atoms":holding.note.opening().amount.to_string(),
                 "path_depth":holding.path_depth,
                 "fits_uca32_input":holding.fits_uca32_input()
-            }))
+            });
+            if combined_inventory {
+                let head = &holding.authority;
+                let AccountId::Bytes32(payer) = &head.account else {
+                    anyhow::bail!("invalid account width")
+                };
+                let control = state.current_controller_membership(
+                    payer,
+                    (head.height, head.block_hash, head.state_root),
+                    head.authorization_epoch,
+                    head.management_key_ref,
+                )?;
+                inventory["controller_length_depth"] = control.length.len().into();
+                inventory["controller_page_depth"] = control.page.len().into();
+            }
+            Ok(inventory)
         }
         "verify-retained" => {
             ensure!(

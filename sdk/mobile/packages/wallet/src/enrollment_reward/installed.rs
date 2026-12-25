@@ -325,6 +325,19 @@ impl InstalledEnrollment<'_> {
         self.recheck(&path, &marker)
     }
 
+    /// Read the exact delivered packet under the original wallet lock. This
+    /// proves only local custody. The caller still checks certified inclusion.
+    pub fn delivered_packet(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let _guard = self.reserve()?;
+        let path = self.directory.join("enrollment.sealed");
+        let marker = self.directory.join("enrollment.delivery");
+        check_private_path(&path)?;
+        check_private_path(&marker)?;
+        let raw = reopen_windows_enrollment(&path, self.reviewed_request, self.view)?;
+        check_delivery(&marker, Sha256::digest(&*raw).into())?;
+        Ok(raw)
+    }
+
     /// Resume a completed seal without any key creation, proof generation or delivery.
     pub fn verify_retained(&self) -> Result<([u8; 32], bool)> {
         let _guard = self.reserve()?;
@@ -515,5 +528,23 @@ fn check_delivery(path: &Path, digest: [u8; 32]) -> Result<()> {
         file.metadata()?.len() == 32 && saved == digest,
         "restore the original enrollment journal"
     );
+    Ok(())
+}
+
+#[test]
+fn delivery_marker_requires_exact_full_packet_digest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("enrollment.delivery");
+    // File-format regression only, no wallet or transaction is created.
+    let data = b"delivery marker format";
+    let digest = Sha256::digest(data).into();
+    assert!(check_delivery(&marker, digest).is_err());
+    std::fs::write(&marker, digest)?;
+    check_delivery(&marker, digest)?;
+    assert!(check_delivery(&marker, Sha256::digest(&data[1..]).into()).is_err());
+    std::fs::write(&marker, &digest[..31])?;
+    assert!(check_delivery(&marker, digest).is_err());
+    std::fs::write(&marker, [digest.as_slice(), &[0]].concat())?;
+    assert!(check_delivery(&marker, digest).is_err());
     Ok(())
 }
