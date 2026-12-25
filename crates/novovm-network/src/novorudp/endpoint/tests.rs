@@ -141,28 +141,38 @@ fn client_reconnect_requires_fresh_possession_and_keeps_old_session_until_confir
         }
         let original = node.session_id(0).unwrap();
         let start = Instant::now();
+        let mut denied = NativeEndpoint::connect_client(
+            replacement_socket.try_clone()?,
+            client_key.clone(),
+            remote.clone(),
+            budget(),
+            1000,
+            Instant::now(),
+        )?;
+        assert_eq!(
+            drive_handshake(&mut denied, &mut node, 1000, start, true)?.rejected_datagrams,
+            1,
+            "reconnect default must remain closed"
+        );
+        node.enable_client_reconnect_v1()?;
+        // The rejected offer already finished fragment reassembly. Enabling
+        // reconnect must not reopen its completed continuation on replay.
+        let retry = start + Duration::from_millis(20);
+        denied.poll(1000, retry, 64)?;
+        node.poll(1000, retry, 64)?;
+        denied.poll(1000, retry, 64)?;
+        assert!(denied.session_id(0).is_none());
+        assert_eq!(node.session_id(0), Some(original));
+        drop(denied);
         let mut fresh = NativeEndpoint::connect_client(
             replacement_socket,
             client_key,
             remote,
             budget(),
             1000,
-            Instant::now(),
+            retry,
         )?;
-        assert_eq!(
-            drive_handshake(&mut fresh, &mut node, 1000, start, true)?.rejected_datagrams,
-            1,
-            "reconnect default must remain closed"
-        );
-        node.enable_client_reconnect_v1()?;
-        // The rejected default-policy attempt did not consume the transcript.
-        drive_handshake(
-            &mut fresh,
-            &mut node,
-            1000,
-            start + Duration::from_millis(20),
-            false,
-        )?;
+        drive_handshake(&mut fresh, &mut node, 1000, retry, false)?;
         assert!(fresh.session_id(0).is_some());
         assert_eq!(
             node.session_id(0),
