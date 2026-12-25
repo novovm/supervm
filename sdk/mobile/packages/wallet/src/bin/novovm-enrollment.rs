@@ -256,7 +256,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
     match action {
         "inventory" if reward_action.is_some() => {
             use novovm_wallet::native::{
-                funding::{view_existing_inventory, ExistingAccountView, LocalRecoveryBody},
+                funding::{recover_enrollment_reward_at, ExistingAccountView},
                 InstalledNovRecipientState,
             };
             ensure!(sent && sealed, "missing reward delivery");
@@ -289,12 +289,20 @@ fn run() -> anyhow::Result<serde_json::Value> {
                     signature: packet.signatures[0],
                 },
             };
-            let row = LocalRecoveryBody::enrollment_reward(&bytes, packet.context.prior_count)?;
-            let seen = view_existing_inventory(&mut state, &verifier, &local, &[row])?;
-            Ok(
-                json!({"height":seen.certified_height,"state":seen.state_root,
-                "reward_atoms":seen.verified_atoms.to_string()}),
-            )
+            let holding = recover_enrollment_reward_at(
+                &mut state,
+                &verifier,
+                &local,
+                &bytes,
+                packet.context.prior_count,
+            )?;
+            Ok(json!({
+                "height":holding.authority.height,
+                "state":holding.authority.state_root,
+                "reward_atoms":holding.note.opening().amount.to_string(),
+                "path_depth":holding.path_depth,
+                "fits_uca32_input":holding.fits_uca32_input()
+            }))
         }
         "verify-retained" => {
             ensure!(
