@@ -154,6 +154,36 @@ pub async fn authenticate_structured_service_client_v2_observed<O>(
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
+    authenticate_scoped_client_v2(
+        stream,
+        identity,
+        policy,
+        original_deadline,
+        replay,
+        observer,
+        |_| false,
+    )
+    .await
+}
+pub(crate) fn mailbox_permitted(policy: ServicePeerPolicyV1<'_>, peer: &[u8]) -> bool {
+    match policy {
+        ServicePeerPolicyV1::Pinned(pins) => pins.iter().any(|pin| pin == peer),
+        ServicePeerPolicyV1::AnyAuthenticated => true,
+    }
+}
+
+pub(crate) async fn authenticate_scoped_client_v2<O>(
+    stream: &mut CarrierStreamV1<'_>,
+    identity: &TransportIdentity,
+    policy: ServicePeerPolicyV1<'_>,
+    original_deadline: Instant,
+    replay: &mut HandshakeReplayCacheV1,
+    observer: &mut O,
+    application_pin: impl Fn(&[u8]) -> bool + Send + Sync,
+) -> Result<(BoundSecureChannelV1, Vec<u8>), BoundSessionError>
+where
+    O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
+{
     let deadline = SessionClockDeadlineV2::new(original_deadline).map_err(local)?;
     if let ServicePeerPolicyV1::Pinned(allowed) = policy {
         if allowed.is_empty() || allowed.len() > 16 {
@@ -171,7 +201,7 @@ where
         let offer = structured::decode_offer_v2(&received).map_err(authentication)?;
         let claimed = offer.context.initiator_identity_public_key.clone();
         if claimed == identity.public_key().to_vec()
-            || matches!(policy, ServicePeerPolicyV1::Pinned(allowed) if !allowed.contains(&claimed))
+            || (!mailbox_permitted(policy, &claimed) && !application_pin(&claimed))
         {
             return Err(authentication(anyhow::anyhow!(
                 "service client not permitted"

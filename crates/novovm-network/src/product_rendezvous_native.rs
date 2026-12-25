@@ -14,7 +14,7 @@ use crate::{
     bound_session::{authenticate_structured_service_client_observed, ServicePeerPolicyV1},
     bound_session::{
         peer_time::send_peer_time_v8,
-        session_clock::authenticate_structured_service_client_v2_observed,
+        session_clock::{authenticate_scoped_client_v2, mailbox_permitted},
     },
     carrier_stream::CarrierStreamV1,
     duplex::HandshakeReplayCacheV1,
@@ -355,13 +355,24 @@ pub(super) async fn serve_carrier_with_application(
             .await?
         }
         NativeCarrierHandshake::SessionClockV8 { deadline, .. } => {
-            authenticate_structured_service_client_v2_observed(
+            authenticate_scoped_client_v2(
                 stream,
                 key,
                 policy,
                 deadline,
                 &mut HandshakeReplayCacheV1::new(8),
                 &mut |_, _| check(),
+                |pin| {
+                    admission.is_none()
+                        && application.as_ref().is_some_and(|route| {
+                            route.stream != STREAM
+                                && route.handler.permits_application_carrier(
+                                    &crate::product_overlay::peer_id_from_mldsa65_public_key_v1(
+                                        pin,
+                                    ),
+                                )
+                        })
+                },
             )
             .await?
         }
@@ -382,9 +393,12 @@ pub(super) async fn serve_carrier_with_application(
     check()?;
     // The Finished channel is bound to this exact carrier; do not establish a
     // second UDP handshake or substitute another peer's authentication result.
-    let streams = std::iter::once(STREAM)
-        .chain(application.iter().map(|route| route.stream))
-        .collect();
+    // Only the verified key decides which authenticated streams the endpoint accepts.
+    let streams = carrier_streams(
+        policy,
+        &peer,
+        application.as_ref().map(|route| route.stream),
+    )?;
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(stream, channel, streams)?;
     let transport = concurrency
         .as_ref()
@@ -1380,9 +1394,34 @@ mod progress_tests;
 #[path = "native_application_owner_tests.rs"]
 mod application_tests;
 
+fn carrier_streams(
+    policy: ServicePeerPolicyV1<'_>,
+    peer: &[u8],
+    app: Option<u64>,
+) -> Result<Vec<u64>> {
+    let mailbox = mailbox_permitted(policy, peer);
+    ensure!(
+        app != Some(STREAM) && (mailbox || app.is_some()),
+        "invalid application-only scope"
+    );
+    Ok(mailbox.then_some(STREAM).into_iter().chain(app).collect())
+}
+
 #[cfg(test)]
 mod resource_boundary_tests {
     use super::*;
+    #[test]
+    fn application_carrier_excludes_unpinned_mailbox() -> Result<()> {
+        let pins = [vec![1; 1952]];
+        let policy = ServicePeerPolicyV1::Pinned(&pins);
+        let app = STREAM ^ 1;
+        assert_eq!(carrier_streams(policy, &pins[0], Some(app))?, [STREAM, app]);
+        let other = vec![2; 1952];
+        assert_eq!(carrier_streams(policy, &other, Some(app))?, [app]);
+        assert!(carrier_streams(policy, &other, None).is_err());
+        assert!(carrier_streams(policy, &other, Some(STREAM)).is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn omitted_native_limits_do_not_freeze_startup_defaults() -> Result<()> {
         use crate::service_concurrency::{ResourcePressureV1, ResourceSnapshotV1};

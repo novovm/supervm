@@ -533,6 +533,10 @@ impl AuthenticatedApplicationPeerV1 {
 }
 pub type ApplicationFutureV1 = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 pub trait NativeApplicationHandlerV1: Send + Sync {
+    /// Extra V8 transport admission for this lane only. Never a mailbox or login grant.
+    fn permits_application_carrier(&self, _peer_id: &str) -> bool {
+        false
+    }
     fn request(&self, peer: AuthenticatedApplicationPeerV1, input: Vec<u8>) -> ApplicationFutureV1;
     /// Coalesced hint after directory acknowledgement. Never supplies a trusted address.
     fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {

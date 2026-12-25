@@ -56,12 +56,16 @@ struct Work {
     reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 struct Handler {
+    uca_login: bool,
     wake: Arc<tokio::sync::Notify>,
     peers: BTreeMap<String, String>,
     queue: mpsc::Sender<Work>,
     available: Arc<AtomicBool>,
 }
 impl NativeApplicationHandlerV1 for Handler {
+    fn permits_application_carrier(&self, id: &str) -> bool {
+        self.uca_login && self.available.load(Ordering::Acquire) && self.peers.contains_key(id)
+    }
     fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(self.wake.clone())
     }
@@ -148,10 +152,18 @@ impl RouteDriverV1 {
         worker: Worker,
         peers: BTreeMap<String, String>,
     ) -> (Self, NativeApplicationRouteV1) {
+        Self::with_admission(worker, peers, false)
+    }
+    fn with_admission(
+        worker: Worker,
+        peers: BTreeMap<String, String>,
+        uca_login: bool,
+    ) -> (Self, NativeApplicationRouteV1) {
         let (queue, receive) = mpsc::channel(MAX_JOBS);
         let available = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
         let handler = Arc::new(Handler {
+            uca_login,
             wake: wake.clone(),
             peers,
             queue,
@@ -195,7 +207,7 @@ impl RouteDriverV1 {
             Worker::start(config),
             auth::LoginGate::start(authority, identity),
         )?;
-        let (mut driver, route) = Self::new(worker, config.network_peers.clone());
+        let (mut driver, route) = Self::with_admission(worker, config.network_peers.clone(), true);
         driver.login = Some(gate);
         Ok((driver, route))
     }
