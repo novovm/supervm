@@ -112,6 +112,17 @@ pub(super) fn write_marker(path: &Path, digest: &[u8; 32]) -> Result<()> {
     check_private_path(path)
 }
 
+pub(super) fn handoff(directory: &Path, digest: &[u8; 32], packet: &[u8]) -> Result<()> {
+    let out = directory.join("enrollment.nuir08");
+    check_private_path(&out)?;
+    ensure!(!out.try_exists()?, "node handoff already exists");
+    // Fence before any transaction bytes are released. An interrupted handoff
+    // must be reconciled from the original digest, never retried as a send.
+    write_marker(&directory.join("enrollment.delivery"), digest)?;
+    files::create(&out, packet)?;
+    check_private_path(&out)
+}
+
 /// The operator takes a path and reopens it for the status check and submit.
 /// Keep the exact same immutable bytes available without a plaintext disk file.
 pub(super) fn transport(raw: &[u8]) -> Result<(PathBuf, File)> {
@@ -168,6 +179,23 @@ mod tests {
         open_owner_file(&path, false)?;
         fs::set_permissions(dir.path(), Permissions::from_mode(0o750))?;
         assert!(open_owner_file(&path, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_and_direct_delivery_share_one_fence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
+        let marker = dir.path().join("enrollment.delivery");
+        let out = dir.path().join("enrollment.nuir08");
+        handoff(dir.path(), &[1; 32], b"wire")?;
+        assert_eq!(fs::read(&out)?, b"wire");
+        assert!(write_marker(&marker, &[2; 32]).is_err());
+        assert!(handoff(dir.path(), &[2; 32], b"other").is_err());
+        assert_eq!(fs::read(&marker)?, [1; 32]);
+        fs::remove_file(&out)?;
+        assert!(handoff(dir.path(), &[1; 32], b"wire").is_err());
+        assert!(!out.try_exists()?);
         Ok(())
     }
 

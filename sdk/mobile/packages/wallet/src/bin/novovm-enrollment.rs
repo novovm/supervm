@@ -351,6 +351,16 @@ fn run() -> anyhow::Result<serde_json::Value> {
             }
             Ok(inventory)
         }
+        #[cfg(target_os = "linux")]
+        "handoff" => {
+            ensure!(
+                retained && sealed && !sent,
+                "missing undelivered node packet"
+            );
+            let digest = input.digest.context("missing packet digest")?;
+            owner.handoff_node_packet(digest)?;
+            Ok(json!({"digest":digest,"staged":true,"submitted":false}))
+        }
         "verify-retained" => {
             ensure!(
                 sealed && (retained || reward_action.is_some()) && input.digest.is_none(),

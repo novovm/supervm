@@ -30,6 +30,8 @@ pub(super) struct NodeEnrollment {
 pub(super) fn check_action(input: &Input) -> Result<()> {
     let requires_packet = match input.action.as_str() {
         "prove" | "verify-retained" => false,
+        #[cfg(target_os = "linux")]
+        "handoff" => true,
         "check" | "submit" | "certify" | "inventory" => true,
         _ => anyhow::bail!("unsupported node enrollment action"),
     };

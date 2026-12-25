@@ -425,6 +425,26 @@ impl InstalledEnrollment<'_> {
         Ok(digest)
     }
 
+    /// An isolated node without its own authorized intake can hand its signed
+    /// wire packet to an enrolled validator's client. This consumes the same
+    /// one-shot dispatch right as a direct send. It does not assert acceptance.
+    #[cfg(target_os = "linux")]
+    pub fn handoff_node_packet(&self, reviewed_digest: [u8; 32]) -> Result<()> {
+        let _guard = self.reserve()?;
+        let raw = reopen_enrollment(
+            &self.directory.join("enrollment.sealed"),
+            self.reviewed_request,
+            self.view,
+        )?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&*raw)) == reviewed_digest,
+            "enrollment digest changed"
+        );
+        self.ordinary_authority()?
+            .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
+        super::linux::handoff(self.directory, &reviewed_digest, &raw)
+    }
+
     /// A caller may request a write only on explicit confirmation of the
     /// displayed packet digest. The returned network observation is not finality.
     pub fn check_or_submit(
