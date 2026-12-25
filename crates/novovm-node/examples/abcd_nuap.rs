@@ -179,7 +179,7 @@ fn run() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "consensus-qualification")]
-fn bounded_input(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+fn bounded_input(path: impl AsRef<std::path::Path>, limit: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -253,35 +253,58 @@ fn h2_issuer(
     let [profile, pin, state, enrollment] = args else {
         anyhow::bail!("missing H2 enrollment evidence")
     };
-    let raw = bounded_input(enrollment, packet::MAX_PACKET)?;
-    ensure!(packet::bounded_wire(&raw), "invalid economic enrollment");
-    let request = if packet::is_packet(&raw) {
-        let envelope = packet::decode(&raw)?;
+    let verify = |raw: &[u8]| -> anyhow::Result<_> {
+        ensure!(
+            packet::bounded_wire(raw) && packet::is_packet(raw),
+            "expected the full V14 H2 envelope"
+        );
+        let envelope = packet::decode(raw)?;
         ensure!(
             envelope.recovery_proofs.is_some(),
             "missing H2 delivery proofs"
         );
-        envelope.request
-    } else {
-        &raw[..]
+        let signed = SignedEconomicEnrollmentV1::decode(envelope.request)?;
+        let (first, binding) = signed.check_shape()?;
+        ensure!(
+            signed.founder_asset_account.is_none()
+                && (binding.chain_id, binding.genesis) == (net::CHAIN_ID, net::GENESIS),
+            "wrong H2 enrollment domain or role"
+        );
+        // Verify the exact stored bytes, never substitute the inner digest for a
+        // reward envelope or treat a locally signed request as a finalized one.
+        let mut authority =
+            InstalledUcaAuthority::open_with_state_dir(Path::new(profile), pin, Path::new(state))?;
+        let (certified, _) = authority
+            .finalized_enrollment_identity(raw)?
+            .context("enrollment absent from the certified state")?;
+        ensure!(
+            certified.origin.height == 2
+                && certified.origin.index == 0
+                && certified.device_scope == first.intent.device_scope
+                && authority.permits_uca_peer(&certified.number, &first.device_public_key)?,
+            "wrong enrollment height or identity"
+        );
+        Ok((certified.device_scope.identity, first.root_public_key))
     };
-    let signed = SignedEconomicEnrollmentV1::decode(request)?;
-    let (first, binding) = signed.check_shape()?;
-    ensure!(
-        signed.founder_asset_account.is_none()
-            && (binding.chain_id, binding.genesis) == (net::CHAIN_ID, net::GENESIS),
-        "wrong H2 enrollment domain or role"
-    );
-    // Verify the exact stored bytes, never substitute the inner digest for a
-    // reward envelope or treat a locally signed request as a finalized one.
-    let authority =
-        InstalledUcaAuthority::open_with_state_dir(Path::new(profile), pin, Path::new(state))?;
-    let (certified, _) = authority
-        .finalized_enrollment_identity(&raw)?
-        .context("enrollment absent from the certified state")?;
-    ensure!(
-        certified.origin.height == 2 && certified.device_scope == first.intent.device_scope,
-        "wrong enrollment height or identity"
-    );
-    Ok((certified.device_scope.identity, first.root_public_key))
+    // Keep the installed wallet's protected H2 envelope in its owner process.
+    #[cfg(all(windows, feature = "wallet-inventory-test"))]
+    if Path::new(enrollment).is_dir() {
+        use novovm_wallet::enrollment_reward::{
+            installed::{enrollment_view, retain_reviewed},
+            reopen_windows_enrollment,
+        };
+        use sha2::{Digest, Sha256};
+        let directory = Path::new(enrollment);
+        let reviewed = retain_reviewed(directory, None)?;
+        let view = enrollment_view(directory, false)?;
+        let protected =
+            reopen_windows_enrollment(&directory.join("enrollment.sealed"), &reviewed, &view)?;
+        ensure!(
+            bounded_input(directory.join("enrollment.delivery"), 32)?
+                == Sha256::digest(&*protected)[..],
+            "wrong H2 delivery digest"
+        );
+        return verify(&protected);
+    }
+    verify(&bounded_input(enrollment, packet::MAX_PACKET)?)
 }
