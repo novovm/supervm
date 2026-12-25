@@ -253,7 +253,13 @@ impl NativeObjectSender {
         // current object needs more than one learned flight, size the next
         // offer to that flight. This backlog is not a loss indication.
         let remaining = (self.body.frame_count() as u64).saturating_sub(self.acknowledged_best);
-        if remaining > OBJECT_WINDOW.saturating_add(flight.extra) {
+        // A contiguous missing suffix is ambiguous only while initial writes
+        // remain. Once all frames were sent, keep the next offer within the
+        // learned flight until the receiver reports no missing data. This
+        // does not classify in-flight frames as lost or trigger a retry.
+        if remaining > OBJECT_WINDOW.saturating_add(flight.extra)
+            || (self.initial_send_complete() && self.last_missing.is_some_and(|n| n > 0))
+        {
             return Some(flight.window_bytes());
         }
         let first = self

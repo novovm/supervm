@@ -141,6 +141,33 @@ fn input_offer_tracks_udp_backlog_before_first_feedback() -> Result<()> {
 }
 
 #[test]
+fn sent_suffix_limits_next_offer_only_until_data_ack() -> Result<()> {
+    let (_left, _right, _a, _b, mut sender, now) = initial_sent()?;
+    sender.pace_initial_udp();
+    let frame = missing_ack(&sender, 1, 97)?;
+    sender.on_ack(&frame, now + Duration::from_millis(16))?;
+    let flight = sender.flight.as_ref().unwrap().window_bytes();
+    assert_eq!(sender.recovering_offer_bytes(), Some(flight));
+    let mut ack = decode_object_ack(
+        &frame,
+        sender.session,
+        sender.stream,
+        sender.body.id(),
+        sender.body.frame_count() as u64,
+    )?;
+    ack.header.epoch += 1;
+    ack.header.window_id = None;
+    ack.current_window = None;
+    ack.current_window_missing_ranges.clear();
+    ack.missing_count = 0;
+    let complete = encode_object_ack(sender.body.id(), sender.stream, &ack)?;
+    sender.on_ack(&complete, now + Duration::from_millis(33))?;
+    assert_eq!(sender.recovering_offer_bytes(), None);
+    assert_eq!(sender.status(), ObjectSendState::Sending);
+    Ok(())
+}
+
+#[test]
 fn input_offer_follows_confirmed_holes_not_the_unsent_tail() {
     let mut flight = InitialFlight::default();
     flight.observe(64, 0, 48, 48);

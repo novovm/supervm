@@ -896,7 +896,11 @@ impl NativeLifecycle {
                 self.bytes[other] -= old.prepared.byte_len();
                 self.retired_sends += 1;
                 crate::native_pipeline::profile::delivery_event(
-                    "retired", 0, self.peers[other], fragment, 0,
+                    "retired",
+                    0,
+                    self.peers[other],
+                    fragment,
+                    0,
                 );
             }
         }
