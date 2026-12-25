@@ -2716,6 +2716,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hpke",
+ "libc",
  "novovm-aoem-crypto",
  "novovm-exec",
  "novovm-node",
