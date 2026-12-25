@@ -638,24 +638,35 @@ impl NativeObjectSender {
         // repair reached the peer. Keep the first repair of each new gap
         // immediate. While its feedback is in flight, spend available UDP
         // credit on unsent data and retain the existing no-credit probe.
-        let in_flight = initial
-            && !session.is_bound_reliable_carrier()
+        let in_flight = !session.is_bound_reliable_carrier()
             && self.flight.as_ref().is_some_and(|flight| {
                 flight
                     .repair_started
                     .zip(flight.feedback_span)
-                    .is_some_and(|(start, span)| now.saturating_duration_since(start) < span)
+                    .is_some_and(|(start, span)| {
+                        // Retain a retry opportunity even for a late first ACK.
+                        let span = span.min(self.deadline.saturating_duration_since(start) / 2);
+                        now.saturating_duration_since(start) < span
+                    })
             });
-        // A later ACK epoch can repeat the same hole before even one reply
-        // could arrive. Keep the first no-credit probe, then yield the lane
-        // until the hole changes or the measured flight ends.
-        let retry = ordinary_retry
-            || gap_plan.as_ref().is_some_and(|plan| {
-                !in_flight
-                    || (self.initial >= initial_end
-                        && self.flight.as_ref().and_then(|f| f.probed_gap)
-                            != Some(plan.window.missing_ranges[0].start))
-            });
+        // Finishing initial writes does not acknowledge earlier repairs.
+        // Probe a repeated gap once per flight. An untried tail still gets
+        // its first pass without replaying the in-flight prefix.
+        let retry_plan = if ordinary_retry {
+            self.last_plan.as_ref()
+        } else {
+            gap_plan.as_ref()
+        };
+        let ranges = retry_plan.map(|plan| &plan.window.missing_ranges);
+        let first_tail = ordinary_retry
+            && ranges
+                .and_then(|r| r.last())
+                .is_some_and(|r| r.end_inclusive >= self.repair_floor);
+        let gap = ranges.and_then(|r| r.first()).map(|r| r.start);
+        let probed = gap.is_some() && self.flight.as_ref().and_then(|f| f.probed_gap) == gap;
+        let retry = gap.map_or(ordinary_retry, |_| {
+            !in_flight || first_tail || (self.initial >= initial_end && !probed)
+        });
         if idle_cursor && self.initial >= initial_end && !retry {
             if let Some(p) = &mut self.diagnostic_progress {
                 p.polls.feedback_wait = p.polls.feedback_wait.saturating_add(1);
@@ -679,27 +690,23 @@ impl NativeObjectSender {
         // Early gap retries share the same no-progress accounting.
         let sample_gap = (retry
             && !backoff
+            && !first_tail
+            && !probed
             && (in_flight
                 || (self.attempts > 0
                     && !self
                         .attempts
                         .is_multiple_of(self.config.max_window_retries.max(1)))))
-        .then(|| {
-            let ranges = &self.last_plan.as_ref()?.window.missing_ranges;
-            // Early retries excluded the unconfirmed tail. Give it its first
-            // ordinary pass at the original deadline, even after early probes.
-            if ordinary_retry && ranges.last()?.end_inclusive >= self.repair_floor {
-                return None;
-            }
-            ranges.first().map(|r| r.start)
-        })
+        .then_some(gap)
         .flatten();
         if sample_gap.is_some() {
             self.retry_pending = true;
             self.repair_feedback_deadline = None;
         } else if retry && !backoff {
             self.retry_pending = true;
-            self.repair_floor = 0;
+            if !in_flight {
+                self.repair_floor = 0;
+            }
             self.retry_tail_end = None;
             self.repair_feedback_deadline = None;
             if let Some(plan) = &self.last_plan {
@@ -716,7 +723,8 @@ impl NativeObjectSender {
                     // that is not permission to send the unconfirmed tail early.
                     gap_plan
                 };
-                self.repair = retry_plan.and_then(|plan| repair_cursor(plan, 0, None));
+                self.repair =
+                    retry_plan.and_then(|plan| repair_cursor(plan, self.repair_floor, None));
             }
         }
         let batch =
@@ -1011,10 +1019,10 @@ impl NativeObjectSender {
                     }
                 }
                 PendingCursor::Probe => {
+                    if let Some(flight) = &mut self.flight {
+                        flight.probed_gap = in_flight.then_some(pending.frame.sequence);
+                    }
                     if self.initial < self.body.frame_count() {
-                        if let Some(flight) = &mut self.flight {
-                            flight.probed_gap = Some(pending.frame.sequence);
-                        }
                         self.repair_feedback_deadline = Some(self.feedback_due(now));
                     }
                     break;

@@ -1001,9 +1001,9 @@ impl NativeObjectLink {
         {
             sender.stagger_application_copies();
         }
-        if !self.endpoint.peer_uses_reliable_carrier(peer)
-            && body.frame_count() as u64 > OBJECT_WINDOW
-        {
+        // Even an object that fits in one window can have repairs in flight
+        // long after its last initial write. Its first pass still fits whole.
+        if !self.endpoint.peer_uses_reliable_carrier(peer) && body.frame_count() > 1 {
             sender.pace_initial_udp();
         }
         if let Some(custody) = lane.send_durability.as_mut() {

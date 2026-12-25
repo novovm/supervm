@@ -425,6 +425,49 @@ fn window_ack(
 }
 
 #[test]
+fn udp_completed_initial_keeps_repair_in_flight_across_identical_acks() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(0)?;
+    sender.pace_initial_udp();
+    sender.config.max_window_retries = 8;
+    let deadline = sender.deadline;
+    let feedback = Duration::from_millis(305);
+    let at = now + feedback;
+    for start in [0, 64] {
+        let time = if start == 0 { now } else { at };
+        for i in 0..8 {
+            assert_eq!(sender.poll_send(&left, &mut a, time, 8)?, 8);
+            for j in 0..8 {
+                assert_eq!(receive(&right, &mut b)?.sequence, start + 8 * i + j);
+            }
+        }
+        if start == 0 {
+            sender.on_ack(&window_ack(&sender, 1, 64, 127, 64)?, at)?;
+        }
+    }
+    assert!(sender.initial_send_complete());
+    sender.on_ack(&window_ack(&sender, 2, 121, 123, 3)?, at)?;
+    assert_eq!(sender.poll_send(&left, &mut a, at, 8)?, 3);
+    for seq in 121..=123 {
+        assert_eq!(receive(&right, &mut b)?.sequence, seq);
+    }
+    // A later epoch can still describe the gap from before these writes.
+    let tick = Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, at + tick, 8)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 121);
+    sender.on_ack(&window_ack(&sender, 3, 121, 123, 3)?, at + tick * 2)?;
+    assert_eq!(sender.poll_send(&left, &mut a, at + tick * 3, 8)?, 0);
+    // No further ACK. The probe cannot consume the next full repair pass.
+    let due = at + feedback;
+    assert_eq!(sender.poll_send(&left, &mut a, due, 8)?, 3);
+    for seq in 121..=123 {
+        assert_eq!(receive(&right, &mut b)?.sequence, seq);
+    }
+    assert_eq!(sender.status(), ObjectSendState::Sending);
+    assert_eq!(sender.deadline, deadline);
+    Ok(())
+}
+
+#[test]
 fn trailing_progress_does_not_rearm_a_retried_leading_gap() -> Result<()> {
     for prefix in [72, 128] {
         let (left, right, mut a, mut b, mut sender, now) = initial_prefix(prefix)?;

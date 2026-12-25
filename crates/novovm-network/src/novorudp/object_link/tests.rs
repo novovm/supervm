@@ -58,6 +58,11 @@ fn message(stream: u64, value: u8, size: usize) -> Result<Arc<OutgoingMessage>> 
     )?))
 }
 fn pair_and_third() -> Result<(NativeObjectLink, NativeObjectLink, NativeObjectLink)> {
+    pair_with_lanes(configs())
+}
+fn pair_with_lanes(
+    lanes: Vec<NativeLaneConfig>,
+) -> Result<(NativeObjectLink, NativeObjectLink, NativeObjectLink)> {
     let sockets = (0..3)
         .map(|_| UdpSocket::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -88,7 +93,7 @@ fn pair_and_third() -> Result<(NativeObjectLink, NativeObjectLink, NativeObjectL
             1000,
             now,
         )?;
-        links.push(NativeObjectLink::new(endpoint, configs(), policy())?);
+        links.push(NativeObjectLink::new(endpoint, lanes.clone(), policy())?);
     }
     while links
         .iter()
@@ -108,6 +113,63 @@ fn pair_and_third() -> Result<(NativeObjectLink, NativeObjectLink, NativeObjectL
     let b = links.pop().unwrap();
     let a = links.pop().unwrap();
     Ok((a, b, c))
+}
+
+#[test]
+fn single_window_udp_first_tail_does_not_replay_inflight_holes() -> Result<()> {
+    let mut lanes = configs();
+    let lane = &mut lanes[1];
+    let size = 58 * crate::novorudp::fragments::UDP_CHUNK_BYTES;
+    lane.receive.max_message_bytes = size;
+    lane.receive.peer_bytes = size;
+    lane.receive.bytes = 2 * size;
+    lane.send.peer_bytes = size;
+    lane.send.bytes = 2 * size;
+    let (mut a, mut b, _) = pair_with_lanes(lanes)?;
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [BODY as u8; 32],
+        vec![1; size],
+        size,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    assert_eq!(body.frame_count(), 58);
+    let start = Instant::now();
+    assert!(a.try_send(0, BODY, &body, start)?);
+    // Feed the original receiver just 0 and 4..7. The receiver itself
+    // constructs and authenticates the two missing ranges on the UDP link.
+    let mut received = NativePoll::default();
+    for _ in 0..58 {
+        assert_eq!(a.poll(1000, start, 16)?.rejected, 0);
+        received
+            .frames
+            .extend(b.endpoint.poll(1000, start, 64)?.frames);
+        if received.frames.len() == 58 {
+            break;
+        }
+    }
+    assert_eq!(received.frames.len(), 58);
+    received
+        .frames
+        .retain(|f| matches!(f.frame().sequence, 0 | 4..=7));
+    let at = start + Duration::from_millis(305);
+    assert_eq!(b.process_poll(received, at, 16)?.accepted_fragments, 5);
+    let mut read = |now| -> Result<Vec<u64>> {
+        assert_eq!(a.poll(1305, now, 16)?.rejected, 0);
+        Ok(b.endpoint
+            .poll(1305, now, 64)?
+            .frames
+            .iter()
+            .map(|f| f.frame().sequence)
+            .collect())
+    };
+    let mut holes = Vec::new();
+    for _ in 0..3 {
+        holes.extend(read(at)?);
+    }
+    assert_eq!(holes, [1, 2, 3]);
+    let tail = read(at + Duration::from_millis(10))?;
+    assert_eq!(tail.first(), Some(&8));
+    Ok(())
 }
 
 #[test]
