@@ -137,6 +137,19 @@ fn run() -> anyhow::Result<serde_json::Value> {
         identity_retained || retained || (!sent && !sealed),
         "restore original review"
     );
+    let reward_action = input.action.strip_prefix("reward-");
+    if let Some(action) = reward_action {
+        ensure!(
+            identity_retained
+                && input.signature.is_none()
+                && matches!(action, "prove" | "verify-retained" | "check" | "submit"),
+            "missing retained identity or unsupported reward action"
+        );
+        ensure!(
+            input.digest.is_some() == matches!(action, "check" | "submit"),
+            "invalid reward digest scope"
+        );
+    }
     let vault = input.treasury;
     if input.action == "keys" {
         ensure!(
@@ -198,7 +211,22 @@ fn run() -> anyhow::Result<serde_json::Value> {
         reviewed_request: &raw,
         view: &view,
     };
-    if identity_only {
+    if reward_action.is_some() {
+        // A delivery marker alone cannot authorize settlement. Bind the original
+        // request to its certified position before entering the reward-only path.
+        // The SDK verifies the unspent ticket at the current root on prove/send.
+        let (_, delivered) = owner.identity_status()?;
+        ensure!(delivered, "missing original identity delivery");
+        let mut authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+        let (verified, _) = authority
+            .finalized_enrollment_identity(&raw)?
+            .context("missing finalized identity")?;
+        ensure!(
+            verified.device_scope.identity == first.intent.registration.identity
+                && authority.permits_uca_peer(&verified.number, &first.device_public_key)?,
+            "identity or device authorization mismatch"
+        );
+    } else if identity_only {
         match input.action.as_str() {
             "prove" | "verify-retained" => {
                 ensure!(input.digest.is_none(), "unexpected request digest");
@@ -221,10 +249,11 @@ fn run() -> anyhow::Result<serde_json::Value> {
             _ => anyhow::bail!("unsupported identity action"),
         }
     }
-    match input.action.as_str() {
+    let action = reward_action.unwrap_or(input.action.as_str());
+    match action {
         "verify-retained" => {
             ensure!(
-                sealed && retained && input.digest.is_none(),
+                sealed && (retained || reward_action.is_some()) && input.digest.is_none(),
                 "missing original packet"
             );
             let (digest, delivery) = owner.verify_retained()?;
@@ -286,7 +315,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
         "resume-rejected" => owner.resume_rejected(input.digest.context("missing packet digest")?),
         "check" | "submit" => owner.check_or_submit(
             input.digest.context("missing packet digest")?,
-            input.action == "submit",
+            action == "submit",
         ),
         _ => anyhow::bail!("unsupported action"),
     }
