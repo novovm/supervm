@@ -49,6 +49,12 @@ struct NumberPolicy {
     profile: PathBuf,
     profile_sha256: String,
     proof_directory: PathBuf,
+    #[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
+    #[serde(default)]
+    prove_from_followed_state: bool,
+    #[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
+    #[serde(skip)]
+    last_proof: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     // Accept the old field so existing pinned profiles remain readable.
     #[serde(default, rename = "max_age_ms")]
     _legacy_max_age_ms: Option<std::num::NonZeroU64>,
@@ -142,11 +148,6 @@ impl NumberPolicy {
         use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
         use novovm_protocol::uca_number::parse_identity_number;
         let origin = parse_identity_number(number)?;
-        let proof = read_bounded(
-            &self.proof_directory.join(format!("{origin}.proof")),
-            1024 * 1024,
-        )?;
-        trace("number_proof_read");
         let authority = match verifier.as_mut() {
             Some(open) => open,
             None => verifier.insert(InstalledUcaAuthority::open(
@@ -167,6 +168,38 @@ impl NumberPolicy {
             },
         };
         trace("number_verifier_ready");
+        #[cfg(feature = "uca-record-layouts")]
+        let local = self.prove_from_followed_state;
+        #[cfg(not(feature = "uca-record-layouts"))]
+        let local = false;
+        let proof = if local {
+            #[cfg(feature = "uca-record-layouts")]
+            {
+                // Cache only proof bytes. Verify the exact claim again on every use.
+                let key = serde_json::to_vec(&(number, &review, view.state_root))?;
+                let mut last = self
+                    .last_proof
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proof cache unavailable"))?;
+                if let Some((_, bytes)) = last.as_ref().filter(|(old, _)| *old == key) {
+                    bytes.clone()
+                } else {
+                    let bytes = authority.prove_origin(&review, origin)?;
+                    *last = Some((key, bytes.clone()));
+                    trace("number_proof_created");
+                    bytes
+                }
+            }
+            #[cfg(not(feature = "uca-record-layouts"))]
+            unreachable!()
+        } else {
+            let bytes = read_bounded(
+                &self.proof_directory.join(format!("{origin}.proof")),
+                1024 * 1024,
+            )?;
+            trace("number_proof_read");
+            bytes
+        };
         let verified = authority.verify_origin(&review, origin, &proof)?;
         trace("number_proof_verified");
         Ok(verified.authority)
@@ -382,6 +415,21 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         !background_follow || signed_query_validator.is_none(),
         "background follow conflicts with a required live validator"
     );
+    #[cfg(feature = "iroh-transport")]
+    #[cfg(feature = "uca-record-layouts")]
+    if let Some(policy) = number_policy
+        .as_ref()
+        .filter(|p| p.prove_from_followed_state)
+    {
+        ensure!(
+            background_follow
+                && local_state
+                    .as_ref()
+                    .is_some_and(|state| state.profile == policy.profile
+                        && state.profile_sha256 == policy.profile_sha256),
+            "local proof requires the pinned background follower"
+        );
+    }
     #[cfg(feature = "iroh-transport")]
     let warm_path = local_state
         .as_ref()

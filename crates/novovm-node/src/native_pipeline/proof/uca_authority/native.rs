@@ -89,6 +89,21 @@ fn width(n: u64) -> Result<usize> {
     Ok(postcard::to_allocvec(&n)?.len())
 }
 
+// Layout slots are stable receipt encodings, not account classes. Only
+// NOVOVM selects the legal serialized key bindings for a given claim.
+#[cfg(feature = "uca-record-layouts")]
+fn binding_layouts(claim: &UcaAuthorityClaimV1) -> [Option<UcaKeyProofType>; 3] {
+    use UcaKeyProofType::*;
+    match claim {
+        UcaAuthorityClaimV1::Registration(_) => [None, Some(NativeRegistrationV1), None],
+        UcaAuthorityClaimV1::DeviceGrant { .. } => [
+            Some(GenesisInitializationV1),
+            Some(NativeRegistrationV1),
+            Some(NativeFirstEnrollmentV1),
+        ],
+    }
+}
+
 impl UcaAuthorityStatementV1 {
     pub fn normalized_review(&self) -> Result<Value> {
         let (chain, genesis) = self.claim.domain();
@@ -121,10 +136,31 @@ impl UcaAuthorityStatementV1 {
                 )
             }
         };
-        Ok(
-            json!({"chain":chain,"genesis":genesis,"journal":self.journal()?,
+        #[cfg(not(feature = "uca-record-layouts"))]
+        {
+            Ok(
+                json!({"chain":chain,"genesis":genesis,"journal":self.journal()?,
             "state_root":self.state_root,"height":self.height,"identity":identity.as_bytes(),"claim":claim}),
-        )
+            )
+        }
+        #[cfg(feature = "uca-record-layouts")]
+        {
+            let mut layouts = Vec::new();
+            for binding in binding_layouts(&self.claim) {
+                layouts.push(match binding {
+                    None => None,
+                    Some(kind) => {
+                        let bytes = postcard::to_allocvec(&kind)?;
+                        ensure!(bytes.len() == 1, "unsupported binding encoding");
+                        Some((bytes[0], kind != UcaKeyProofType::GenesisInitializationV1))
+                    }
+                });
+            }
+            Ok(
+                json!({"binding_layouts":layouts,"chain":chain,"genesis":genesis,"journal":self.journal()?,
+            "state_root":self.state_root,"height":self.height,"identity":identity.as_bytes(),"claim":claim}),
+            )
+        }
     }
 
     pub fn capture_native_input(&self, source: &dyn StateNodeReader) -> Result<Value> {
@@ -171,6 +207,11 @@ impl UcaAuthorityStatementV1 {
         let binding = account
             .primary_key_binding
             .context("UCA primary key witness missing")?;
+        #[cfg(feature = "uca-record-layouts")]
+        let layout = binding_layouts(&self.claim)
+            .iter()
+            .position(|kind| kind.as_ref() == Some(&binding.proof_type))
+            .context("binding not allowed for authority claim")?;
         let grant_page = if grant_window.is_some() {
             let (mut pages, _) = projected.pages(&keys, identity_count, keys.len());
             ensure!(pages.len() == 1, "UCA grant data page count");
@@ -178,8 +219,15 @@ impl UcaAuthorityStatementV1 {
         } else {
             None
         };
+        #[cfg(feature = "uca-record-layouts")]
+        let binding_field = ("binding_layout", json!(layout));
+        #[cfg(not(feature = "uca-record-layouts"))]
+        let binding_field = (
+            "native_binding",
+            json!(binding.proof_type == UcaKeyProofType::NativeRegistrationV1),
+        );
         Ok(json!({
-            "shape":{"identity_len":identity.len(),"native_binding":binding.proof_type==UcaKeyProofType::NativeRegistrationV1,
+            "shape":{"identity_len":identity.len(),(binding_field.0):binding_field.1,
                 "verified_at":width(binding.verified_at)?,"created_at":width(account.created_at)?,"updated_at":width(account.updated_at)?,"grant":grant_widths},
             "identity_pages":identity_pages,"grant_page":grant_page,
             "witness":{"public_key":binding.public_key,"proof_payload":binding.proof_payload,"verified_at":binding.verified_at,
