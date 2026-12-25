@@ -1,5 +1,6 @@
 """One-shot NUAP ladder stage. Preserve attempt even after failure. No transaction retry."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -93,7 +94,8 @@ def check_body_read(a, trust, row_count, manifest=None):
                 now + a.observe_seconds * 1000 < grant['expires_ms'], 'body read time window')
     valid_window()
     require(re.fullmatch(r'novovm-mldsa65:[0-9a-f]{64}', grant['reader']), 'invalid reader')
-    reader = [a.exe, '--reader-id', a.trust, a.trust_pin]
+    # Make sure the pinned binary supports live verification before first send.
+    reader = [a.exe, '--reader-id', '--follow-ms', '45000', a.trust, a.trust_pin]
     if manifest is not None:
         reader.append('-')
     result = subprocess.run(reader, input=manifest, capture_output=True, timeout=a.observe_seconds)
@@ -190,8 +192,15 @@ def run(a):
     def call(mode, config, pin):
         remaining = a.observe_seconds - (time.monotonic_ns()-start)/1e9
         require(remaining > 0, 'stage deadline')
+        args = [a.exe, '--'+mode]
+        if mode == 'unordered':
+            # Only the timed run uses live readiness. --reconcile above keeps
+            # its original read-only invocation and does not grant a score.
+            remaining = min(a.observe_seconds, 45) - (time.monotonic_ns()-start)/1e9
+            require(int(remaining * 1000) > 0, 'stage deadline')
+            args.extend(['--follow-ms', str(int(remaining * 1000))])
         try:
-            proc = subprocess.run([a.exe, '--'+mode, config, pin, '-'], input=manifest,
+            proc = subprocess.run([*args, config, pin, '-'], input=manifest,
                                   capture_output=True, timeout=remaining)
         finally:
             mark(mode)
@@ -217,31 +226,69 @@ def run(a):
                               submitted_rows=len(rows), timed_score=False)))
         require(confirmed, 'unknown delivery, keep original attempt')
         return
-    while time.monotonic_ns()-start < a.observe_seconds*1_000_000_000:
-        try:
-            j = json.loads(a.progress.read_bytes())
-        except (PermissionError, FileNotFoundError, json.JSONDecodeError):
-            j = {}
-        if j.get('head', {}).get('height', 0) > trust['parent']['height'] and j['pending'] == 0:
-            break
-        time.sleep(.01)
-    else:
+    last = None
+
+    def observe(future=None):
+        # The pool may drain between blocks. Only compare the final verified
+        # point; intermediate empty observations cannot truncate the series.
+        nonlocal last
+        budget = min(a.observe_seconds, 45) if future else a.observe_seconds
+        while time.monotonic_ns()-start < budget*1_000_000_000:
+            try:
+                progress = json.loads(a.progress.read_bytes())
+            except (PermissionError, FileNotFoundError, json.JSONDecodeError):
+                progress = {}
+            head = progress.get('head') or {}
+            if head.get('height', 0) > trust['parent']['height'] and progress.get('pending') == 0:
+                if not last or last[0] != head:
+                    last = head, time.monotonic_ns()
+            if future and future.done():
+                proof, _, _ = future.result()
+                if last and last[0]['height'] >= proof['point']['height']:
+                    return
+            elif last and not future:
+                return
+            time.sleep(.01)
+        if future:
+            future.result()  # Preserve a verifier timeout or rejection.
         raise TimeoutError('head observation')
-    observed = time.monotonic_ns()
-    mark('head')
-    proof = call('unordered' if a.online_order else 'series', a.trust, a.trust_pin)
+
+    def verify_online():
+        begin = time.monotonic_ns()
+        proof = call('unordered', a.trust, a.trust_pin)
+        return proof, begin, time.monotonic_ns()
+
+    try:
+        if a.online_order:
+            with ThreadPoolExecutor() as worker:
+                verification = worker.submit(verify_online)
+                observe(verification)
+                proof, verify_start, verify_end = verification.result()
+            require(proof.get('follow') is True and proof.get('order_from_body') is True,
+                    'uncertified live order')
+        else:
+            observe()
+    finally:
+        if last:
+            save(base/'head.ns', str(last[1]-start).encode())
+    head, observed = last
+    if not a.online_order:
+        verify_start = time.monotonic_ns()
+        proof = call('series', a.trust, a.trust_pin)
+        verify_end = time.monotonic_ns()
     end = time.monotonic_ns()
-    if a.online_order:
-        require(proof.get('order_from_body') is True, 'uncertified order')
     require(proof['independently_verified_finality'] is True and proof['rows'] == len(rows)
-            and proof['chain_id'] == client['chain_id'] and proof['point'] == j['head']
-            and proof['blocks'] == j['head']['height'] - trust['parent']['height'], 'incomplete stage')
+            and proof['chain_id'] == client['chain_id'] and proof['point'] == head
+            and proof['blocks'] == head['height'] - trust['parent']['height'], 'incomplete stage')
     # Four-node synchronization is scored separately against clock-origin.ns.
     report = dict(scope='client_independent_finality', transport_confirmed=confirmed,
                   passed=confirmed and end-start < 45_000_000_000,
-                  rows=len(rows), blocks=proof['blocks'], height=j['head']['height'],
+                  rows=len(rows), blocks=proof['blocks'], height=head['height'],
                   delivery_ms=(delivered-start)/1e6, observation_ms=(observed-delivered)/1e6,
-                  verification_ms=(end-observed)/1e6, total_ms=(end-start)/1e6,
+                  verification_start_ms=(verify_start-start)/1e6,
+                  verification_ms=(verify_end-verify_start)/1e6,
+                  verification_overlap_ms=max(0, min(verify_end, observed)-verify_start)/1e6,
+                  total_ms=(end-start)/1e6,
                   observed_verified_tps=len(rows)*1e9/(end-start))
     save(base/'timing.json', json.dumps(report).encode())
     print(report)

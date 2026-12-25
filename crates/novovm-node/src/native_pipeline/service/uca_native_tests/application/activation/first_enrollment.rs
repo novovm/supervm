@@ -254,9 +254,22 @@ pub(in super::super::super) fn run_founder(
             account: receiving.record.account,
         };
         assert_eq!(
-            query(&mut nodes, &mut clients[0], private_query)?,
+            query(&mut nodes, &mut clients[1], private_query)?,
             Answer::Error(novovm_protocol::native_query::QueryError::Unavailable),
         );
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[0].node.bootstrap_limited() {
+            ensure!(
+                Instant::now() < deadline,
+                "live H1 device never became current"
+            );
+            tick(&mut nodes)?;
+        }
+        assert_eq!(
+            nodes[0].node.authorized_node_address(),
+            Some(identity_position)
+        );
+        assert!(nodes[1].node.bootstrap_limited() && nodes[2].node.bootstrap_limited());
         let directory_cfg = Config::load(
             configs[1]
                 .novonet_config_file
@@ -548,8 +561,14 @@ fn run_paid_enrollment(
     let enrollment_started = Instant::now();
     let root = crypto.generate_keypair()?;
     // Use a separate protected transport device for the next ordinary node.
-    // It remains bootstrap-only until its own grant is finalized and reopened.
+    // Its own device grant must become effective without restarting the node.
     let enroll_node = consecutive && prior_count == 0;
+    if enroll_node {
+        ensure!(
+            nodes[2].node.bootstrap_limited(),
+            "unregistered transport already serving"
+        );
+    }
     let device = if enroll_node {
         read_enrollment_device(&configs[2], context.chain_id)?
     } else {
@@ -1396,30 +1415,31 @@ fn run_paid_enrollment(
     println!("H2 finalized both proofs and both recipients recovered their private notes");
     if enroll_node {
         *first_packet = Some(raw.clone());
-        ensure!(
-            nodes[2].node.bootstrap_limited(),
-            "unregistered transport already serving"
-        );
-        let path = configs[2]
-            .novonet_config_file
-            .as_deref()
-            .context("operator bootstrap config")?;
-        let seed = configs[0]
-            .novonet_config_file
-            .as_deref()
-            .context("founder network config")?;
-        let formal: serde_json::Value = serde_json::from_slice(&fs::read(seed)?)?;
-        let mut network: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-        network["uca_bootstrap_only"] = false.into();
-        network["uca_number"] = identity.number.clone().into();
-        network["discovery_seeds"] = formal["discovery_seeds"].clone();
-        let path = path.with_extension("enrolled.json");
-        fs::write(&path, serde_json::to_vec(&network)?)?;
-        configs[2].novonet_config_file = Some(path);
+        let expected = identity.position.context("missing certified H2 position")?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[2].node.bootstrap_limited() {
+            ensure!(
+                Instant::now() < deadline,
+                "live H2 transport failed to activate"
+            );
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[2].node.authorized_node_address(), Some(expected));
+        assert!(nodes[1].node.bootstrap_limited());
+        // Recovery must find the same binding with the unchanged bootstrap file.
         clients.clear();
         shutdown(std::mem::take(nodes))?;
         (*nodes, *clients) = reopen(configs, client_identity)?;
         assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[2].node.bootstrap_limited() {
+            ensure!(
+                Instant::now() < deadline,
+                "cold H2 transport failed to activate"
+            );
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[2].node.authorized_node_address(), Some(expected));
         ensure!(
             !nodes[2].node.bootstrap_limited() && nodes[1].node.bootstrap_limited(),
             "wrong H2 operator scope"

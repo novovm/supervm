@@ -217,20 +217,60 @@ pub fn reader_id(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<String>
 /// A complete block is required: an isolated receipt cannot reconstruct the
 /// candidate ID or ordered receipt commitment. No submission or signer RPC.
 pub fn verify(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, false, false)
+    run(path, sha256, requests, false, false, None)
 }
 
 /// Verify a contiguous sequence of fresh authorizations in committed order.
 /// One independently authenticated header per block. Reconstruct every receipt
 /// from its signed input and reject any disagreement with the certified root.
 pub fn series(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, true, false)
+    run(path, sha256, requests, true, false, None)
 }
 
 /// Match a set of signed inputs to the node's untrusted order. Release no
 /// result until every block plan and ordered receipt root matches its QC.
 pub fn unordered(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, true, true)
+    run(path, sha256, requests, true, true, None)
+}
+
+/// Start verification immediately after delivery, including H0 and input
+/// indexing. The caller's original stage deadline also covers all waiting.
+pub fn follow_unordered(
+    path: &Path,
+    sha256: &str,
+    requests: &[PathBuf],
+    until: Instant,
+) -> Result<Value> {
+    run(path, sha256, requests, true, true, Some(until))
+}
+
+// Status is an untrusted availability watermark from the same pinned peer.
+// It cannot change the parent, supply a QC, or authorize any body read.
+fn await_header(
+    client: &mut NativeApplicationClient,
+    height: u64,
+    until: Instant,
+    timeout: Duration,
+) -> Result<u64> {
+    let mut backoff = Duration::ZERO;
+    loop {
+        let now = Instant::now();
+        ensure!(now < until, "H{height} finality observation deadline");
+        match authority::query_reply(client, Query::Status, until.min(now + timeout))? {
+            Answer::Status(status) => {
+                ensure!(!status.projection_failed, "node archive projection failed");
+                if !status.recovering && status.height >= height {
+                    return Ok(status.height);
+                }
+            }
+            Answer::Error(native_query::QueryError::Busy) => {}
+            _ => anyhow::bail!("H{height} finality observation unavailable"),
+        }
+        // Back off on an unchanged tip using the observed reply time. Never
+        // give a status request or the whole series a fresh stage budget.
+        backoff = (backoff * 2).max(now.elapsed()).min(timeout / 32);
+        std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
+    }
 }
 
 fn run(
@@ -239,6 +279,7 @@ fn run(
     requests: &[PathBuf],
     series: bool,
     discover: bool,
+    until: Option<Instant>,
 ) -> Result<Value> {
     let started = Instant::now();
     let path = path.canonicalize()?;
@@ -276,12 +317,17 @@ fn run(
         "invalid NUAP count"
     );
     let base = path.parent().context("trust directory")?;
+    let identity_start = Instant::now();
     let (identity, domain) = config.identity(base)?;
     let verifier = FinalityVerifier::new(&domain, identity.clone());
+    let identity_us = identity_start.elapsed().as_micros();
+    let runtime_start = Instant::now();
     let runtime = novovm_exec::AoemExecFacade::open(
         &base.join(&config.library),
         novovm_exec::AoemExecOpenOptions::default(),
     )?;
+    let runtime_open_us = runtime_start.elapsed().as_micros();
+    let genesis_start = Instant::now();
     let initial = initialization.verify(&genesis, &runtime)?.into_state();
     if parent.height == 0 {
         ensure!(
@@ -289,7 +335,8 @@ fn run(
             "wrong approved H0 parent"
         );
     }
-    let mut client = config.connect(identity, domain)?;
+    let genesis_verify_us = genesis_start.elapsed().as_micros();
+    let index_start = Instant::now();
     let mut expected = LocalRows {
         paths: requests,
         prefix_rows: Vec::new(),
@@ -314,16 +361,25 @@ fn run(
             expected.remaining.insert(i);
         }
     }
+    let input_index_us = index_start.elapsed().as_micros();
+    let mut client = config.connect(identity, domain)?;
+    let mut available = parent.height;
+    let timeout = Duration::from_millis(config.timeout_ms);
     let mut ahead = None;
     let mut timings = Vec::new();
     let mut rest = requests;
     let mut blocks = 0usize;
     let mut query_us = 0u128;
     loop {
-        let begin = Instant::now();
-        let deadline = if series { Instant::now() } else { started }
-            + Duration::from_millis(config.timeout_ms);
         let height = parent.height.checked_add(1).context("height overflow")?;
+        let waiting = Instant::now();
+        if let Some(limit) = until.filter(|_| height > available) {
+            available = await_header(&mut client, height, limit, timeout)?;
+        }
+        let wait_us = waiting.elapsed().as_micros();
+        let begin = Instant::now();
+        let deadline = if series { begin } else { started } + timeout;
+        let deadline = until.map_or(deadline, |limit| deadline.min(limit));
         let mut download = Download::header(height);
         let evidence = loop {
             ensure!(Instant::now() < deadline, "header verification deadline");
@@ -334,6 +390,10 @@ fn run(
                 authority::query_reply(&mut client, download.selector()?, deadline)
             }
             .with_context(|| format!("H{height} finalized header offset={}", download.offset()))?;
+            if until.is_some() && matches!(&answer, Answer::Error(native_query::QueryError::Busy)) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             if let Some(bytes) = download.accept(answer)? {
                 break bytes;
             }
@@ -440,10 +500,11 @@ fn run(
         let body_us = body_start.elapsed().as_micros();
         // The current body is complete. Overlap only the next header's
         // first request with local verification. No parent advances here.
-        if series && !tail.is_empty() {
+        if series && !tail.is_empty() && (until.is_none() || height < available) {
             let target = height.checked_add(1).context("height overflow")?;
             let request = client.prepare_query(Download::header(target).selector()?)?;
             let now = Instant::now();
+            ensure!(now < deadline, "H{height} verification deadline");
             let sent = client.try_send_query(&request, now)?;
             let _ = client.poll(wall_ms()?, Instant::now(), 64)?;
             ahead = Some((
@@ -560,7 +621,14 @@ fn run(
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
-            timings.push(json!({"height":height,"point":point,"plan_commitment":plan.plan().commitment(),"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"local_order_hint":hinted,"input_plan_receipts_us":execution.elapsed().as_micros()}));
+            timings.push(json!({
+                "height": height, "point": point, "plan_commitment": plan.plan().commitment(),
+                "rows": count, "wait_for_height_us": wait_us, "header_fetch_us": fetch_us,
+                "qc_us": qc_us, "body_fetch_decode_us": body_us, "body_chunks": chunks,
+                "body_reconstructed": reconstructed, "local_order_hint": hinted,
+                "input_plan_receipts_us": execution.elapsed().as_micros(),
+                "verified_elapsed_us": started.elapsed().as_micros()
+            }));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
@@ -570,9 +638,15 @@ fn run(
                 expected.by_hash.is_empty() && expected.remaining.is_empty(),
                 "unmatched signed inputs"
             );
-            return Ok(
-                json!({"kind":"certified_online_nuap_series","order_from_body":discover,"per_block":timings,"independently_verified_finality":true,"chain_id":genesis.chain_id,"point":parent,"blocks":blocks,"rows":requests.len(),"header_query_and_qc_us":query_us,"verify_process_us":started.elapsed().as_micros()}),
-            );
+            return Ok(json!({
+                "kind": "certified_online_nuap_series", "order_from_body": discover,
+                "per_block": timings, "independently_verified_finality": true,
+                "chain_id": genesis.chain_id, "point": parent, "blocks": blocks,
+                "rows": requests.len(), "header_query_and_qc_us": query_us,
+                "verify_process_us": started.elapsed().as_micros(), "follow": until.is_some(),
+                "identity_us": identity_us, "runtime_open_us": runtime_open_us,
+                "genesis_verify_us": genesis_verify_us, "input_index_us": input_index_us
+            }));
         }
         return Ok(
             json!({"kind":"certified_online_nuap_block","independently_verified_finality":true,

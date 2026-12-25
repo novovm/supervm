@@ -624,6 +624,17 @@ impl RpcLifecycle {
             .and_then(|projection| projection.finish(node.controller.head()))
             .unwrap_or_default();
         let indexed_height = projection.indexed.map_or(0, |point| point.height);
+        let registrations = projection
+            .registrations
+            .with_budget(registration_workers, registration_bytes);
+        #[cfg(feature = "iroh-transport")]
+        let registrations = {
+            let mut registrations = registrations;
+            if node.v14_node_startup == Some(super::node_admission::V14NodeStartup::Bootstrap) {
+                registrations.watch_device(node.transport_identity.public_key());
+            }
+            registrations
+        };
         if let Some(point) = projection.indexed {
             crate::native_pipeline::profile::critical_projection_visible(
                 point.height,
@@ -676,9 +687,7 @@ impl RpcLifecycle {
             state_node_queries: native_query::StateNodeQueries::default(),
             application_selection: None,
             prefer_application: true,
-            registrations: projection
-                .registrations
-                .with_budget(registration_workers, registration_bytes),
+            registrations,
         })
     }
 
@@ -792,6 +801,26 @@ impl RpcLifecycle {
             );
             if let Err(error) = self.poll_projection() {
                 self.projection_error = Some(format!("{error:#}"));
+            }
+        }
+        #[cfg(feature = "iroh-transport")]
+        if self.projection_error.is_none()
+            && !self.node.controller.is_recovering()
+            && self.node.v14_node_startup == Some(super::node_admission::V14NodeStartup::Bootstrap)
+            && self.node.v14_device_authority.is_none()
+        {
+            if let Some((address, identity)) = self.registrations.own_enrollment.take() {
+                let selector = novovm_protocol::uca_application::ApplicationGrantSelectorV1::novonet_self_device(
+                    self.node.template.chain_id, self.node.template.genesis_config_commitment,
+                    identity, self.node.transport_identity.public_key(),
+                );
+                self.node.v14_device_authority =
+                    Some(super::node_admission::V14DeviceAuthority::enrolled(
+                        address,
+                        selector,
+                        self.node.controller.parent(),
+                        &self.node.pipeline,
+                    )?);
             }
         }
         // Projection/consensus retain first use of the bounded I/O owner.
@@ -1343,8 +1372,7 @@ impl RpcLifecycle {
             .as_ref()
             .filter(|block| block.stored().is_registration())
         {
-            self.registrations
-                .publish(block.stored().raw_transactions(), point)?;
+            self.registrations.publish(block.stored(), point)?;
             self.finish_projection(point, false);
             return Ok(());
         }
@@ -1659,6 +1687,7 @@ impl RpcLifecycle {
             local_proposer: core.is_local_leader().ok(),recovery_in_progress: core.is_recovering(),
             pending: self.pending.len(),pending_bytes: self.pending_bytes,
             rpc_indexed_height: self.indexed_height,projection_error: self.projection_error.clone(),
+            bootstrap_limited: self.node.bootstrap_limited(),
             warm_projection_blocks: self.warm_projection_blocks,
             archive_projection_blocks: self.archive_projection_blocks,
             executed_batches: core.executed(),durable_decisions: core.head().map_or(0,|h|h.height),
@@ -2702,6 +2731,7 @@ mod tests {
                 admitted: None,
                 canonical_len: 7,
                 position: PendingPosition::Application(application::ApplicationPosition {
+                    checked_parent: [0; 32],
                     additional_grant_ids: [None; 3],
                     grant_id: application,
                     expected_revision: 1,
@@ -2768,6 +2798,7 @@ mod tests {
             admitted: None,
             canonical_len: 64,
             position: PendingPosition::Application(application::ApplicationPosition {
+                checked_parent: [0; 32],
                 additional_grant_ids: [None; 3],
                 grant_id: [1; 32],
                 expected_revision: 0,

@@ -222,9 +222,16 @@ impl ResidentNode {
         )?;
         pipeline.business_schedule = schedule;
         if mode == StartMode::Existing {
-            pipeline.startup_projection = Some(Box::new(std::sync::Mutex::new(
-                rpc::StartupProjection::new(config.qualification_body_read.as_ref()),
-            )));
+            let projection = rpc::StartupProjection::new(config.qualification_body_read.as_ref());
+            #[cfg(feature = "iroh-transport")]
+            let projection = {
+                let mut projection = projection;
+                if v14_node_startup == Some(node_admission::V14NodeStartup::Bootstrap) {
+                    projection.watch_device(identities.transport.public_key());
+                }
+                projection
+            };
+            pipeline.startup_projection = Some(Box::new(std::sync::Mutex::new(projection)));
         }
         if super::business::uca_registration::supports_founder_enrollment(&template) {
             pipeline.native_genesis_timestamp_ms = Some(config.genesis.timestamp_unix_ms);
@@ -299,6 +306,12 @@ impl ResidentNode {
                     .v14_device_authority
                     .as_ref()
                     .is_some_and(|authority| authority.is_current(self.controller.parent())))
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    fn authorized_node_address(&self) -> Option<novovm_protocol::uca_number::ProofPositionV2> {
+        let authority = self.v14_device_authority.as_ref()?;
+        (!self.bootstrap_limited()).then_some(authority.address)
     }
 
     /// Share the already qualified purpose signer with NOVONET. No private

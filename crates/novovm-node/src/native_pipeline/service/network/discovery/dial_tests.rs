@@ -640,6 +640,95 @@ fn private_only_latest_retains_public_hint_without_sequence_authority_or_revocat
     Ok(())
 }
 
+fn resident_config(
+    path: PathBuf,
+    seeds: Vec<PathBuf>,
+    uca_number: Option<String>,
+) -> Result<Config> {
+    Ok(Config {
+        probe_control_file: None,
+        relays: Vec::new(),
+        nameserver: "127.0.0.1".parse()?,
+        bind_address: "127.0.0.1:0".parse()?,
+        public_record_file: path,
+        carrier_identity_file: None,
+        peer_records: Vec::new(),
+        discovery: true,
+        discovery_seeds: seeds,
+        uca_bootstrap_only: uca_number.is_none(),
+        uca_number,
+        publish_native_query_address: false,
+        publish_public_read_provider: false,
+        relay_forwarding: false,
+        native_tls_relay: None,
+        fallback_after_ms: 1_000,
+        retry_ms: 500,
+        udp_recovery_ms: 2_000,
+    })
+}
+
+#[test]
+fn resident_locator_claim_follows_enrollment_and_stops_on_loss() -> Result<()> {
+    let (_, keys, domain, _) = separated_material()?;
+    let pins = (
+        domain.chain_id,
+        domain.genesis,
+        crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
+    );
+    let dir = tempfile::tempdir()?;
+    let address = ProofPositionV2::identity(novovm_protocol::uca_number::UcaOriginV1 {
+        height: 3,
+        index: 0,
+    });
+    let other = ProofPositionV2 {
+        transaction_index: 1,
+        ..address
+    };
+    for number in [None, Some(address.to_string())] {
+        let config = resident_config(
+            dir.path().join("resident.json"),
+            vec![dir.path().join("seed.json")],
+            number,
+        )?;
+        let competing = join::lock_native_uca_locator(&config.public_record_file, address)?;
+        let mut owner = Discovery::with_owner(
+            None,
+            ServiceConcurrencyV1::from_host(),
+            &config,
+            &keys[0],
+            &[],
+            pins,
+            Arc::new(NetworkFailures::default()),
+            true,
+        )?;
+        assert!(owner.active_uca().is_none());
+        assert!(owner.bind_enrollment(&config, Some(address)).is_err());
+        drop(competing);
+        if config.uca_bootstrap_only {
+            let mut no_seeds = config.clone();
+            no_seeds.discovery_seeds.clear();
+            assert!(owner.bind_enrollment(&no_seeds, Some(address)).is_err());
+        } else {
+            assert!(owner.bind_enrollment(&config, Some(other)).is_err());
+        }
+        assert_eq!(
+            owner.bind_enrollment(&config, Some(address))?,
+            Some(address)
+        );
+        assert_eq!(owner.active_uca(), Some(address));
+        owner.uca.as_mut().unwrap().pending = Some(Box::pin(std::future::pending()));
+        owner.bind_enrollment(&config, None)?;
+        assert!(owner.active_uca().is_none());
+        assert!(owner.uca.as_ref().unwrap().pending.is_none());
+        assert!(join::lock_native_uca_locator(&config.public_record_file, address).is_err());
+        assert_eq!(owner.bind_enrollment(&config, Some(address))?, None);
+        assert_eq!(owner.active_uca(), Some(address));
+        assert!(owner.bind_enrollment(&config, Some(other)).is_err());
+        assert!(owner.active_uca().is_none());
+    }
+    Ok(())
+}
+
 pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle],
     pins: Pins,
@@ -651,28 +740,7 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     let seed_path = dir.path().join("directory.json");
     let signed_path = dir.path().join("resident.json");
     let old_path = dir.path().join("revoked.json");
-    let config = |path, seeds, uca_number: Option<String>| -> Result<Config> {
-        Ok(Config {
-            probe_control_file: None,
-            relays: Vec::new(),
-            nameserver: "127.0.0.1".parse()?,
-            bind_address: "127.0.0.1:0".parse()?,
-            public_record_file: path,
-            carrier_identity_file: None,
-            peer_records: Vec::new(),
-            discovery: true,
-            discovery_seeds: seeds,
-            uca_bootstrap_only: uca_number.is_none(),
-            uca_number,
-            publish_native_query_address: false,
-            publish_public_read_provider: false,
-            relay_forwarding: false,
-            native_tls_relay: None,
-            fallback_after_ms: 1_000,
-            retry_ms: 500,
-            udp_recovery_ms: 2_000,
-        })
-    };
+    let config = resident_config;
     let directory_index = nodes
         .iter()
         .position(|resident| {

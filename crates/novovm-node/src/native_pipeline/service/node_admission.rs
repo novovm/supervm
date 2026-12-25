@@ -5,7 +5,10 @@ use super::{
     ResidentConfig, StartMode,
 };
 use crate::native_pipeline::{
-    business::{uca_application::ApplicationGrantAccessV1, uca_number::origin_identity_key},
+    business::{
+        uca_application::ApplicationGrantAccessV1,
+        uca_number::{identity_origin_key, origin_identity_key},
+    },
     consensus::{statement::ParentPoint, transport::Message},
     pipeline::CandidatePipeline,
     state::frontier::DeclaredAccess,
@@ -105,6 +108,8 @@ pub(super) fn require_device(
         "formal V14 device has no active finalized NOVONET grant",
     );
     Ok(V14DeviceAuthority {
+        address,
+        binding_checked: true,
         selector,
         head: parent,
         active: true,
@@ -130,14 +135,85 @@ fn permits_grant(
             && grant.permits_device_at_observed_height(selector, grant.revision))
 }
 
+#[derive(Clone, Copy)]
+enum Check {
+    Origin,
+    Identity,
+    Grant,
+}
+
 pub(super) struct V14DeviceAuthority {
+    pub(super) address: ProofPositionV2,
     selector: ApplicationGrantSelectorV1,
     head: ParentPoint,
     active: bool,
-    pending: Option<AuthorityReadV1>,
+    binding_checked: bool,
+    pending: Option<(Check, AuthorityReadV1)>,
 }
 
 impl V14DeviceAuthority {
+    /// Only called with the original transport's signed registration from an
+    /// acknowledged block. Treat the position as a hint until both immutable
+    /// mappings and the live grant agree at the same certified state root.
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn enrolled(
+        address: ProofPositionV2,
+        selector: ApplicationGrantSelectorV1,
+        head: ParentPoint,
+        pipeline: &CandidatePipeline,
+    ) -> Result<Self> {
+        ensure!(
+            address.proof_index == ProofPositionV2::IDENTITY
+                && (1..=head.height).contains(&address.block_height),
+            "unfinalized local enrollment"
+        );
+        let mut authority = Self {
+            address,
+            selector,
+            head,
+            active: false,
+            binding_checked: false,
+            pending: None,
+        };
+        authority.begin(Check::Origin, pipeline)?;
+        Ok(authority)
+    }
+
+    fn begin(&mut self, check: Check, pipeline: &CandidatePipeline) -> Result<()> {
+        let s = &self.selector;
+        let origin = self.address.transaction();
+        let read = |key| DeclaredAccess {
+            key,
+            may_put: false,
+            may_delete: false,
+        };
+        let access = match check {
+            Check::Origin => AuthorityAccessV1::Origin {
+                selector: UcaOriginSelectorV1::Origin(origin),
+                read: read(origin_identity_key(s.chain_id, &s.genesis, origin)?),
+            },
+            Check::Identity => AuthorityAccessV1::Origin {
+                selector: UcaOriginSelectorV1::Identity(s.identity.clone()),
+                read: read(identity_origin_key(
+                    s.chain_id,
+                    &s.genesis,
+                    s.identity.as_str(),
+                )?),
+            },
+            Check::Grant => grant_access(s)?,
+        };
+        self.pending = Some((
+            check,
+            AuthorityReadV1::new(
+                access,
+                self.head.state_root,
+                self.head.height,
+                pipeline.capture_budget(),
+            )?,
+        ));
+        Ok(())
+    }
+
     pub(super) fn refreshing(&self) -> bool {
         self.pending.is_some()
     }
@@ -150,17 +226,45 @@ impl V14DeviceAuthority {
         if self.head != head {
             self.head = head;
             self.active = false;
-            self.pending = Some(AuthorityReadV1::new(
-                grant_access(&self.selector)?,
-                head.state_root,
-                head.height,
-                pipeline.capture_budget(),
-            )?);
+            self.begin(
+                if self.binding_checked {
+                    Check::Grant
+                } else {
+                    Check::Origin
+                },
+                pipeline,
+            )?;
         }
-        if let Some(read) = &mut self.pending {
-            if let Some(answer) = read.poll(pipeline)? {
-                self.pending = None;
+        let Some((check, read)) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let Some(answer) = read.poll(pipeline)? else {
+            return Ok(());
+        };
+        let check = *check;
+        self.pending = None;
+        match check {
+            Check::Grant => {
                 self.active = permits_grant(answer, self.head, &self.selector);
+                // The identity/number pair is immutable. Refresh the grant at
+                // every new head, including revocation and replacement.
+                self.binding_checked |= self.active;
+            }
+            Check::Origin | Check::Identity => {
+                if matches!(answer, Answer::UcaOrigin(UcaOriginStateV1::Present {
+                    height, state_root, origin, identity,
+                }) if height == head.height && state_root == head.state_root
+                    && origin == self.address.transaction() && identity == self.selector.identity)
+                {
+                    self.begin(
+                        if matches!(check, Check::Origin) {
+                            Check::Identity
+                        } else {
+                            Check::Grant
+                        },
+                        pipeline,
+                    )?;
+                }
             }
         }
         Ok(())

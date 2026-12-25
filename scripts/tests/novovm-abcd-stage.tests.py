@@ -1,11 +1,13 @@
 """Exercise the stage with a real local input subset. No child process or network."""
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -121,7 +123,8 @@ class StageFaults(unittest.TestCase):
         with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
             call.return_value = subprocess.CompletedProcess([], 1, b'', b'wrong input domain')
             rejected('reader mismatch')
-            self.assertEqual(call.call_args.args[0], [a.exe, '--reader-id', a.trust, a.trust_pin, '-'])
+            self.assertEqual(call.call_args.args[0],
+                             [a.exe, '--reader-id', '--follow-ms', '45000', a.trust, a.trust_pin, '-'])
             call.side_effect = [subprocess.CompletedProcess([], 0, grant['reader'].encode(), b''),
                                 subprocess.TimeoutExpired('interrupted', 120)]
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -209,7 +212,8 @@ class StageFaults(unittest.TestCase):
         with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
             call.return_value = subprocess.CompletedProcess([], 0, b'wrong reader', b'')
             rejected('reader mismatch')
-            self.assertEqual(call.call_args.args[0], [a.exe, '--reader-id', a.trust, a.trust_pin])
+            self.assertEqual(call.call_args.args[0],
+                             [a.exe, '--reader-id', '--follow-ms', '45000', a.trust, a.trust_pin])
             call.side_effect = [subprocess.CompletedProcess([], 0, grant['reader'].encode(), b''),
                                 subprocess.TimeoutExpired('interrupted', 120)]
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -283,6 +287,99 @@ class StageFaults(unittest.TestCase):
             stage(self.a)
         self.assertEqual(call.call_count, 2)
         self.assertFalse((self.root/'timing.json').exists())
+
+    def live_stage(self, call, verify):
+        a = self.a
+        a.online_order = True
+        a.body_config = samples.parent/'windows/C.json'
+        if not a.body_config.exists():
+            self.skipTest('requires archived C body grant')
+        a.body_config_pin = hashlib.sha256(a.body_config.read_bytes()).hexdigest()
+        grant = json.loads(a.body_config.read_bytes())['qualification_body_read']
+
+        def invoke(argv, **kwargs):
+            if argv[1] == '--reader-id':
+                return subprocess.CompletedProcess(argv, 0, grant['reader'].encode(), b'')
+            if argv[1] == '--submit':
+                self.assertTrue((self.root/'stage.attempt').exists())
+                return subprocess.CompletedProcess(
+                    argv, 0, b'{"kind":"transport_delivery_only","rows":2}', b'')
+            self.assertEqual(argv[1:3], ['--unordered', '--follow-ms'])
+            self.assertTrue(0 < int(argv[3]) <= kwargs['timeout'] * 1000 <= 45000)
+            self.assertEqual(argv[4:], [a.trust, a.trust_pin, '-'])
+            self.assertTrue((self.root/'submit.ns').exists())
+            return verify(argv)
+
+        call.side_effect = invoke
+        with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
+            stage(a)
+
+    @patch('subprocess.run')
+    def test_live_verifier_does_not_wait_for_empty_pool_or_stop_at_first_drain(self, call):
+        a = self.a
+        parent = json.loads(a.trust.read_bytes())['parent']
+        intermediate = dict(parent, height=parent['height']+1)
+        final = dict(parent, height=parent['height']+2)
+        chain = json.loads(a.client.read_bytes())['chain_id']
+        waiting = threading.Event()
+        transition = threading.Event()
+        original = Path.read_bytes
+
+        def progress(path):
+            if path == a.progress and (self.root/'submit.ns').exists():
+                self.assertTrue(waiting.wait(2), 'verifier did not start after delivery')
+                if not transition.is_set():
+                    transition.set()
+                    return json.dumps(dict(head=intermediate, pending=0)).encode()
+                return json.dumps(dict(head=final, pending=0)).encode()
+            return original(path)
+
+        def verify(argv):
+            self.assertEqual(json.loads(original(a.progress))['head'], parent)
+            waiting.set()
+            self.assertTrue(transition.wait(2), 'head observation did not overlap')
+            proof = dict(independently_verified_finality=True, order_from_body=True,
+                         follow=True, rows=2, blocks=2, chain_id=chain, point=final)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(proof).encode(), b'')
+
+        with patch.object(Path, 'read_bytes', progress), patch(
+                'time.monotonic_ns', side_effect=itertools.count(0, 1_000_000)):
+            self.live_stage(call, verify)
+        self.assertEqual(call.call_count, 3)
+        result = json.loads((self.root/'timing.json').read_bytes())
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['height'], final['height'])
+        self.assertGreater(result['verification_overlap_ms'], 0)
+        self.assertLess(result['verification_start_ms'], int((self.root/'head.ns').read_bytes())/1e6)
+
+    @patch('subprocess.run')
+    def test_live_verifier_failure_never_resubmits_or_scores(self, call):
+        def rejected(argv):
+            return subprocess.CompletedProcess(argv, 1, b'', b'QC mismatch')
+        with self.assertRaisesRegex(ValueError, 'QC mismatch'):
+            self.live_stage(call, rejected)
+        self.assertEqual([c.args[0][1] for c in call.call_args_list],
+                         ['--reader-id', '--submit', '--unordered'])
+        self.assertTrue((self.root/'stage.attempt').exists())
+        self.assertFalse((self.root/'timing.json').exists())
+        with self.assertRaisesRegex(ValueError, 'previous attempt'):
+            stage(self.a)
+        self.assertEqual(call.call_count, 3)
+
+    @patch('subprocess.run')
+    def test_live_verified_point_must_match_observed_head(self, call):
+        a = self.a
+        def verify(argv):
+            h = json.loads(a.trust.read_bytes())['parent']['height'] + 1
+            a.progress.write_text(json.dumps(dict(head=dict(height=h, state_version=2), pending=0)))
+            proof = dict(independently_verified_finality=True, order_from_body=True,
+                         follow=True, rows=2, blocks=1, chain_id=json.loads(a.client.read_bytes())['chain_id'],
+                         point=dict(height=h, state_version=3))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(proof).encode(), b'')
+        with self.assertRaisesRegex(ValueError, 'incomplete stage'):
+            self.live_stage(call, verify)
+        self.assertFalse((self.root/'timing.json').exists())
+        self.assertTrue((self.root/'head.ns').exists())
 
     @patch('subprocess.run')
     def test_handoff_is_one_shot_even_if_unconfirmed(self, call):

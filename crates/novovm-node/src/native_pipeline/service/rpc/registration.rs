@@ -60,6 +60,15 @@ pub(super) struct RegistrationQueue {
     group: Option<RegistrationVerificationGroup>,
     smaller_group: Option<(ParentPoint, usize)>,
     feedback: RegistrationBatchFeedback,
+    // Used only while this native transport is awaiting its own first grant.
+    // Shared by live publication and the original verified archive replay.
+    #[cfg(feature = "iroh-transport")]
+    watch_device: Option<Vec<u8>>,
+    #[cfg(feature = "iroh-transport")]
+    pub(super) own_enrollment: Option<(
+        novovm_protocol::uca_number::ProofPositionV2,
+        UcaIdentityIdV1,
+    )>,
 }
 
 #[derive(Default)]
@@ -167,14 +176,59 @@ impl RegistrationQueue {
         entry
     }
 
-    pub(super) fn publish(&mut self, raws: &[Vec<u8>], point: ParentPoint) -> Result<()> {
+    #[cfg(feature = "iroh-transport")]
+    pub(in crate::native_pipeline::service) fn watch_device(&mut self, public: &[u8]) {
+        if self.own_enrollment.is_none() && self.watch_device.is_none() {
+            self.watch_device = Some(public.to_vec());
+        }
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        stored: &crate::native_pipeline::persistence::StoredCandidate,
+        point: ParentPoint,
+    ) -> Result<()> {
+        let raws = stored.raw_transactions();
         let mut winners = BTreeMap::new();
         let mut ordered = Vec::with_capacity(raws.len());
+        #[cfg(feature = "iroh-transport")]
+        let mut own = None;
         for raw in raws {
-            let (intent, _) = decode_registration_intake(raw)?;
+            let first = novovm_protocol::uca_enrollment::decode_first_enrollment(raw)?;
+            let intent = if let Some(first) = first {
+                #[cfg(feature = "iroh-transport")]
+                if own.is_none()
+                    && self.watch_device.as_deref() == Some(first.device_public_key.as_slice())
+                    // Under V16 a reward packet only settles an earlier identity.
+                    && !(is_packet(raw) && uca_registration::supports_deferred_enrollment(stored.context()))
+                {
+                    use novovm_protocol::uca_number::{ProofPositionV2, UcaOriginV1};
+                    let registration = &first.intent.registration;
+                    ensure!(
+                        registration.chain_id == stored.context().chain_id
+                            && registration.genesis == stored.context().genesis_config_commitment,
+                        "local enrollment domain mismatch"
+                    );
+                    own = Some((
+                        ProofPositionV2::identity(UcaOriginV1 {
+                            height: point.height,
+                            index: u32::try_from(ordered.len())?,
+                        }),
+                        registration.identity.clone(),
+                    ));
+                }
+                first.intent.registration
+            } else {
+                decode_registration_intake(raw)?.0
+            };
             let hash: Hash = Sha256::digest(raw).into();
             winners.insert((intent.identity.as_str().to_owned(), is_packet(raw)), hash);
             ordered.push(hash);
+        }
+        #[cfg(feature = "iroh-transport")]
+        if own.is_some() {
+            self.own_enrollment = own;
+            self.watch_device = None;
         }
         self.observed_batch_size = self.observed_batch_size.max(ordered.len());
         for _ in 0..self.entries.len() {

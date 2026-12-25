@@ -81,6 +81,7 @@ fn application_revision_cannot_become_asset_nonce_credit() {
             admitted: None,
             canonical_len: 7,
             position: PendingPosition::Application(ApplicationPosition {
+                checked_parent: [0; 32],
                 additional_grant_ids: [None; 3],
                 grant_id,
                 expected_revision: 9,
@@ -127,6 +128,7 @@ fn future_asset_nonce_cannot_block_bounded_application_revoke_window() {
                 admitted: None,
                 canonical_len: 7,
                 position: PendingPosition::Application(ApplicationPosition {
+                    checked_parent: [0; 32],
                     additional_grant_ids: [None; 3],
                     grant_id: hash,
                     expected_revision: revision,
@@ -177,6 +179,61 @@ fn application_selection_access_bound_matches_original_grant_compiler() -> Resul
         },
     )?;
     assert_eq!(access.declarations().len(), ACCESS_KEYS_PER_ROW);
+    Ok(())
+}
+
+#[test]
+fn nuap_successor_hint_requires_current_intake_disjoint_grants_and_live_window() -> Result<()> {
+    use novovm_protocol::uca_application::{ApplicationGrantIntentV1, ApplicationGrantSelectorV1};
+    let selector = ApplicationGrantSelectorV1 {
+        chain_id: 71,
+        genesis: [1; 32],
+        identity: novovm_protocol::native_query::UcaIdentityIdV1::new("uca:alice")
+            .map_err(anyhow::Error::msg)?,
+        application: [2; 32],
+        service: [3; 32],
+        device: [4; 32],
+    };
+    let parent = [9; 32];
+    let position = ApplicationPosition {
+        grant_id: selector.grant_id()?,
+        additional_grant_ids: [None; 3],
+        expected_revision: 0,
+        checked_parent: parent,
+    };
+    let mut other = selector.clone();
+    other.device = [8; 32];
+    let writes = BTreeSet::from([other.grant_id()?]);
+    let mut child = ApplicationGrantIntentV1 {
+        selector,
+        issuer_key_ref: [5; 32],
+        expected_revision: 0,
+        valid_from_height: 7,
+        valid_until_height: 11,
+        action: ApplicationGrantActionV1::Authorize {
+            not_before_height: 7,
+            expires_at_height: 10,
+        },
+    };
+    assert!(position.independent_authorization(parent, 9, &child, &writes));
+    assert!(!position.independent_authorization([0; 32], 9, &child, &writes));
+    for height in [6, 10, 11] {
+        assert!(!position.independent_authorization(parent, height, &child, &writes));
+    }
+    assert!(!position.independent_authorization(
+        parent,
+        9,
+        &child,
+        &BTreeSet::from([position.grant_id]),
+    ));
+    let mut compound = position;
+    compound.additional_grant_ids[0] = Some([6; 32]);
+    assert!(!compound.independent_authorization(parent, 9, &child, &writes));
+    child.expected_revision = 1;
+    assert!(!position.independent_authorization(parent, 9, &child, &writes));
+    child.expected_revision = 0;
+    child.action = ApplicationGrantActionV1::Revoke;
+    assert!(!position.independent_authorization(parent, 9, &child, &writes));
     Ok(())
 }
 

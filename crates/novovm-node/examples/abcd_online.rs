@@ -25,6 +25,22 @@ fn run() -> anyhow::Result<()> {
         }
         other => ("", other),
     };
+    // The reader preflight parses the same option before the one-shot submit.
+    // A legacy binary must fail there, not after the attempt marker is durable.
+    let (until, args) = match args {
+        [flag, budget, rest @ ..] if flag == "--follow-ms" => {
+            let ms: u64 = budget.parse()?;
+            anyhow::ensure!(
+                matches!(mode, "--reader-id" | "--unordered") && (1..=45_000).contains(&ms),
+                "invalid live verification deadline"
+            );
+            (
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms)),
+                rest,
+            )
+        }
+        _ => (None, args),
+    };
     let [path, pin, files @ ..] = args else {
         anyhow::bail!("trust.json trust_sha256 ordered.nuap ...")
     };
@@ -54,7 +70,11 @@ fn run() -> anyhow::Result<()> {
         "--unordered" => online_nuap::unordered,
         _ => online_nuap::verify,
     };
-    let report = call(std::path::Path::new(path), pin, &requests)?;
+    let path = std::path::Path::new(path);
+    let report = match until {
+        Some(deadline) => online_nuap::follow_unordered(path, pin, &requests, deadline)?,
+        None => call(path, pin, &requests)?,
+    };
     println!("{report}");
     Ok(())
 }

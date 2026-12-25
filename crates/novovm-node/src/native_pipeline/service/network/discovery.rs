@@ -186,11 +186,25 @@ struct LocalLocators {
 }
 
 struct LocalUcaLocator {
+    active: bool,
     share_udp: bool,
     address: ProofPositionV2,
     pending: Option<Pin<Box<dyn Future<Output = Result<PublicReadPublication>>>>>,
     authorized: Option<PublicReadPublication>,
     _ownership: std::fs::File,
+}
+
+impl LocalUcaLocator {
+    fn claim(config: &Config, address: ProofPositionV2) -> Result<Self> {
+        Ok(Self {
+            active: true,
+            share_udp: false,
+            address,
+            pending: None,
+            authorized: None,
+            _ownership: join::lock_native_uca_locator(&config.public_record_file, address)?,
+        })
+    }
 }
 
 enum Exchange {
@@ -252,6 +266,7 @@ impl<'a> Discovery<'a> {
             keys,
             pins,
             failures,
+            false,
         )
     }
 
@@ -263,6 +278,7 @@ impl<'a> Discovery<'a> {
         keys: &[Vec<u8>],
         pins: Pins,
         failures: Arc<NetworkFailures>,
+        defer_uca: bool,
     ) -> Result<Self> {
         let now = Instant::now();
         let cache_path = config
@@ -299,18 +315,8 @@ impl<'a> Discovery<'a> {
             local: None,
             uca: config
                 .publication_uca(pins.2)?
-                .map(|address| -> Result<_> {
-                    Ok(LocalUcaLocator {
-                        share_udp: false,
-                        address,
-                        pending: None,
-                        authorized: None,
-                        _ownership: join::lock_native_uca_locator(
-                            &config.public_record_file,
-                            address,
-                        )?,
-                    })
-                })
+                .filter(|_| !defer_uca)
+                .map(|address| LocalUcaLocator::claim(config, address))
                 .transpose()?,
             publish_at: now,
             revision: 0,
@@ -376,12 +382,59 @@ impl<'a> Discovery<'a> {
         self.revision = 0;
         Ok(true)
     }
+    pub(super) fn active_uca(&self) -> Option<ProofPositionV2> {
+        self.uca
+            .as_ref()
+            .filter(|uca| uca.active)
+            .map(|uca| uca.address)
+    }
+
+    /// Return a number only on the first claim. Keep its lock across head
+    /// refreshes; never sign for a replacement address in the same owner.
+    pub(super) fn bind_enrollment(
+        &mut self,
+        config: &Config,
+        address: Option<ProofPositionV2>,
+    ) -> Result<Option<ProofPositionV2>> {
+        if let Some(uca) = &mut self.uca {
+            if Some(uca.address) == address {
+                uca.active = true;
+                return Ok(None);
+            }
+            uca.active = false;
+            uca.share_udp = false;
+            self.suspend_uca();
+            if let Some(local) = &mut self.local {
+                local.provider = None;
+            }
+            for (key, tx) in &self.tls_updates {
+                tx.send_replace(self.tls_phase(key));
+            }
+            ensure!(address.is_none(), "local UCA owner changed");
+            return Ok(None);
+        }
+        let Some(address) = address else {
+            return Ok(None);
+        };
+        let configured = config.publication_uca(self.pins.2)?;
+        ensure!(
+            config.uca_bootstrap_only || configured == Some(address),
+            "registered UCA differs from the configured owner"
+        );
+        config.check_locator_address(self.pins.2, address)?;
+        self.uca = Some(LocalUcaLocator::claim(config, address)?);
+        Ok(Some(address))
+    }
+
     pub(super) fn suspend_local(&mut self) {
         if self.local.take().is_some() {
             for seed in &mut self.seeds {
                 seed.job = None;
             }
         }
+        self.suspend_uca();
+    }
+    fn suspend_uca(&mut self) {
         if let Some(uca) = &mut self.uca {
             uca.pending = None;
             uca.authorized = None;
@@ -402,7 +455,9 @@ impl<'a> Discovery<'a> {
         share: bool,
         sequence_path: PathBuf,
     ) {
-        let Some(uca) = &mut self.uca else { return };
+        let Some(uca) = self.uca.as_mut().filter(|uca| uca.active) else {
+            return;
+        };
         uca.authorized = None;
         uca.share_udp = share;
         let (identity, pins, address, queries) = (
@@ -448,7 +503,7 @@ impl<'a> Discovery<'a> {
         queries: &query_carrier::Ingress,
         qualified: Option<QualifiedNativeEndpoint>,
     ) {
-        let Some(uca) = &mut self.uca else {
+        let Some(uca) = self.uca.as_mut().filter(|uca| uca.active) else {
             return;
         };
         for seed in &mut self.seeds {

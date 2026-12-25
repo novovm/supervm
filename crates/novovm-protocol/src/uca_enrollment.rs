@@ -25,13 +25,19 @@ pub fn is_first_enrollment(bytes: &[u8]) -> bool {
 pub fn decode_registration_intake(
     bytes: &[u8],
 ) -> Result<(UcaRegistrationIntentV1, Option<RegistrationCommand>)> {
+    if let Some(first) = decode_first_enrollment(bytes)? {
+        return Ok((first.intent.registration, None));
+    }
+    let (signed, command) =
+        SignedUcaRegistrationV1::decode_command(bytes).map_err(|_| EnrollmentEncodingError)?;
+    Ok((signed.intent, Some(command)))
+}
+
+/// Unwrap the existing signed first enrollment without discarding its device.
+/// Only execution and a finalized state check establish the grant.
+pub fn decode_first_enrollment(bytes: &[u8]) -> Result<Option<SignedUcaFirstEnrollmentV1>> {
     if is_first_enrollment(bytes) {
-        return Ok((
-            SignedUcaFirstEnrollmentV1::decode(bytes)?
-                .intent
-                .registration,
-            None,
-        ));
+        return SignedUcaFirstEnrollmentV1::decode(bytes).map(Some);
     }
     use crate::native_economics::{is_economic_enrollment, SignedEconomicEnrollmentV1};
     let bytes = if crate::native_economics::reward::packet::is_packet(bytes) {
@@ -45,11 +51,9 @@ pub fn decode_registration_intake(
         let signed =
             SignedEconomicEnrollmentV1::decode(bytes).map_err(|_| EnrollmentEncodingError)?;
         let (first, _) = signed.check_shape().map_err(|_| EnrollmentEncodingError)?;
-        return Ok((first.intent.registration, None));
+        return Ok(Some(first));
     }
-    let (signed, command) =
-        SignedUcaRegistrationV1::decode_command(bytes).map_err(|_| EnrollmentEncodingError)?;
-    Ok((signed.intent, Some(command)))
+    Ok(None)
 }
 
 #[derive(Debug, Error)]

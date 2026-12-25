@@ -27,6 +27,11 @@ impl StartupProjection {
         }
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(in crate::native_pipeline::service) fn watch_device(&mut self, public: &[u8]) {
+        self.registrations.watch_device(public);
+    }
+
     pub(in crate::native_pipeline) fn observe(
         &mut self,
         parent: ParentPoint,
@@ -68,8 +73,7 @@ impl StartupProjection {
 
     fn index(&mut self, stored: &StoredCandidate, point: ParentPoint) -> Result<()> {
         if stored.is_registration() {
-            self.registrations
-                .publish(stored.raw_transactions(), point)?;
+            self.registrations.publish(stored, point)?;
         } else {
             for index in 0..stored.receipt_bytes().len() {
                 let receipt = stored.application_receipt(index)?;

@@ -642,7 +642,12 @@ impl CandidateBodies {
                 // reserve does not fit, keep the pool intact for the foreground.
                 // Once accepted, the same Lookahead owns all temporary retries.
                 let retained = self.retain_successor(message, actual, pipeline, admitted, true)?;
-                if !retained && self.successor.is_none() {
+                if retained {
+                    // RPC offers after the controller turn. Give the existing
+                    // background permit a chance now, before the next journal
+                    // poll can promote this private input to foreground.
+                    self.poll_successor(pipeline, progress, true)?;
+                } else if self.successor.is_none() {
                     self.successor_attempt = Some(pin);
                 }
                 return Ok(retained);

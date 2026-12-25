@@ -87,12 +87,14 @@ pub(in crate::native_pipeline::service) use discovery::assert_resident_uca_publi
 use discovery::Discovery;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     future::{poll_fn, Future},
     io::{Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -265,7 +267,6 @@ impl Config {
         protocol: [u8; 32],
     ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
         use novovm_protocol::uca_number::ProofPositionV2;
-        let directory_supported = InstalledUcaAuthority::supports_directory_protocol(protocol);
         let requires_uca = protocol == super::config::phone_recovery_genesis_protocol_commitment();
         if self.uca_bootstrap_only {
             ensure!(
@@ -283,14 +284,23 @@ impl Config {
             return Ok(None);
         };
         let position: ProofPositionV2 = number.parse()?;
+        self.check_locator_address(protocol, position)?;
+        Ok(Some(position))
+    }
+
+    fn check_locator_address(
+        &self,
+        protocol: [u8; 32],
+        position: novovm_protocol::uca_number::ProofPositionV2,
+    ) -> Result<()> {
         ensure!(
             self.discovery && !self.discovery_seeds.is_empty()
-                && directory_supported
-                && position.proof_index == ProofPositionV2::IDENTITY
+                && InstalledUcaAuthority::supports_directory_protocol(protocol)
+                && position.proof_index == novovm_protocol::uca_number::ProofPositionV2::IDENTITY
                 && position.block_height != 0,
             "UCA locator requires a supported directory protocol, an identity number and discovery sources"
         );
-        Ok(Some(position))
+        Ok(())
     }
 
     fn iroh_enabled(&self) -> bool {
@@ -338,6 +348,16 @@ struct Connected {
     tls: Option<TlsHandoff>,
 }
 type Job<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+// Borrow the resident's current admission for one synchronous carrier turn.
+// The address alone never authorizes publication; the locator still reads
+// origin and device grant through the same finalized-state owner.
+#[derive(Clone, Copy, Default)]
+enum PublicationMode {
+    #[default]
+    Independent,
+    Resident(Option<novovm_protocol::uca_number::ProofPositionV2>),
+}
+type LocalEnrollment = Rc<Cell<PublicationMode>>;
 struct CarrierAttempt<'a> {
     future: Job<'a>,
     coordinates: Vec<(Vec<u8>, IrohAddressV1)>,
@@ -426,6 +446,7 @@ pub struct Driver {
     activated: bool,
     allow_transport_scoped_reads: bool,
     uca_finality: tokio::sync::watch::Sender<Option<(u64, [u8; 32])>>,
+    enrollment: LocalEnrollment,
     failures: Arc<NetworkFailures>,
     resources: Arc<ServiceConcurrencyV1>,
 }
@@ -492,6 +513,12 @@ impl Driver {
             node.native_client_limit > 0,
             query_peers,
         )?;
+        if node.v14_node_startup.is_some()
+            && driver.config.discovery
+            && !driver.config.discovery_seeds.is_empty()
+        {
+            driver.enrollment.set(PublicationMode::Resident(None));
+        }
         if let Some(directory) = driver.recovery.as_ref().filter(|d| !d.keys().is_empty()) {
             node.controller.set_recovery_authority_v1(
                 directory.keys(),
@@ -580,6 +607,7 @@ impl Driver {
                     .discover_observers(local, publication.clone());
             }
         }
+        let enrollment = LocalEnrollment::default();
         let work = Box::pin(run(
             config.clone(),
             identity,
@@ -601,6 +629,7 @@ impl Driver {
             resources.clone(),
             query_address,
             uca_finality_reader,
+            enrollment.clone(),
             recovery.clone(),
         ));
         let next_udp_probe = vec![
@@ -631,6 +660,7 @@ impl Driver {
             allow_transport_scoped_reads: pins.2
                 != super::config::phone_recovery_genesis_protocol_commitment(),
             uca_finality,
+            enrollment,
             failures,
             resources,
         })
@@ -640,7 +670,16 @@ impl Driver {
         product: &mut super::rpc::RpcLifecycle,
         now: Instant,
     ) -> Result<()> {
-        self.step(&mut product.node.controller, now)?;
+        if matches!(self.enrollment.get(), PublicationMode::Resident(_)) {
+            self.enrollment.set(PublicationMode::Resident(
+                product.node.authorized_node_address(),
+            ));
+            let result = self.step(&mut product.node.controller, now);
+            self.enrollment.set(PublicationMode::Resident(None));
+            result?;
+        } else {
+            self.step(&mut product.node.controller, now)?;
+        }
         if let Ok(command) = self.uca_writes.try_recv() {
             product.handle_uca_carrier_command(command, now)?;
         }
@@ -916,6 +955,7 @@ async fn run(
     resources: Arc<ServiceConcurrencyV1>,
     query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
+    enrollment: LocalEnrollment,
     recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
     if !config.iroh_enabled() {
@@ -938,6 +978,7 @@ async fn run(
             diagnostic,
             query_address,
             uca_finality,
+            enrollment,
             relay_checked,
             recovery,
         )
@@ -1014,6 +1055,7 @@ async fn run(
                         diagnostic,
                         query_address,
                         uca_finality,
+                        enrollment,
                         relay_checked,
                         recovery,
                         ) => result,
@@ -1164,6 +1206,7 @@ async fn serve<'a>(
     diagnostic: diagnostic::Shared,
     query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    enrollment: LocalEnrollment,
     relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
     recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
@@ -1232,6 +1275,7 @@ async fn serve<'a>(
                 keys,
                 pins,
                 failures.clone(),
+                matches!(enrollment.get(), PublicationMode::Resident(_)),
             )
         })
         .transpose()?;
@@ -1285,6 +1329,38 @@ async fn serve<'a>(
             return Ok(());
         }
         let now = Instant::now();
+        // Bootstrap disallows TLS and relay forwarding. An authorized
+        // enrollment enables only the originally configured discovery work.
+        if let (Some(owner), PublicationMode::Resident(admitted)) =
+            (&mut discovery, enrollment.get())
+        {
+            let active = owner.active_uca();
+            // Stop a stale publication immediately. Retry a contested lock
+            // on the usual refresh without interrupting the carrier.
+            if active != admitted && (active.is_some() || now >= refresh) {
+                match owner.bind_enrollment(config, admitted) {
+                    Ok(Some(address)) => {
+                        if let Some(publication) = query_address
+                            .as_ref()
+                            .filter(|_| config.uca_bootstrap_only && queries.slot.is_some())
+                        {
+                            let mut directory = discovery::RecoveryDirectory::new(Vec::new());
+                            directory.discover_observers(address, publication.clone());
+                            owner.enable_recovery(
+                                directory,
+                                queries.clone(),
+                                uca_finality.clone(),
+                                Duration::from_millis(config.udp_recovery_ms),
+                            );
+                        }
+                        refresh = now;
+                        publish_at = now;
+                    }
+                    Ok(None) => {}
+                    Err(error) => failures.record("discovery_local_uca_owner", None, &error),
+                }
+            }
+        }
         if scope.is_some() && query_address.is_some() {
             if native_scan
                 .as_ref()
@@ -1395,8 +1471,8 @@ async fn serve<'a>(
                     publish(&config.public_record_file, &record)?;
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
-                        let provider = local_uca.filter(|_| {
-                            config.publish_native_query_address
+                        let provider = discovery.active_uca().filter(|_| {
+                            pins.2 == super::config::phone_recovery_genesis_protocol_commitment() && config.publish_native_query_address
                                 && query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1())
                                 && address.is_some_and(novovm_network::endpoint_observation::is_public_observed_endpoint_v2)
                         });

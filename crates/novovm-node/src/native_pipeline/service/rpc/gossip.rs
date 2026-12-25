@@ -937,6 +937,7 @@ mod tests {
             admitted: None,
             canonical_len: 5513,
             position: PendingPosition::Application(application::ApplicationPosition {
+                checked_parent: [0; 32],
                 grant_id: hash,
                 additional_grant_ids: [None; 3],
                 expected_revision: 0,

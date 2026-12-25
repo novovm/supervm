@@ -14,7 +14,9 @@ use crate::native_pipeline::{
     pipeline::{CandidatePipeline, ReadSeedLease, SignatureAdmissionOutput},
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
 };
-use novovm_protocol::uca_application::SignedApplicationGrantV1;
+use novovm_protocol::uca_application::{
+    application_grant_allows_height, ApplicationGrantActionV1, SignedApplicationGrantV1,
+};
 
 pub(super) const MAX_ROWS: usize = novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS;
 const ACCESS_KEYS_PER_ROW: usize = 35;
@@ -25,11 +27,31 @@ pub(super) struct ApplicationPosition {
     pub(super) grant_id: Hash,
     pub(super) additional_grant_ids: [Option<Hash>; 3],
     pub(super) expected_revision: u64,
+    // Selection provenance only. No authority is carried into execution.
+    pub(super) checked_parent: Hash,
 }
 
 impl ApplicationPosition {
     fn grant_ids(self) -> impl Iterator<Item = Hash> {
         std::iter::once(self.grant_id).chain(self.additional_grant_ids.into_iter().flatten())
+    }
+
+    fn independent_authorization(
+        &self,
+        checked_parent: Hash,
+        height: u64,
+        intent: &novovm_protocol::uca_application::ApplicationGrantIntentV1,
+        parent_grants: &BTreeSet<Hash>,
+    ) -> bool {
+        self.checked_parent == checked_parent
+            && self.expected_revision == intent.expected_revision
+            && self.additional_grant_ids == [None; 3]
+            && !parent_grants.contains(&self.grant_id)
+            && intent.valid_from_height <= height
+            && height < intent.valid_until_height
+            && matches!(intent.action, ApplicationGrantActionV1::Authorize {
+                expires_at_height, ..
+            } if application_grant_allows_height(expires_at_height, height))
     }
 }
 
@@ -60,7 +82,7 @@ pub(super) fn raw_input(v4: bool, raw: Vec<u8>) -> AdmissionInput {
     }
 }
 
-pub(super) fn position(admitted: &AdmittedTransfer) -> Result<ApplicationPosition> {
+fn position(admitted: &AdmittedTransfer, checked_parent: Hash) -> Result<ApplicationPosition> {
     let intent = admitted
         .checked_application()
         .context("application fact missing")?
@@ -75,6 +97,7 @@ pub(super) fn position(admitted: &AdmittedTransfer) -> Result<ApplicationPositio
         grant_id: intent.selector.grant_id()?,
         additional_grant_ids,
         expected_revision: intent.expected_revision,
+        checked_parent,
     })
 }
 
@@ -440,7 +463,7 @@ impl RpcLifecycle {
             self.supports_application() && self.node.pipeline.owns_admitted(&admitted),
             "application owner/profile mismatch"
         );
-        let key = position(&admitted)?;
+        let key = position(&admitted, self.node.controller.parent().decision_hash)?;
         ensure!(
             !matches!(
                 self.application_receipts.get(&hash),
@@ -607,8 +630,54 @@ impl RpcLifecycle {
         )
     }
 
-    /// Both heights use the same ordered grant selector and authenticated
-    /// parent read. A speculative rejection can never evict a published row.
+    // A local, executed grant-only parent whose commands are all in this pool
+    // cannot change another single-grant selector or its issuer identity. A
+    // missing command, compound effect, old intake or expiry requires the usual
+    // selector read. This hint only nominates original inputs. The exact child
+    // capture, account checks and AOEM execution still run on the new root.
+    fn independent_successor_window(
+        &self,
+        excluded: &BTreeSet<Hash>,
+        hashes: &VecDeque<Hash>,
+        height: u64,
+    ) -> bool {
+        if excluded.is_empty() || hashes.is_empty() {
+            return false;
+        }
+        let mut parent_grants = BTreeSet::new();
+        for id in excluded {
+            let Some(PendingPosition::Application(key)) = self.pending.get(id).map(|p| p.position)
+            else {
+                return false;
+            };
+            if key.additional_grant_ids != [None; 3] || !parent_grants.insert(key.grant_id) {
+                return false;
+            }
+        }
+        let checked_parent = self.node.controller.parent().decision_hash;
+        hashes.iter().all(|hash| {
+            let Some(entry) = self.pending.get(hash) else {
+                return false;
+            };
+            let PendingPosition::Application(key) = entry.position else {
+                return false;
+            };
+            entry.admitted.as_ref().is_some_and(|fact| {
+                self.node.pipeline.owns_admitted(fact)
+                    && fact.checked_application().is_some_and(|grant| {
+                        key.independent_authorization(
+                            checked_parent,
+                            height,
+                            grant.intent(),
+                            &parent_grants,
+                        )
+                    })
+            })
+        })
+    }
+
+    /// Both heights use the same ordered grant selector. A speculative
+    /// rejection can never evict a published row.
     pub(super) fn poll_application_selection(&mut self) -> Result<bool> {
         if !self.supports_application() {
             return Ok(false);
@@ -663,14 +732,22 @@ impl RpcLifecycle {
                 .as_ref()
                 .map(|s| self.node.controller.parent_application_ids(s))
                 .transpose()?;
-            let hashes = self.application_window(excluded.as_ref());
+            let mut hashes = self.application_window(excluded.as_ref());
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
+            let selected = if excluded
+                .as_ref()
+                .is_some_and(|ids| self.independent_successor_window(ids, &hashes, position.height))
+            {
+                std::mem::take(&mut hashes).into()
+            } else {
+                Vec::new()
+            };
             self.application_selection = Some(ApplicationSelection {
                 position,
                 hashes,
-                selected: Vec::new(),
+                selected,
                 revision: self.pool_revision,
                 read: None,
             });
