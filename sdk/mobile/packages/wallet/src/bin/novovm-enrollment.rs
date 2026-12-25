@@ -142,7 +142,10 @@ fn run() -> anyhow::Result<serde_json::Value> {
         ensure!(
             identity_retained
                 && input.signature.is_none()
-                && matches!(action, "prove" | "verify-retained" | "check" | "submit"),
+                && matches!(
+                    action,
+                    "prove" | "verify-retained" | "check" | "submit" | "inventory"
+                ),
             "missing retained identity or unsupported reward action"
         );
         ensure!(
@@ -251,6 +254,56 @@ fn run() -> anyhow::Result<serde_json::Value> {
     }
     let action = reward_action.unwrap_or(input.action.as_str());
     match action {
+        "inventory" if reward_action.is_some() => {
+            use novovm_wallet::native::{
+                funding::{recover_enrollment_reward_at, ExistingAccountView},
+                InstalledNovRecipientState,
+            };
+            ensure!(sent && sealed, "missing reward delivery");
+            let (_, delivered) = owner.verify_retained()?;
+            ensure!(delivered, "missing reward delivery marker");
+            let bytes = novovm_wallet::enrollment_reward::reopen_windows_enrollment(
+                &dir.join("enrollment.sealed"),
+                &raw,
+                &view,
+            )?;
+            let packet = novovm_protocol::native_economics::reward::packet::decode(&bytes)?;
+            let account = binding.receiving_account()?;
+            let mut state = InstalledNovRecipientState::open(
+                &input.profile,
+                &input.pin,
+                &PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing user state")?),
+            )?;
+            let verifier = state.viewing_credential_runtime()?;
+            let at = state.read_account(&account)?;
+            let local = ExistingAccountView {
+                chain_id: binding.chain_id,
+                genesis: &binding.genesis,
+                height: at.height,
+                state_root: &at.state_root,
+                account: &account,
+                viewing: &view,
+                credential: SignedNovViewingKey {
+                    claim: &packet.claims[0],
+                    controller_public_key: &signed.receiving_public_key,
+                    signature: packet.signatures[0],
+                },
+            };
+            let holding = recover_enrollment_reward_at(
+                &mut state,
+                &verifier,
+                &local,
+                &bytes,
+                packet.context.prior_count,
+            )?;
+            Ok(json!({
+                "height":holding.authority.height,
+                "state":holding.authority.state_root,
+                "reward_atoms":holding.note.opening().amount.to_string(),
+                "path_depth":holding.path_depth,
+                "fits_uca32_input":holding.fits_uca32_input()
+            }))
+        }
         "verify-retained" => {
             ensure!(
                 sealed && (retained || reward_action.is_some()) && input.digest.is_none(),

@@ -939,10 +939,51 @@ pub async fn discover_uca_command_routes(
         .iter()
         .map(|member| member.transport_public_key.clone())
         .collect();
+    // A locally delivered announcement is subject to the same signed domain
+    // and lifetime as discovery, plus an exact match to a pinned query peer.
+    // A profile address alone never authorizes a write route.
+    let local_path = base.join("signed-validator-locator.json");
+    let local = if local_path.try_exists()? {
+        let record: PeerSignedRelayRecordV1 = read_document(&local_path)?;
+        let now = wall_ms()?;
+        ensure!(
+            record.record_id == native_locator_id_v1(profile.pins())
+                && record.issued_at_ms <= now
+                && now < record.expires_at_ms
+                && profile
+                    .lookup_transport_keys
+                    .contains(&record.relay_public_key),
+            "invalid or expired signed validator locator"
+        );
+        verify_relay_record_authenticity_v1(&record, &identity)?;
+        let address =
+            native_chain_query_address(&record)?.context("missing validator query route")?;
+        ensure!(
+            profile
+                .native_query_peers
+                .iter()
+                .any(
+                    |peer| peer.transport_key == record.relay_public_key && peer.address == address
+                ),
+            "validator locator differs from pinned query peer"
+        );
+        Some(record)
+    } else {
+        None
+    };
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(base, &profile);
-    let report = collect(owner, identity, &profile, seeds).await?;
+    let mut report = match collect(owner, identity, &profile, seeds).await {
+        Ok(report) => report,
+        Err(_) if local.is_some() => DiscoveryReport::default(),
+        Err(error) => return Err(error),
+    };
+    if let Some(record) = local {
+        let public_id =
+            novovm_network::discovery_control::public_read_locator_id_v1(profile.pins());
+        report.record_locator("signed validator locator", record, &public_id);
+    }
     let now = wall_ms()?;
     let mut routes = Vec::new();
 
