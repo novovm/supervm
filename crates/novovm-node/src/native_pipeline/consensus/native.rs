@@ -47,7 +47,7 @@ pub(crate) fn check_b2_input(
     rows: &[Vec<u8>],
     chain: u64,
     genesis: &[u8; 32],
-    parent: Option<(u64, [u8; 32], [u8; 32])>,
+    mut parent: Option<(u64, [u8; 32], [u8; 32])>,
 ) -> anyhow::Result<[u8; 32]> {
     use novovm_protocol::{private_nov::PrivateNovTransactionV1, private_nov_b2 as b2};
     let Some(first) = rows.first() else {
@@ -71,15 +71,17 @@ pub(crate) fn check_b2_input(
                 crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes,
             )?;
             let payment = &tx.public;
+            // Before the proposer checks the real head, all rows must still
+            // agree on a single anchor. Never rebase a signed payment.
+            let anchor = (
+                payment.anchor_height,
+                payment.anchor_block_hash,
+                payment.anchor_state_root,
+            );
             anyhow::ensure!(
                 payment.chain_id == chain
                     && &payment.genesis == genesis
-                    && parent.is_none_or(|anchor| anchor
-                        == (
-                            payment.anchor_height,
-                            payment.anchor_block_hash,
-                            payment.anchor_state_root
-                        )),
+                    && *parent.get_or_insert(anchor) == anchor,
                 "B2 domain or parent mismatch"
             );
             if first_receipt.is_none() {

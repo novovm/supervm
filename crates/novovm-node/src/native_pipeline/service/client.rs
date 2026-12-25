@@ -275,6 +275,33 @@ impl NativeApplicationClient {
         })
     }
 
+    /// Prepare one ordered B2 payment object, without sending it. The proposer
+    /// checks the actual parent and execution verifies each authorization.
+    /// Retain every original for independent receipt verification after delivery.
+    #[cfg(feature = "iroh-transport")]
+    pub fn prepare_private_payments(
+        &mut self,
+        raw_transactions: Vec<Vec<u8>>,
+    ) -> Result<PreparedApplicationInput> {
+        ensure!(
+            raw_transactions.len() <= self.codec.transactions
+                && raw_transactions
+                    .first()
+                    .is_some_and(|row| PrivateNovTransactionV1::has_wire_tag(row)),
+            "expected a bounded, nonempty B2 payment batch"
+        );
+        crate::native_pipeline::consensus::native::check_b2_input(
+            &raw_transactions,
+            self.domain.chain_id,
+            &self.domain.genesis,
+            None,
+        )?;
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions,
+        })
+    }
+
     /// Match the wallet's reviewed domain before allocating a transport sequence.
     pub fn prepare_note_grant_for(
         &mut self,
@@ -508,4 +535,102 @@ impl NativeApplicationClient {
         self.query_pending = None;
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "iroh-transport"))]
+#[test]
+fn b2_payment_batch_preserves_one_anchor_and_one_delivery() -> Result<()> {
+    use crate::native_pipeline::consensus::native::{check_b2_input, tests};
+    use novovm_protocol::{
+        private_nov::{recovery_digest, PrivateNovOutputV1, PrivateNovPublicInputsV1},
+        private_nov_b2::{Authorization, NoteGrant, PROOF_BYTES},
+        uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
+    };
+
+    // Codec fixtures only. No signature or proof is valid and no object is sent.
+    let (_, peers, domain, _) = tests::separated_material()?;
+    let chain = domain.chain_id;
+    let genesis = domain.genesis;
+    let codec = super::native_decode_limits(2, true);
+    let receiver = UdpSocket::bind("127.0.0.1:0")?;
+    let mut client = NativeApplicationClient::connect(
+        UdpSocket::bind("127.0.0.1:0")?,
+        tests::component_transport_key(7),
+        NativePeer {
+            key: peers[0].public_key().to_vec(),
+            address: receiver.local_addr()?,
+        },
+        domain,
+        codec,
+        super::native_lane_limits(codec.message_bytes),
+        NativeSendPolicy {
+            window: Default::default(),
+            pacing: Default::default(),
+            ttl: INITIAL_HANDSHAKE_LIFETIME,
+        },
+        1,
+        Instant::now(),
+    )?;
+    let proof = Authorization {
+        public_key: &[1; MLDSA65_PUBLIC_KEY_BYTES],
+        signature: &[0; MLDSA65_SIGNATURE_BYTES],
+        receipt: &[0; PROOF_BYTES],
+    }
+    .encode()
+    .map_err(anyhow::Error::msg)?;
+    let payment = |chain_id, root, id: u8| {
+        let ciphertext = [id];
+        PrivateNovTransactionV1 {
+            public: PrivateNovPublicInputsV1 {
+                chain_id,
+                genesis,
+                anchor_height: 6,
+                anchor_block_hash: [4; 32],
+                anchor_state_root: [root; 32],
+                effect_contract: [6; 32],
+                nullifiers: vec![[id; 32]],
+                outputs: (0..3)
+                    .map(|i| PrivateNovOutputV1 {
+                        note_commitment: [id + i; 32],
+                        recovery_ciphertext_digest: recovery_digest(&ciphertext),
+                    })
+                    .collect(),
+            },
+            recovery_ciphertexts: vec![ciphertext.as_slice(); 3],
+            proof: &proof,
+        }
+        .encode(codec.body_bytes)
+    };
+    let first = payment(chain, 5, 10)?;
+    let second = payment(chain, 5, 20)?;
+    let grant = NoteGrant {
+        payer: [1; 32],
+        epoch: 1,
+        commitment: [2; 32],
+        controller: [3; MLDSA65_PUBLIC_KEY_BYTES],
+        signature: [0; MLDSA65_SIGNATURE_BYTES],
+    }
+    .encode(chain, &genesis)
+    .map_err(anyhow::Error::msg)?;
+    let batch = vec![first.clone(), second.clone()];
+    assert!(check_b2_input(&batch, chain, &genesis, Some((6, [4; 32], [9; 32]))).is_err());
+    for invalid in [
+        vec![],
+        vec![grant.clone()],
+        vec![first.clone(), grant],
+        vec![first.clone(), payment(chain + 1, 5, 20)?],
+        vec![first.clone(), payment(chain, 9, 20)?],
+    ] {
+        assert!(client.prepare_private_payments(invalid).is_err());
+    }
+    client.codec.body_bytes = first.len();
+    assert!(client.prepare_private_payments(batch.clone()).is_err());
+    client.codec = codec;
+    assert_eq!(client.sequence, 0);
+    let object = client.prepare_private_payments(batch)?;
+    assert!(object.byte_len() > first.len() + second.len());
+    assert_eq!(client.sequence, 1);
+    client.prepare_private_payment(first)?;
+    assert_eq!(client.sequence, 2);
+    Ok(())
 }

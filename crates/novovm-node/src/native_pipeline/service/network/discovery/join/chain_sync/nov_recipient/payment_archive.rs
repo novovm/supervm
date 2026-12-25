@@ -35,6 +35,32 @@ fn check_review(
     Ok(())
 }
 
+/// A wallet can select a single slot or review the entire ordered proposal.
+/// A partial list must never certify a whole block.
+fn selection(
+    index: Option<usize>,
+    count: u64,
+    hashes: Option<&[[u8; 32]]>,
+) -> Result<std::ops::Range<usize>> {
+    let count = usize::try_from(count)?;
+    match index {
+        Some(i) => {
+            ensure!(
+                i < count && hashes.is_none_or(|h| h.len() == 1),
+                "invalid payment slot"
+            );
+            Ok(i..i + 1)
+        }
+        None => {
+            ensure!(
+                count > 0 && hashes.is_some_and(|h| h.len() == count),
+                "incomplete payment block review"
+            );
+            Ok(0..count)
+        }
+    }
+}
+
 impl InstalledNovRecipientState {
     /// Recover inclusion of the exact locally approved NVNPAY01 transaction.
     /// Supply the SHA-256 of the full signed packet and the exact parent from
@@ -54,12 +80,40 @@ impl InstalledNovRecipientState {
             .height
             .checked_add(1)
             .context("payment height exhausted")?;
-        let (point, _) = self.replay_archive_slot(
+        let (point, _) = self.replay_archive(
             archive_path,
-            (height, index),
+            (height, Some(index)),
             profile,
             packet_budget,
-            Some((reviewed, expected_hash)),
+            Some((reviewed, &[expected_hash])),
+        )?;
+        Ok(point)
+    }
+
+    /// Verify one complete payment block in the approved order. Every hash
+    /// covers the full signed wire packet. No receipt is released on failure.
+    pub fn recover_reviewed_private_payments(
+        &mut self,
+        archive_path: &Path,
+        reviewed: &ParentPoint,
+        expected: &[[u8; 32]],
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        packet_budget: PacketBudget,
+    ) -> Result<ParentPoint> {
+        ensure!(
+            !expected.is_empty() && !expected.contains(&[0; 32]),
+            "missing private payment hashes"
+        );
+        let height = reviewed
+            .height
+            .checked_add(1)
+            .context("payment height exhausted")?;
+        let (point, _) = self.replay_archive(
+            archive_path,
+            (height, None),
+            profile,
+            packet_budget,
+            Some((reviewed, expected)),
         )?;
         Ok(point)
     }
@@ -78,9 +132,9 @@ impl InstalledNovRecipientState {
         activation: &dyn PaymentAuthority,
         packet_budget: PacketBudget,
     ) -> Result<Vec<u8>> {
-        let (_, packet) = self.replay_archive_slot(
+        let (_, packet) = self.replay_archive(
             archive_path,
-            (height, index),
+            (height, Some(index)),
             (rules, activation),
             packet_budget,
             None,
@@ -159,13 +213,13 @@ impl InstalledNovRecipientState {
         selected.context("archive header unavailable")
     }
 
-    fn replay_archive_slot(
+    fn replay_archive(
         &mut self,
         archive_path: &Path,
-        (height, index): (u64, usize),
+        (height, index): (u64, Option<usize>),
         (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
-        review: Option<(&ParentPoint, [u8; 32])>,
+        review: Option<(&ParentPoint, &[[u8; 32]])>,
     ) -> Result<(ParentPoint, Vec<u8>)> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
@@ -185,10 +239,11 @@ impl InstalledNovRecipientState {
                 && header.execution_context().effect_contract == rules.effect_contract(),
             "certified block uses a different payment profile"
         );
-        ensure!(
-            u64::try_from(index)? < header.transaction_count(),
-            "payment index outside block"
-        );
+        let indices = selection(
+            index,
+            header.transaction_count(),
+            review.map(|(_, hashes)| hashes),
+        )?;
         let domain = StorageDomain {
             chain_id: self.chain_id,
             genesis_config_commitment: self.genesis,
@@ -201,32 +256,39 @@ impl InstalledNovRecipientState {
             .read_private_payment(header.candidate_id(), packet_budget)?
             .context("missing private payment archive body")?;
         candidate.bind_certified_header(&header)?;
-        let payment = candidate
-            .payment(index, packet_budget.max_transaction_bytes)?
-            .context("private payment body unavailable")?;
-        ensure!(
-            candidate.receipt(index) == Some(payment.public.digest()?),
-            "payment receipt mismatch"
-        );
-        let context = header.execution_context();
-        let public = &payment.public;
-        ensure!(
-            public.chain_id == self.chain_id
-                && public.genesis == self.genesis
-                && public.anchor_height == context.parent_height
-                && public.anchor_block_hash == context.parent_block_hash
-                && public.anchor_state_root == context.parent_state_root
-                && public.effect_contract == context.effect_contract,
-            "archived payment differs from certified parent"
-        );
-        let packet = payment.encode(packet_budget.max_transaction_bytes)?;
-        if let Some((reviewed, expected)) = review {
-            check_review(
-                &previous,
-                self.runtime.sha256_v1(&packet)?,
-                reviewed,
-                expected,
-            )?;
+        let mut selected = Vec::new();
+        for (offset, index) in indices.enumerate() {
+            let payment = candidate
+                .payment(index, packet_budget.max_transaction_bytes)?
+                .context("private payment body unavailable")?;
+            ensure!(
+                candidate.receipt(index) == Some(payment.public.digest()?),
+                "payment receipt mismatch"
+            );
+            let context = header.execution_context();
+            let public = &payment.public;
+            ensure!(
+                public.chain_id == self.chain_id
+                    && public.genesis == self.genesis
+                    && public.anchor_height == context.parent_height
+                    && public.anchor_block_hash == context.parent_block_hash
+                    && public.anchor_state_root == context.parent_state_root
+                    && public.effect_contract == context.effect_contract,
+                "archived payment differs from certified parent"
+            );
+            let packet = payment.encode(packet_budget.max_transaction_bytes)?;
+            if let Some((reviewed, expected)) = review {
+                check_review(
+                    &previous,
+                    self.runtime.sha256_v1(&packet)?,
+                    reviewed,
+                    expected[offset],
+                )?;
+            } else {
+                selected = packet;
+            }
+            // Check each selected insert-only write at the same installed tip.
+            verify_persisted_payment(&self.nodes, self.tip.state_root, &payment)?;
         }
         // Replay this same bound candidate against the wallet's authenticated
         // parent, never a second archive lookup or a process-global cache.
@@ -242,15 +304,28 @@ impl InstalledNovRecipientState {
             },
         )?;
         candidate.verify_persisted_writes(&store, packet_budget)?;
-        // The selected transaction's insert-only writes must survive at the tip.
-        verify_persisted_payment(&self.nodes, self.tip.state_root, &payment)?;
-        Ok((header.point(), packet))
+        Ok((header.point(), selected))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{check_height, check_review, ParentPoint};
+
+    #[test]
+    fn payment_archive_batch_requires_exact_coverage() {
+        let hashes = [[1; 32], [2; 32]];
+        assert_eq!(super::selection(None, 2, Some(&hashes)).unwrap(), 0..2);
+        assert!(super::selection(None, 3, Some(&hashes)).is_err());
+        assert!(super::selection(None, 1, Some(&hashes)).is_err());
+        assert!(super::selection(None, 0, Some(&[])).is_err());
+        assert!(super::selection(None, 2, None).is_err());
+        assert!(super::selection(Some(2), 2, None).is_err());
+        assert_eq!(
+            super::selection(Some(1), 2, Some(&hashes[..1])).unwrap(),
+            1..2
+        );
+    }
 
     #[test]
     fn archived_payment_requires_the_exact_review_and_parent() {
