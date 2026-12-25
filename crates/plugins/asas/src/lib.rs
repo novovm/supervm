@@ -28,6 +28,8 @@ pub struct Config {
     pub network_peers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uca_authority: Option<UcaAuthorityConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uca_number: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,10 @@ pub struct UcaAuthorityConfigV1 {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "ASAS plugin configuration version");
+        ensure!(
+            self.owner_uca_number.is_none() || self.uca_authority.is_some(),
+            "an ASAS owner number requires certified UCA authority"
+        );
         if let Some(authority) = &self.uca_authority {
             ensure!(
                 authority.executable.is_absolute() && authority.config.is_absolute(),
@@ -343,6 +349,7 @@ mod tests {
             shutdown_ms: 5000,
             network_peers: BTreeMap::new(),
             uca_authority: None,
+            owner_uca_number: None,
         }
     }
     #[test]

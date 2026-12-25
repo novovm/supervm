@@ -45,6 +45,7 @@ fn main() -> Result<()> {
         shutdown_ms: 5000,
         network_peers: Default::default(),
         uca_authority: None,
+        owner_uca_number: None,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -1060,10 +1060,15 @@ impl Owner {
             );
             let route =
                 novovm_relay::asas_route::RouteDriverV1::start(&plugin, self.key.clone()).await?;
-            Ok::<_, anyhow::Error>((route, plugin.network_peers, plugin.uca_authority))
+            Ok::<_, anyhow::Error>((
+                route,
+                plugin.network_peers,
+                plugin.uca_authority,
+                plugin.owner_uca_number,
+            ))
         }
         .await;
-        let ((mut driver, route), allowed, authority) = match start {
+        let ((mut driver, route), allowed, authority, owner_uca_number) = match start {
             Ok(value) => value,
             Err(_) => {
                 // An ASAS failure must not stop unrelated mailbox services.
@@ -1131,7 +1136,7 @@ impl Owner {
             remote.then_some(route),
             Some(driver.listener_address()),
             resume,
-            driver.observation_authority(),
+            (driver.observation_authority(), owner_uca_number),
             Some(driver.binding()),
         );
         tokio::pin!(run);
@@ -1259,7 +1264,7 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None, None, None, None)
+        self.run_inner_with_application(stop, None, None, None, (None, None), None)
             .await
     }
 
@@ -1269,7 +1274,10 @@ impl Owner {
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
         port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
         resume: Option<tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>>,
-        observer_authority: Option<novovm_relay::asas_route::ObservationAuthority>,
+        (observer_authority, owner_uca_number): (
+            Option<novovm_relay::asas_route::ObservationAuthority>,
+            Option<String>,
+        ),
         binding: Option<novovm_network::novorudp::stun::Mapping>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
@@ -1427,9 +1435,35 @@ impl Owner {
             None
         };
         let native = if let Some(approved) = &discovery {
-            let mut listener = native
-                .context("ASAS discovery requires its existing native application listener")?
-                .with_application_discovery(approved.clone())?;
+            let owner_address = if let (Some(number), Some((pins, verify))) =
+                (owner_uca_number.as_deref(), observer_authority.as_ref())
+            {
+                use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+                let authorized = async {
+                    ensure!(*pins == approved.pins(), "ASAS owner chain domain mismatch");
+                    let address = ProofPositionV2::identity(parse_identity_number(number)?);
+                    verify(address, key.public_key().to_vec()).await?;
+                    Ok::<_, anyhow::Error>(address)
+                }
+                .await;
+                match authorized {
+                    Ok(address) => Some(address),
+                    Err(_) => {
+                        eprintln!("ASAS UCA directory position not yet verified");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let listener = native
+                .context("ASAS discovery requires its existing native application listener")?;
+            let mut listener = match owner_address {
+                Some(address) => {
+                    listener.with_uca_application_discovery(approved.clone(), address)?
+                }
+                None => listener.with_application_discovery(approved.clone())?,
+            };
             if let Some((pins, authority)) = observer_authority {
                 if pins == approved.pins() {
                     listener = listener.with_observation_authority_v2(authority);
