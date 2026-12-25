@@ -49,6 +49,11 @@ x25519-dalek = { version = "=3.0.0", default-features = false }
 tempfile = "3"
 novovm-relay = { path = "../../../../crates/novovm-relay", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+novovm-relay = { path = "../../../../crates/novovm-relay" }
+tempfile = "3"
+libc = "0.2"
+
 [dev-dependencies]
 novovm-wallet-cold = { path = "../wallet-cold" }
 

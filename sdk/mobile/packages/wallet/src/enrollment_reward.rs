@@ -506,7 +506,16 @@ impl EnrollmentRewardRequest<'_> {
     }
 }
 
-#[cfg(all(windows, feature = "native-client", feature = "sha2"))]
+#[cfg(all(target_os = "linux", feature = "native-client", feature = "sha2"))]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "native-client", feature = "sha2"))]
+pub use linux::{open_owner_file, reopen_linux_enrollment};
+
+#[cfg(all(
+    any(windows, target_os = "linux"),
+    feature = "native-client",
+    feature = "sha2"
+))]
 pub mod installed;
 
 /// Issue both fixed genesis shares locally. Only public evidence leaves the wallet.

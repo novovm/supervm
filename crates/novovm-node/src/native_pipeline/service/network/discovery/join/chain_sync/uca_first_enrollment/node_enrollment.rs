@@ -118,6 +118,78 @@ impl InstalledUcaAuthority {
         )
     }
 
+    /// Reopen a node's original, reward-funded request without signing again.
+    /// Check provenance at its signed height, even after registration or expiry.
+    /// Fresh admission still requires the current certified state and window.
+    pub fn verify_native_node_enrollment(
+        &self,
+        custody: NativeNodeEnrollmentCustody<'_>,
+        treasury: [u8; 32],
+        valid_from: u64,
+        raw: &[u8],
+    ) -> Result<()> {
+        let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+        let (first, binding) = signed.check_shape()?;
+        let (chain, genesis) = self.domain;
+        let registration = &first.intent.registration;
+        ensure!(
+            signed.sponsor.is_none()
+                && signed.founder_asset_account.is_none()
+                && signed.treasury_account == AccountId::Bytes32(treasury)
+                && (binding.chain_id, binding.genesis) == self.domain
+                && valid_from > 1
+                && registration.valid_from_height == valid_from
+                && valid_from.checked_add(UCA_REGISTRATION_MAX_WINDOW)
+                    == Some(registration.valid_until_height)
+                && first.intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY
+                && first.intent.device_scope
+                    == ApplicationGrantSelectorV1::novonet_self_device(
+                        chain,
+                        genesis,
+                        registration.identity.clone(),
+                        &first.device_public_key,
+                    ),
+            "different node enrollment scope"
+        );
+        let pins = self
+            .profile
+            .verification
+            .as_ref()
+            .context("missing validator pins")?;
+        ensure!(
+            pins.validators
+                .iter()
+                .any(|v| v.transport_public_key == first.device_public_key)
+                && first.root_public_key != first.device_public_key
+                && first.root_public_key != signed.receiving_public_key
+                && first.device_public_key != signed.receiving_public_key,
+            "unexpected validator device or reused node key"
+        );
+        for (path, purpose, public) in [
+            (
+                custody.identity,
+                PurposeV1::Identity,
+                &first.root_public_key,
+            ),
+            (
+                custody.device,
+                PurposeV1::Transport,
+                &first.device_public_key,
+            ),
+            (
+                custody.receiving,
+                PurposeV1::AssetManagement,
+                &signed.receiving_public_key,
+            ),
+        ] {
+            ensure!(
+                &read_mldsa_material(path, purpose, chain)?.public_key == public,
+                "node key differs from signed enrollment"
+            );
+        }
+        paid_enrollment::PaidEnrollment::verify_for_export(&self.facade, raw, binding, valid_from)
+    }
+
     /// Assemble only the reward-funded application approved inside AppContainer.
     pub fn complete_isolated_enrollment(
         &self,

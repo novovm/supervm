@@ -1,10 +1,14 @@
-//! Windows desktop wallet worker. Stdin contains only public review data.
-#[cfg(not(windows))]
+//! Windows desktop or native node enrollment. No private key bytes on stdin.
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "novovm-enrollment/node.rs"]
+mod node;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
     std::process::exit(1)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     let result = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
@@ -58,38 +62,48 @@ fn main() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+use novovm_node::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView;
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    action: String,
+    profile: std::path::PathBuf,
+    pin: String,
+    directory: std::path::PathBuf,
+    public: Vec<u8>,
+    height: u64,
+    treasury: GenesisView,
+    signature: Option<Vec<u8>>,
+    digest: Option<[u8; 32]>,
+    activation: Option<String>,
+    node_enrollment: Option<node::NodeEnrollment>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn run() -> anyhow::Result<serde_json::Value> {
     use anyhow::{ensure, Context};
-    use novovm_node::native_pipeline::{
-        business::nov_privacy::note_state::private_allocations::view_authority::GenesisView,
-        service::network::InstalledUcaAuthority,
-    };
+    use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
     use novovm_protocol::{native_economics::SignedEconomicEnrollmentV1, native_query::AccountId};
     use novovm_wallet::{
         enrollment_reward::installed::*, NovViewingKeyClaimV2, SignedNovViewingKey,
     };
     use serde_json::json;
-    use std::{fs::OpenOptions, io::Read, path::PathBuf};
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        action: String,
-        profile: PathBuf,
-        pin: String,
-        directory: PathBuf,
-        public: Vec<u8>,
-        height: u64,
-        treasury: GenesisView,
-        signature: Option<Vec<u8>>,
-        digest: Option<[u8; 32]>,
-        activation: Option<String>,
-    }
+    use std::io::Read;
     let mut bytes = Vec::new();
     std::io::stdin().take(131073).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 131072, "oversized input");
     let input: Input = serde_json::from_slice(&bytes)?;
+    #[cfg(target_os = "linux")]
+    ensure!(
+        novovm_protocol::nov_network::ISOLATED_V4 && input.node_enrollment.is_some(),
+        "isolated V4 node enrollment required"
+    );
+    if input.node_enrollment.is_some() {
+        node::check_action(&input)?;
+    }
+    #[cfg(windows)]
     let activation = input
         .activation
         .as_deref()
@@ -101,30 +115,17 @@ fn run() -> anyhow::Result<serde_json::Value> {
         dir.is_absolute() && dir.is_dir() && input.public.len() == 1952,
         "invalid enrollment scope"
     );
-    use std::os::windows::fs::MetadataExt;
-    for path in dir.ancestors() {
-        ensure!(
-            path.symlink_metadata()?.file_attributes() & 0x400 == 0,
-            "invalid directory"
-        );
-    }
-    let lock = dir.join("enrollment.worker");
-    if lock.try_exists()? {
-        ensure!(
-            lock.symlink_metadata()?.is_file()
-                && lock.symlink_metadata()?.file_attributes() & 0x400 == 0,
-            "invalid worker lock"
-        );
-    }
-    let guard = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)?;
-    guard.try_lock()?;
-    let device = dir.join("enrollment.device");
-    let receiving = dir.join("enrollment.receiving");
+    let _guard = node::worker_lock(&input)?;
+    let (device, receiving) = match &input.node_enrollment {
+        Some(node) => (
+            node.device_key_file.clone(),
+            node.receiving_key_file.clone(),
+        ),
+        None => (
+            dir.join("enrollment.device"),
+            dir.join("enrollment.receiving"),
+        ),
+    };
     let identity_retained = dir.join("enrollment.identity").try_exists()?;
     let retained = dir.join("enrollment.review").try_exists()?;
     let sent = dir.join("enrollment.delivery").try_exists()?;
@@ -167,7 +168,8 @@ fn run() -> anyhow::Result<serde_json::Value> {
             "invalid reward digest scope"
         );
     }
-    let vault = input.treasury;
+    let vault = &input.treasury;
+    #[cfg(windows)]
     if input.action == "keys" {
         ensure!(
             !identity_retained && !retained && input.signature.is_none() && input.digest.is_none(),
@@ -177,40 +179,50 @@ fn run() -> anyhow::Result<serde_json::Value> {
         let (device, receiving) = authority.enrollment_public_keys(&device, &receiving, true)?;
         return Ok(json!({"device":device,"receiving":receiving,"treasury":vault.account}));
     }
-    let mut identity_only = identity_retained;
-    let raw = if identity_retained {
-        ensure!(
-            input.signature.is_none(),
-            "identity request already retained"
-        );
-        retained_identity(dir)?
-    } else if !retained {
-        ensure!(
-            input.action == "prove" && input.digest.is_none(),
-            "missing reviewed packet"
-        );
-        let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
-        identity_only =
-            authority.supports_deferred_enrollment_at_latest_finalized(activation.as_ref())?;
-        let completed = authority.complete_isolated_enrollment(
-            &input.public,
-            input
-                .signature
-                .as_deref()
-                .context("missing isolated approval")?,
-            &device,
-            &receiving,
-            vault.account,
-            input.height,
-        )?;
-        let signed = zeroize::Zeroizing::new(completed.signed.context("unsigned enrollment")?);
-        if identity_only {
-            signed
-        } else {
-            retain_reviewed(dir, Some(&signed))?
+    let (raw, identity_only) = match &input.node_enrollment {
+        Some(node) => {
+            ensure!(!identity_retained, "separate identity already retained");
+            (node.reviewed(&input, retained)?, false)
         }
-    } else {
-        retain_reviewed(dir, None)?
+        #[cfg(target_os = "linux")]
+        None => anyhow::bail!("node enrollment required"),
+        #[cfg(windows)]
+        None if identity_retained => {
+            ensure!(
+                input.signature.is_none(),
+                "identity request already retained"
+            );
+            (retained_identity(dir)?, true)
+        }
+        #[cfg(windows)]
+        None if !retained => {
+            ensure!(
+                input.action == "prove" && input.digest.is_none(),
+                "missing reviewed packet"
+            );
+            let authority = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+            let identity_only =
+                authority.supports_deferred_enrollment_at_latest_finalized(activation.as_ref())?;
+            let completed = authority.complete_isolated_enrollment(
+                &input.public,
+                input
+                    .signature
+                    .as_deref()
+                    .context("missing isolated approval")?,
+                &device,
+                &receiving,
+                vault.account,
+                input.height,
+            )?;
+            let signed = zeroize::Zeroizing::new(completed.signed.context("unsigned enrollment")?);
+            if identity_only {
+                (signed, true)
+            } else {
+                (retain_reviewed(dir, Some(&signed))?, false)
+            }
+        }
+        #[cfg(windows)]
+        None => (retain_reviewed(dir, None)?, false),
     };
     let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
     let (first, binding) = signed.check_shape()?;
@@ -228,6 +240,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
         reviewed_request: &raw,
         view: &view,
     };
+    #[cfg(windows)]
     if reward_action.is_some() {
         // A delivery marker alone cannot authorize settlement. Bind the original
         // request to its certified position before entering the reward-only path.
@@ -291,11 +304,8 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 );
             }
             let account = binding.receiving_account()?;
-            let mut state = InstalledNovRecipientState::open(
-                &input.profile,
-                &input.pin,
-                &PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing user state")?),
-            )?;
+            let mut state =
+                InstalledNovRecipientState::open(&input.profile, &input.pin, &node::state_base()?)?;
             let verifier = state.viewing_credential_runtime()?;
             let at = state.read_account(&account)?;
             let local = ExistingAccountView {
@@ -370,15 +380,15 @@ fn run() -> anyhow::Result<serde_json::Value> {
             Ok(json!({"digest":digest,"delivery":sent}))
         }
         "certify" => {
+            #[cfg(target_os = "linux")]
+            use novovm_wallet::enrollment_reward::reopen_linux_enrollment as reopen;
+            #[cfg(windows)]
+            use novovm_wallet::enrollment_reward::reopen_windows_enrollment as reopen;
             use sha2::{Digest, Sha256};
             let packet = if identity_only {
                 raw
             } else {
-                novovm_wallet::enrollment_reward::reopen_windows_enrollment(
-                    &dir.join("enrollment.sealed"),
-                    &raw,
-                    &view,
-                )?
+                reopen(&dir.join("enrollment.sealed"), &raw, &view)?
             };
             ensure!(
                 Some(<[u8; 32]>::from(Sha256::digest(&*packet))) == input.digest,
@@ -402,6 +412,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 "chain":binding.chain_id,"genesis":binding.genesis}),
             )
         }
+        #[cfg(windows)]
         "resume-rejected" => owner.resume_rejected(input.digest.context("missing packet digest")?),
         "check" | "submit" => owner.check_or_submit(
             input.digest.context("missing packet digest")?,

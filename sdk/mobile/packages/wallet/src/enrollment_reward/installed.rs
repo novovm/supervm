@@ -1,19 +1,35 @@
-//! Windows enrollment for a single app-owned, chain-scoped registration directory.
+//! Enrollment for a single app-owned, chain-scoped registration directory.
 //! The owner must reserve this directory and retain the original reviewed NUIR06.
 //! No key, credential or opening is serialized into the transport file.
-use super::{check_private_path, reopen_windows_enrollment, EnrollmentRewardRequest};
+#[cfg(target_os = "linux")]
+use super::linux::{
+    check_private_path, read_protected_packet, reopen_linux_enrollment as reopen_enrollment,
+    store_protected, write_marker,
+};
+use super::EnrollmentRewardRequest;
+#[cfg(windows)]
+use super::{
+    check_private_path, read_protected_packet, reopen_windows_enrollment as reopen_enrollment,
+    store_windows as store_protected,
+};
 use crate::NovNoteViewingKeyV1;
 use anyhow::{ensure, Context, Result};
+#[cfg(windows)]
 use novovm_exec::AoemExecFacade;
+#[cfg(windows)]
 pub use novovm_node::native_pipeline::consensus::business_activation::BusinessActivationConfig;
 use novovm_node::native_pipeline::service::network::{
     run_installed_uca_registration, submit_reviewed_registration, InstalledUcaAuthority,
 };
 use sha2::{Digest, Sha256};
-use std::{fs::OpenOptions, io::Write, path::Path};
+use std::path::Path;
+#[cfg(windows)]
+use std::{fs::OpenOptions, io::Write};
 
-/// The Windows viewing seed stays protected, including across proof retries.
+/// The viewing seed stays protected, including across proof retries.
 pub fn enrollment_view(directory: &Path, create: bool) -> Result<NovNoteViewingKeyV1> {
+    #[cfg(target_os = "linux")]
+    super::linux::require_isolated()?;
     let path = directory.join("enrollment.view");
     check_private_path(&path)?;
     let raw = if create && !path.try_exists()? {
@@ -30,9 +46,9 @@ pub fn enrollment_view(directory: &Path, create: bool) -> Result<NovNoteViewingK
         let mut record = zeroize::Zeroizing::new(Vec::with_capacity(40));
         record.extend_from_slice(b"NUVIEW01");
         record.extend_from_slice(view.protected_seed().as_ref());
-        super::store_windows(&path, &record)?
+        store_protected(&path, &record)?
     } else {
-        super::read_protected_packet(&path)?
+        read_protected_packet(&path)?
     };
     ensure!(
         raw.len() == 40 && raw.starts_with(b"NUVIEW01"),
@@ -57,14 +73,19 @@ pub fn retain_reviewed(
     let path = directory.join("enrollment.review");
     if let Some(raw) = request {
         novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(raw)?;
-        let stored = super::store_windows(&path, raw)?;
+        #[cfg(target_os = "linux")]
+        identity_request(raw)?;
+        let stored = store_protected(&path, raw)?;
         ensure!(
             stored.as_slice() == raw,
             "different enrollment already retained"
         );
         Ok(stored)
     } else {
-        super::read_protected_packet(&path)
+        let stored = read_protected_packet(&path)?;
+        #[cfg(target_os = "linux")]
+        identity_request(&stored)?;
+        Ok(stored)
     }
 }
 
@@ -85,12 +106,13 @@ fn identity_request(raw: &[u8]) -> Result<()> {
 }
 
 /// Read the original reviewed identity, never an outer reward envelope.
+#[cfg(windows)]
 pub fn retained_identity(directory: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     ensure!(
         !directory.join("enrollment.review").try_exists()?,
         "mixed enrollment records"
     );
-    let raw = super::read_protected_packet(&directory.join("enrollment.identity"))?;
+    let raw = read_protected_packet(&directory.join("enrollment.identity"))?;
     identity_request(&raw)?;
     Ok(raw)
 }
@@ -103,6 +125,7 @@ pub struct InstalledEnrollment<'a> {
     pub view: &'a NovNoteViewingKeyV1,
 }
 
+#[cfg(windows)]
 impl InstalledEnrollment<'_> {
     fn require_deferred(&self, activation: Option<&BusinessActivationConfig>) -> Result<()> {
         let view = enrollment_view(self.directory, false)?;
@@ -138,7 +161,7 @@ impl InstalledEnrollment<'_> {
             check_private_path(&path)?;
             ensure!(!path.try_exists()?, "existing enrollment journal");
         }
-        let raw = super::store_windows(
+        let raw = store_protected(
             &self.directory.join("enrollment.identity"),
             self.reviewed_request,
         )?;
@@ -205,8 +228,23 @@ impl InstalledEnrollment<'_> {
             marker,
         )
     }
+}
 
-    /// Windows app host entry. The treasury certificate is public. Its key
+impl InstalledEnrollment<'_> {
+    fn ordinary_authority(&self) -> Result<InstalledUcaAuthority> {
+        let authority = InstalledUcaAuthority::open(self.profile, self.profile_sha256)?;
+        #[cfg(target_os = "linux")]
+        ensure!(
+            !authority.supports_deferred_enrollment_at_latest_finalized(None)?
+                && authority
+                    .first_enrollment_origin(self.reviewed_request)?
+                    .is_none(),
+            "ordinary enrollment requires an unassigned request before deferred enrollment"
+        );
+        Ok(authority)
+    }
+
+    /// The treasury certificate is public. Its key
     /// and epoch are checked against the same parent as the enrollment.
     pub fn prepare_reviewed(
         &self,
@@ -216,7 +254,7 @@ impl InstalledEnrollment<'_> {
     ) -> Result<[u8; 32]> {
         use crate::{ExpectedNovRecipientAuthority, NovViewingKeyClaimV2, SignedNovViewingKey};
         use novovm_protocol::native_economics::SignedEconomicEnrollmentV1;
-        let _guard = self.reserve()?;
+        let _guard = self.reserve_for_proof()?;
         let path = self.directory.join("enrollment.sealed");
         check_private_path(&path)?;
         let marker = self.directory.join("enrollment.delivery");
@@ -243,49 +281,49 @@ impl InstalledEnrollment<'_> {
                 &account,
             )?,
         };
-        InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
-            .with_reviewed_enrollment_reward(
-                device,
-                receiving,
-                self.reviewed_request,
-                &claim,
-                |owner, context, economic_pin, signature, epoch, controller| {
-                    let user = ExpectedNovRecipientAuthority {
-                        chain_id: context.chain,
-                        genesis: &context.genesis,
-                        account: &account,
-                        active: true,
-                        authorization_epoch: 1,
-                        management_key_ref: binding.receiving_key_ref,
-                    };
-                    let treasury = ExpectedNovRecipientAuthority {
-                        chain_id: context.chain,
-                        genesis: &context.genesis,
-                        account: &context.treasury,
-                        active: true,
-                        authorization_epoch: epoch,
-                        management_key_ref: controller,
-                    };
-                    EnrollmentRewardRequest {
-                        request: self.reviewed_request,
-                        context,
-                        economic_pin,
-                        authorities: [&user, &treasury],
-                        recipients: [
-                            SignedNovViewingKey {
-                                claim: &claim,
-                                controller_public_key: &signed.receiving_public_key,
-                                signature,
-                            },
-                            vault,
-                        ],
-                    }
-                    .prove_and_store_windows(owner, self.view, &path)?;
-                    Ok(())
-                },
-            )?;
+        self.ordinary_authority()?.with_reviewed_enrollment_reward(
+            device,
+            receiving,
+            self.reviewed_request,
+            &claim,
+            |owner, context, economic_pin, signature, epoch, controller| {
+                let user = ExpectedNovRecipientAuthority {
+                    chain_id: context.chain,
+                    genesis: &context.genesis,
+                    account: &account,
+                    active: true,
+                    authorization_epoch: 1,
+                    management_key_ref: binding.receiving_key_ref,
+                };
+                let treasury = ExpectedNovRecipientAuthority {
+                    chain_id: context.chain,
+                    genesis: &context.genesis,
+                    account: &context.treasury,
+                    active: true,
+                    authorization_epoch: epoch,
+                    management_key_ref: controller,
+                };
+                EnrollmentRewardRequest {
+                    request: self.reviewed_request,
+                    context,
+                    economic_pin,
+                    authorities: [&user, &treasury],
+                    recipients: [
+                        SignedNovViewingKey {
+                            claim: &claim,
+                            controller_public_key: &signed.receiving_public_key,
+                            signature,
+                        },
+                        vault,
+                    ],
+                }
+                .prove_and_store(owner, self.view, |raw| store_protected(&path, raw))?;
+                Ok(())
+            },
+        )?;
         self.recheck(&path, &marker)
     }
+    #[cfg(windows)]
     fn reserve(&self) -> Result<std::fs::File> {
         let name = self.directory.join("enrollment.lock");
         check_private_path(&name)?;
@@ -299,8 +337,34 @@ impl InstalledEnrollment<'_> {
         Ok(guard)
     }
 
+    #[cfg(target_os = "linux")]
+    fn reserve(&self) -> Result<std::fs::File> {
+        self.reserve_linux(false)
+    }
+
+    fn reserve_for_proof(&self) -> Result<std::fs::File> {
+        #[cfg(windows)]
+        return self.reserve();
+        #[cfg(target_os = "linux")]
+        self.reserve_linux(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve_linux(&self, create: bool) -> Result<std::fs::File> {
+        super::linux::require_isolated()?;
+        let guard = super::linux::open_owner_file(&self.directory.join("enrollment.lock"), create)?;
+        guard.try_lock().context("enrollment already in progress")?;
+        ensure!(
+            retain_reviewed(self.directory, None)?.as_slice() == self.reviewed_request
+                && enrollment_view(self.directory, false)?.public_key() == self.view.public_key(),
+            "different local enrollment review or view"
+        );
+        Ok(guard)
+    }
+
     /// Construct the proof only when no protected packet or delivery marker exists.
     /// Reopening a retained packet must not invoke the prover, even after a crash.
+    #[cfg(windows)]
     pub fn prepare(
         &self,
         owner: &AoemExecFacade,
@@ -333,7 +397,7 @@ impl InstalledEnrollment<'_> {
         let marker = self.directory.join("enrollment.delivery");
         check_private_path(&path)?;
         check_private_path(&marker)?;
-        let raw = reopen_windows_enrollment(&path, self.reviewed_request, self.view)?;
+        let raw = reopen_enrollment(&path, self.reviewed_request, self.view)?;
         check_delivery(&marker, Sha256::digest(&*raw).into())?;
         Ok(raw)
     }
@@ -350,7 +414,7 @@ impl InstalledEnrollment<'_> {
     }
 
     fn recheck(&self, path: &Path, marker: &Path) -> Result<[u8; 32]> {
-        let raw = reopen_windows_enrollment(path, self.reviewed_request, self.view)?;
+        let raw = reopen_enrollment(path, self.reviewed_request, self.view)?;
         let digest: [u8; 32] = Sha256::digest(&*raw).into();
         if marker.try_exists()? {
             check_delivery(marker, digest)?;
@@ -373,6 +437,7 @@ impl InstalledEnrollment<'_> {
 
     /// Explicit continuation after a validator rejection. Only the original
     /// packet is eligible and a second durable fence precedes any write.
+    #[cfg(windows)]
     pub fn resume_rejected(&self, reviewed_digest: [u8; 32]) -> Result<serde_json::Value> {
         self.exchange(reviewed_digest, true, true)
     }
@@ -386,7 +451,7 @@ impl InstalledEnrollment<'_> {
         let _guard = self.reserve()?;
         let marker = self.directory.join("enrollment.delivery");
         check_private_path(&marker)?;
-        let raw = reopen_windows_enrollment(
+        let raw = reopen_enrollment(
             &self.directory.join("enrollment.sealed"),
             self.reviewed_request,
             self.view,
@@ -422,12 +487,13 @@ impl InstalledEnrollment<'_> {
         let dispatch = submit && (!sent || resume);
         let target = if resume { continued } else { marker.clone() };
         if dispatch {
-            InstalledUcaAuthority::open(self.profile, self.profile_sha256)?
+            self.ordinary_authority()?
                 .verify_enrollment_reward_envelope(self.reviewed_request, &raw)?;
         }
         let observed = self.exchange_raw(&raw, reviewed_digest, dispatch, sent, target, marker)?;
         // Only an authenticated status for a previously fenced request
         // can establish a rejection. Never infer it from NotRecent or I/O.
+        #[cfg(windows)]
         if sent
             && !retried
             && !prior_rejection
@@ -436,12 +502,7 @@ impl InstalledEnrollment<'_> {
                 .and_then(|v| v.as_str())
                 == Some("RetryVerification")
         {
-            let mut journal = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(rejected)?;
-            journal.write_all(&reviewed_digest)?;
-            journal.sync_all()?;
+            write_marker(&rejected, &reviewed_digest)?;
         }
         Ok(observed)
     }
@@ -456,14 +517,20 @@ impl InstalledEnrollment<'_> {
     ) -> Result<serde_json::Value> {
         // Keep a read-only handle denying writes/deletion for both route lookup
         // and submission. The SDK operator reopens this file for each read.
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut stage = tempfile::Builder::new()
-            .prefix(".nuir-")
-            .tempfile_in(self.directory)?;
-        stage.write_all(raw)?;
-        stage.flush()?;
-        let file = stage.into_temp_path();
-        let held = OpenOptions::new().read(true).share_mode(1).open(&file)?;
+        #[cfg(windows)]
+        let (file, held) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut stage = tempfile::Builder::new()
+                .prefix(".nuir-")
+                .tempfile_in(self.directory)?;
+            stage.write_all(raw)?;
+            stage.flush()?;
+            let file = stage.into_temp_path();
+            let held = OpenOptions::new().read(true).share_mode(1).open(&file)?;
+            (file, held)
+        };
+        #[cfg(target_os = "linux")]
+        let (file, held) = super::linux::transport(raw)?;
         ensure!(
             std::fs::metadata(&file)?.len() == raw.len() as u64,
             "enrollment transport size changed"
@@ -483,22 +550,14 @@ impl InstalledEnrollment<'_> {
             <[u8; 32]>::from(actual.finalize()) == reviewed_digest,
             "enrollment transport changed"
         );
-        let commit = move || -> Result<()> {
-            let mut journal = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            journal.write_all(&reviewed_digest)?;
-            journal.sync_all()?;
-            Ok(())
-        };
+        let commit = move || write_marker(&target, &reviewed_digest);
         let observed = if dispatch {
             submit_reviewed_registration(self.profile, self.profile_sha256, &file, commit)
         } else {
             run_installed_uca_registration(self.profile, self.profile_sha256, &file, false)
         }
         .context("registration route")?;
-        if !sent && !fence.try_exists()? {
+        if (cfg!(windows) || dispatch) && !sent && !fence.try_exists()? {
             let status = observed
                 .pointer("/result/answer/UcaRegistration")
                 .context("missing registration status")?;
@@ -507,21 +566,27 @@ impl InstalledEnrollment<'_> {
                 Some("Received" | "Verified" | "IdentityAlreadyRegistered")
             ) || status.get("Finalized").is_some()
             {
-                let mut journal = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(fence)?;
-                journal.write_all(&reviewed_digest)?;
-                journal.sync_all()?;
+                write_marker(&fence, &reviewed_digest)?;
             }
         }
         Ok(observed)
     }
 }
 
+#[cfg(windows)]
+fn write_marker(path: &Path, digest: &[u8; 32]) -> Result<()> {
+    let mut journal = OpenOptions::new().write(true).create_new(true).open(path)?;
+    journal.write_all(digest)?;
+    journal.sync_all()?;
+    Ok(())
+}
+
 fn check_delivery(path: &Path, digest: [u8; 32]) -> Result<()> {
     use std::io::Read;
+    #[cfg(windows)]
     let mut file = std::fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    let mut file = super::linux::open_owner_file(path, false)?;
     let mut saved = [0u8; 32];
     file.read_exact(&mut saved)?;
     ensure!(
@@ -534,12 +599,17 @@ fn check_delivery(path: &Path, digest: [u8; 32]) -> Result<()> {
 #[test]
 fn delivery_marker_requires_exact_full_packet_digest() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
     let marker = dir.path().join("enrollment.delivery");
     // File-format regression only, no wallet or transaction is created.
     let data = b"delivery marker format";
     let digest = Sha256::digest(data).into();
     assert!(check_delivery(&marker, digest).is_err());
-    std::fs::write(&marker, digest)?;
+    write_marker(&marker, &digest)?;
     check_delivery(&marker, digest)?;
     assert!(check_delivery(&marker, Sha256::digest(&data[1..]).into()).is_err());
     std::fs::write(&marker, &digest[..31])?;
