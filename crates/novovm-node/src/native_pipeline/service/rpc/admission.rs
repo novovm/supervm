@@ -1286,8 +1286,18 @@ impl RpcLifecycle {
         Ok(None)
     }
 
+    pub(super) fn refreshing_device_authority(&self) -> bool {
+        self.node
+            .v14_device_authority
+            .as_ref()
+            .is_some_and(|authority| authority.refreshing())
+    }
+
     fn prepare_gossip_admission(&mut self) -> Result<Option<Work>> {
-        if self.projection_error.is_some() {
+        // A new finalized head invalidates the previous device read. Keep the
+        // source in its bounded owner until this read resolves. An actual
+        // revocation still goes through bootstrap_intake, never a stale grant.
+        if self.projection_error.is_some() || self.refreshing_device_authority() {
             return Ok(None);
         }
         if self.incoming.is_none() {
@@ -1948,9 +1958,12 @@ impl RpcLifecycle {
     }
 
     fn return_uca_source(&mut self, work: UcaWork) -> Result<()> {
-        let Some(origin) = work.origin.filter(|_| self.incoming.is_none()) else {
-            // Test-only partial-source fixtures retain their original active
-            // owner. Production legal UCA sources use the common whole limit.
+        let Some(origin) = work
+            .origin
+            .filter(|_| self.incoming.is_none() && !self.refreshing_device_authority())
+        else {
+            // A full queue would exchange a raw source into the handoff too.
+            // Retain the checked suffix here until an exchange is safe.
             self.admission.uca = Some(work);
             return Ok(());
         };

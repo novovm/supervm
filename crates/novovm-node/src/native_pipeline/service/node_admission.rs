@@ -138,6 +138,10 @@ pub(super) struct V14DeviceAuthority {
 }
 
 impl V14DeviceAuthority {
+    pub(super) fn refreshing(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn is_current(&self, head: ParentPoint) -> bool {
         self.active && self.head == head
     }
