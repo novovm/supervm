@@ -951,6 +951,14 @@ impl InstalledNovRecipientState {
         )
     }
 
+    /// Reuse the verifier library pinned by this same installed profile.
+    pub fn viewing_credential_runtime(&self) -> Result<novovm_exec::pq_signature::MldsaRuntime> {
+        use novovm_exec::pq_signature::AoemMldsaParameterSet;
+        Ok(self
+            .runtime
+            .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?)
+    }
+
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
