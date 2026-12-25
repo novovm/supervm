@@ -9,6 +9,24 @@ fn run() -> Result<()> {
         println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1,\"nativeDiscovery\":1,\"discoveryPark\":1}}");
         return Ok(());
     }
+    if args.len() == 5 && args[0] == "--prepare-transport" {
+        let key = std::path::Path::new(&args[1]);
+        let library = std::path::Path::new(&args[3]);
+        ensure!(
+            key.is_absolute() && library.is_absolute(),
+            "absolute custody and library required"
+        );
+        let chain = args[2].to_str().context("invalid chain")?.parse()?;
+        let pin = args[4].to_str().context("profile library digest")?;
+        let device = novovm_relay::transport_identity::provision_transport_identity(
+            key, chain, library, pin,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"device_public_key":device.public_key()})
+        );
+        return Ok(());
+    }
     ensure!(
         (args.len() == 4
             || args.len() == 5 && (args[4] == "--uca-scope" || args[4] == "--public-asas-device")
