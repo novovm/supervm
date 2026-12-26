@@ -216,6 +216,16 @@ impl ObserverConfig {
     }
 }
 
+// A fixed witness may only accept inbound sessions. After it restarts it
+// cannot initiate a replacement, while our old session still looks established.
+// Use the existing observation freshness boundary after polling for replies.
+// Missing sessions are already retried by renew_configured_handshakes.
+fn stale_fixed_witness(endpoint: &NativeEndpoint, configured: usize, now: Instant) -> bool {
+    (0..configured).any(|peer| {
+        endpoint.session_id(peer).is_some() && !endpoint.configured_observer_recent_v1(peer, now)
+    })
+}
+
 // The bootstrap owns both sockets. Store rotation and shutdown follow the Iroh owner.
 async fn run_observer(
     scope: &IrohScopeV1,
@@ -363,6 +373,7 @@ async fn run_observer(
             last_revision = revision;
             deadline = expires;
         }
+        let configured = peers.iter().filter(|(addr, _)| addr.is_some()).count();
         let mut endpoint = NativeEndpoint::bind_shared(
             socket.clone(),
             identity.clone(),
@@ -417,7 +428,13 @@ async fn run_observer(
                 if dynamic.is_some() && wall >= deadline && !fresh {
                     return Ok::<(), anyhow::Error>(());
                 }
-                let result = endpoint.poll(wall, Instant::now(), capacity)?;
+                let result = endpoint.poll(wall, now, capacity)?;
+                if dynamic.is_none() && stale_fixed_witness(&endpoint, configured, now) {
+                    // Re-enter grant verification and the normal admission
+                    // handoff on the same socket. Never renew an old mapping.
+                    eprintln!("native observer reauthenticating silent fixed witness");
+                    return Ok(());
+                }
                 connected.set(fresh);
                 let current = super::select_native_publication_address(
                     bound,
@@ -905,6 +922,93 @@ fn new_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_observer_recovers_after_inbound_only_witness_restarts() -> Result<()> {
+        use crate::native_pipeline::consensus::native::tests::separated_material;
+        use std::net::UdpSocket;
+
+        let (_, keys, _, _) = separated_material()?;
+        let local = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+        let remote = UdpSocket::bind("127.0.0.1:0")?;
+        let target = remote.local_addr()?;
+        let budget = NativeHandshakeBudget {
+            lifetime: Duration::from_secs(4),
+            retry: Duration::from_millis(40),
+        };
+        let start = Instant::now();
+        let wall = wall_ms()?;
+        let listener = || -> Result<NativeEndpoint> {
+            let mut b = NativeEndpoint::listen_clients(
+                remote.try_clone()?,
+                keys[1].clone(),
+                1,
+                vec![ENDPOINT_OBSERVATION_STREAM],
+                budget.clone(),
+            )?;
+            b.enable_client_reconnect_v1()?;
+            b.observe_configured_udp_v1()?;
+            Ok(b)
+        };
+        let observer = |prior: Option<NativeEndpoint>| -> Result<NativeEndpoint> {
+            let mut g = NativeEndpoint::bind_shared(
+                local.clone(),
+                keys[0].clone(),
+                vec![NativePeer {
+                    key: keys[1].public_key().to_vec(),
+                    address: target,
+                }],
+                budget.clone(),
+                wall,
+                start,
+            )?;
+            g.enable_configured_reconnect_v1()?;
+            g.allow_clients(
+                keys[0].clone(),
+                1,
+                vec![ENDPOINT_OBSERVATION_STREAM],
+                budget.clone(),
+            )?;
+            g.observe_configured_udp_v1()?;
+            if let Some(previous) = prior {
+                g.inherit_observer_admission_v1(previous)?;
+            } else {
+                g.set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, start)?;
+            }
+            Ok(g)
+        };
+        let connect = |g: &mut NativeEndpoint, b: &mut NativeEndpoint| -> Result<_> {
+            let begin = Instant::now();
+            while begin.elapsed() < budget.lifetime {
+                let now = Instant::now();
+                let stamp = wall + now.duration_since(start).as_millis() as u64;
+                g.poll(stamp, now, 8)?;
+                b.poll(stamp, now, 8)?;
+                if let Some(id) = g.session_id(0) {
+                    if b.session_id(0) == Some(id) {
+                        return Ok(id);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            anyhow::bail!("observer did not authenticate")
+        };
+        let mut g = observer(None)?;
+        let mut b = listener()?;
+        assert!(!stale_fixed_witness(&g, 1, start));
+        let original = connect(&mut g, &mut b)?;
+        assert!(!stale_fixed_witness(&g, 1, Instant::now()));
+        drop(b);
+        let mut b = listener()?;
+        let silent = Instant::now() + STORE_TTL;
+        assert!(stale_fixed_witness(&g, 1, silent));
+        assert!(!stale_fixed_witness(&g, 0, silent));
+        let mut replacement = observer(Some(g))?;
+        assert_eq!(replacement.local_addr()?, local.local_addr()?);
+        assert!(replacement.session_id(0).is_none());
+        assert_ne!(connect(&mut replacement, &mut b)?, original);
+        Ok(())
+    }
 
     #[test]
     fn observer_requires_two_distinct_granted_witnesses() -> Result<()> {
