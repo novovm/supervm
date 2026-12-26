@@ -129,7 +129,8 @@ pub use node_locator::{
     decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
     encode_node_locator_v1, encode_public_read_locator_v1, encode_uca_node_locator_v2,
     native_chain_query_address, native_chain_query_endpoint, native_locator_id_v1,
-    native_observation_endpoint, native_only_query_endpoint, public_read_locator_id_v1,
+    native_observation_endpoint, native_only_query_endpoint,
+    observation_address as native_observation_address, public_read_locator_id_v1,
     uca_node_locator_id_v2, MAX_UCA_QUERY_URI_BYTES, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
 };
 

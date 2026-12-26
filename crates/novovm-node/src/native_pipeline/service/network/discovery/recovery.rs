@@ -1,6 +1,6 @@
 use super::*;
 use novovm_network::{
-    discovery_control::native_chain_query_address,
+    discovery_control::{native_chain_query_address, native_observation_address},
     novorudp::endpoint::{NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1},
 };
 use std::collections::BTreeMap;
@@ -281,22 +281,56 @@ impl RecoveryDirectory {
         &self,
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     ) -> NativeRecoveryAuthorityV1 {
+        self.locator_authority(finality, false)
+    }
+
+    fn locator_authority(
+        &self,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        allow_observers: bool,
+    ) -> NativeRecoveryAuthorityV1 {
         let leases = self.leases.clone();
         Arc::new(move |key, wall| {
             let head = (*finality.borrow())?;
             let leases = leases.lock().ok()?;
             let known = leases.get(key)?;
-            (known.head == head
-                && wall < known.record.expires_at_ms
-                && known.provider.is_none_or(|(_, expiry)| wall < expiry))
-            .then_some(())?;
+            let mut expires_at_ms = known.record.expires_at_ms;
+            if let Some((_, expiry)) = known.provider {
+                if !allow_observers {
+                    return None;
+                }
+                expires_at_ms = expires_at_ms.min(expiry);
+            }
+            (known.head == head && wall < expires_at_ms).then_some(())?;
             Some(NativeRecoveryLocatorV1 {
                 address: known.address?,
                 sequence: known.record.sequence,
                 grant_revision: known.revision,
-                expires_at_ms: known.record.expires_at_ms,
+                expires_at_ms,
             })
         })
+    }
+
+    fn verified_address(
+        &self,
+        record: &PeerSignedRelayRecordV1,
+        provider: Option<(ProofPositionV2, u64)>,
+    ) -> Result<Option<SocketAddr>> {
+        // A signed OBSERVATION_SAMPLE referral may advertise a responder
+        // without a chain service. Never replace a configured business route
+        // with that responder, even when the same device serves both roles.
+        if provider.is_some()
+            && self.observers.is_some()
+            && !self
+                .targets
+                .iter()
+                .any(|(_, key)| key == &record.relay_public_key)
+        {
+            if let Some(address) = native_observation_address(record)? {
+                return Ok(Some(address));
+            }
+        }
+        native_chain_query_address(record)
     }
 
     fn accept(&self, key: Vec<u8>, mut proved: CheckedLocator) {
@@ -377,7 +411,7 @@ async fn check_records(
         if *finality.borrow() != Some(head) {
             continue;
         }
-        let Ok(address) = native_chain_query_address(&record) else {
+        let Ok(address) = directory.verified_address(&record, found.provider) else {
             continue;
         };
         directory.accept(
@@ -493,7 +527,8 @@ impl<'a> RecoveryPoll<'a> {
                 let result = match &selected {
                     Some(pair) => handle.install_observers_v1(
                         pair.keys.clone(),
-                        self.directory.authority(self.finality.clone()),
+                        self.directory
+                            .locator_authority(self.finality.clone(), true),
                     ),
                     None => handle.clear_observers_v1(),
                 };
@@ -589,6 +624,78 @@ impl<'a> RecoveryPoll<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_observer_referrals_can_probe_but_never_route_business() -> Result<()> {
+        use crate::native_pipeline::consensus::native::tests::separated_material;
+        use novovm_network::discovery_control::native_observation_endpoint;
+
+        let (_, keys, domain, _) = separated_material()?;
+        let pins = (domain.chain_id, domain.genesis, domain.protocol);
+        let head = (7, [2; 32]);
+        let (tip, finality) = tokio::sync::watch::channel(Some(head));
+        let mut directory = RecoveryDirectory::new(vec![]);
+        let mut business =
+            RecoveryDirectory::new(vec![("301200".parse()?, keys[0].public_key().to_vec())]);
+        for d in [&mut directory, &mut business] {
+            d.discover_observers(
+                "301500".parse()?,
+                NativePublication {
+                    bound: "0.0.0.0:43171".parse()?,
+                    observations: Default::default(),
+                },
+            );
+        }
+        let lookup = directory.authority(finality.clone());
+        let probe = directory.locator_authority(finality, true);
+        let select =
+            |wall| directory.select(Some(head), wall, Instant::now(), None, Duration::ZERO);
+        for (i, number, addr) in [
+            (0, "301200", "12.1.1.1:48001"),
+            (1, "301300", "12.1.1.2:48002"),
+        ] {
+            let uca = number.parse()?;
+            let address = addr.parse()?;
+            let key = keys[i].public_key();
+            let signed = sign_relay_record_v1(
+                &keys[i],
+                uca_node_locator_id_v2(pins, uca)?,
+                vec![native_observation_endpoint(address)?],
+                1000,
+                2000,
+                7,
+            )?;
+            let wire = encode_uca_node_locator_v2(&signed, pins, uca)?;
+            let record = decode_uca_node_locator_v2(&wire, key, pins, uca, 1001, &keys[1])?;
+            let provider = Some((uca, 1500));
+            assert!(native_chain_query_address(&record).is_err());
+            assert!(directory.verified_address(&record, None).is_err());
+            if i == 0 {
+                assert!(business.verified_address(&record, provider).is_err());
+            }
+            let verified = directory.verified_address(&record, provider)?;
+            assert_eq!(verified, Some(address));
+            directory.accept(
+                key.to_vec(),
+                CheckedLocator {
+                    provider,
+                    retry_after: None,
+                    head,
+                    record,
+                    revision: 1,
+                    address: verified,
+                },
+            );
+            assert!(lookup(key, 1001).is_none());
+            assert_eq!(probe(key, 1001).unwrap().expires_at_ms, 1500);
+            assert!(probe(key, 1500).is_none());
+            assert_eq!(select(1001).is_some(), i == 1);
+        }
+        assert!(select(1500).is_none());
+        tip.send_replace(Some((8, [3; 32])));
+        assert!(probe(keys[0].public_key(), 1001).is_none());
+        Ok(())
+    }
 
     #[test]
     fn tls_discovery_survives_reconnect_and_limits_peer_disclosure() -> Result<()> {

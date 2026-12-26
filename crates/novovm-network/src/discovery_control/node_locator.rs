@@ -147,7 +147,9 @@ pub fn native_observation_endpoint(address: SocketAddr) -> Result<RelayEndpointV
     })
 }
 
-pub(super) fn observation_address(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
+/// Extract only a canonical observer endpoint. The caller must authenticate the
+/// UCA locator and its device grant before using it for a UDP challenge.
+pub fn observation_address(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
     let [endpoint] = record.endpoints.as_slice() else {
         return Ok(None);
     };
