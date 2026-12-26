@@ -1530,6 +1530,24 @@ where
     final_control.check().and(result)
 }
 
+/// Exclusive queue consumer for a service that already owns a bounded set of
+/// sessions. A dequeued handshake occupies its connection permit immediately.
+pub struct IrohInboundListenerV1<'a> {
+    scope: &'a IrohScopeV1,
+    _consumer: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> IrohInboundListenerV1<'a> {
+    /// Only dequeue here. Poll setup inside the existing session set so a
+    /// peer that delays TLS or its first stream cannot stall other peers.
+    pub async fn accept_setup(
+        &mut self,
+    ) -> Result<impl Future<Output = Result<IrohStreamV1<'a>>> + 'a> {
+        let setup = self.scope.take_setup(None).await?;
+        Ok(async move { setup.await?.context("incoming TLS did not complete") })
+    }
+}
+
 impl IrohScopeV1 {
     /// Whether the retained carrier is configured without direct IP transports.
     pub fn is_relay_only(&self) -> bool {
@@ -1865,6 +1883,23 @@ impl IrohScopeV1 {
         self.accept_inner(None).await
     }
 
+    /// As with accept_inbound, a resulting stream still requires independent
+    /// application authentication. No other acceptor may share this queue.
+    pub fn inbound_listener(&self) -> Result<IrohInboundListenerV1<'_>> {
+        self.control.check()?;
+        ensure!(
+            self.reuse.is_none(),
+            "unbound inbound cannot retain connections"
+        );
+        Ok(IrohInboundListenerV1 {
+            scope: self,
+            _consumer: self
+                .accept_consumer
+                .try_lock()
+                .context("carrier accept already pending")?,
+        })
+    }
+
     async fn accept_inner(&self, expected: Option<[u8; 32]>) -> Result<IrohStreamV1<'_>> {
         self.control.check()?;
         let _consumer = self
@@ -1878,29 +1913,42 @@ impl IrohScopeV1 {
         // The same consumer guard covers both accept APIs and is released on
         // cancellation. Concurrent callers must not steal and reject peers.
         for _ in 0..8 {
-            self.control.check()?;
-            let incoming = self.endpoint.accept().await.context("endpoint closed")?;
-            let mut observation = InboundAttempt::new(&self.inbound_observer);
-            self.control.check().inspect_err(|_| {
-                observation.finish(IrohInboundOutcomeV1::OwnerRejected);
-            })?;
-            let admission = match self.connections.clone().try_acquire_owned() {
-                Ok(admission) => admission,
-                Err(error) => {
-                    observation.finish(IrohInboundOutcomeV1::CapacityRejected);
-                    incoming.refuse();
-                    return Err(error).context("carrier connection limit");
-                }
-            };
-            let connection = match tokio::time::timeout(TRANSPORT_IDLE_TIMEOUT, incoming).await {
+            if let Some(stream) = self.take_setup(expected).await?.await? {
+                return Ok(stream);
+            }
+        }
+        bail!("incoming peer budget exhausted")
+    }
+
+    async fn take_setup(
+        &self,
+        expected: Option<[u8; 32]>,
+    ) -> Result<impl Future<Output = Result<Option<IrohStreamV1<'_>>>> + '_> {
+        self.control.check()?;
+        let incoming = self.endpoint.accept().await.context("endpoint closed")?;
+        let mut observation = InboundAttempt::new(&self.inbound_observer);
+        self.control.check().inspect_err(|_| {
+            observation.finish(IrohInboundOutcomeV1::OwnerRejected);
+        })?;
+        let admission = match self.connections.clone().try_acquire_owned() {
+            Ok(admission) => admission,
+            Err(error) => {
+                observation.finish(IrohInboundOutcomeV1::CapacityRejected);
+                incoming.refuse();
+                return Err(error).context("carrier connection limit");
+            }
+        };
+        let tls = tokio::time::timeout(TRANSPORT_IDLE_TIMEOUT, incoming);
+        Ok(async move {
+            let connection = match tls.await {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(_)) => {
                     observation.finish(IrohInboundOutcomeV1::Failed);
-                    continue;
+                    return Ok(None);
                 }
                 Err(_) => {
                     observation.finish(IrohInboundOutcomeV1::Deadline);
-                    continue;
+                    return Ok(None);
                 }
             };
             let remote = *connection.remote_id().as_bytes();
@@ -1914,7 +1962,7 @@ impl IrohScopeV1 {
                     .as_ref()
                     .context("missing pending connection")?
                     .close(1u32.into(), b"unexpected endpoint");
-                continue;
+                return Ok(None);
             }
             observation.stream_started();
             let result = tokio::time::timeout(
@@ -1929,15 +1977,14 @@ impl IrohScopeV1 {
                     } else {
                         IrohInboundOutcomeV1::Failed
                     });
-                    return result;
+                    result.map(Some)
                 }
                 Err(error) => {
                     observation.finish(IrohInboundOutcomeV1::Deadline);
-                    return Err(error).context("incoming stream setup deadline");
+                    Err(error).context("incoming stream setup deadline")
                 }
             }
-        }
-        bail!("incoming peer budget exhausted")
+        })
     }
 
     async fn stream<'a>(
@@ -4753,6 +4800,62 @@ mod tests {
         server.unwrap();
         client.unwrap();
         extra.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_listener_allows_another_peer_while_first_stream_is_pending() {
+        let _permit = SERIAL.acquire().await.unwrap();
+        let (address_tx, address_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server = with_iroh_scope_v1(local_config(), control(), move |scope| {
+            Box::pin(async move {
+                let mut listener = scope.inbound_listener()?;
+                address_tx.send(scope.address()?).unwrap();
+                let stalled = listener.accept_setup().await?;
+                assert!(scope.accept_inbound().await.is_err());
+                let serve = async {
+                    let mut stream = listener.accept_setup().await?.await?;
+                    ensure!(stream.read_frame().await? == b"probe", "wrong probe");
+                    stream.write_frame(b"reply").await?;
+                    stream.finish().await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::select! {
+                    _ = stalled => bail!("first peer ended before the second finished"),
+                    result = serve => result?,
+                }
+                assert_eq!(
+                    scope.connections.available_permits(),
+                    IROH_MAX_CONNECTIONS_V1
+                );
+                drop(listener);
+                assert!(scope.accept_consumer.try_lock().is_ok());
+                Ok(())
+            })
+        });
+        let slow = with_iroh_scope_v1(local_config(), control(), move |scope| {
+            Box::pin(async move {
+                let addr = address_rx.await?;
+                let peer = scope.peer_address(&addr)?;
+                let conn = scope.endpoint.connect(peer, IROH_ALPN_V1).await?;
+                ready_tx.send(addr).unwrap();
+                conn.closed().await;
+                Ok(())
+            })
+        });
+        let fast = with_iroh_scope_v1(local_config(), control(), move |scope| {
+            Box::pin(async move {
+                let mut stream = scope.connect(&ready_rx.await?).await?;
+                stream.write_frame(b"probe").await?;
+                ensure!(stream.read_frame().await? == b"reply", "wrong reply");
+                stream.finish().await?;
+                Ok(())
+            })
+        });
+        let (result, first, second) = tokio::join!(server, slow, fast);
+        result.unwrap();
+        first.unwrap();
+        second.unwrap();
     }
 
     #[tokio::test]

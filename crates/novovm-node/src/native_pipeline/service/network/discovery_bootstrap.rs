@@ -765,10 +765,7 @@ async fn run(
         }
     };
     tokio::pin!(native);
-    // Once Incoming is consumed, dropping accept_inbound aborts TLS or the
-    // first stream. Keep the single consumer alive across unrelated wakes.
-    let accepting = scope.accept_inbound();
-    tokio::pin!(accepting);
+    let mut listener = scope.inbound_listener()?;
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
@@ -866,16 +863,19 @@ async fn run(
                 sessions.retain_mut(|session| session.as_mut().poll(cx).is_pending());
                 if before == sessions.len() { Poll::Pending } else { Poll::Ready(()) }
             }) => {}
-            incoming = &mut accepting, if sessions.len() < scope.connection_capacity() => {
-                accepting.set(scope.accept_inbound());
-                let Ok(stream) = incoming else {
+            incoming = listener.accept_setup(), if sessions.len() < scope.connection_capacity() => {
+                let Ok(setup) = incoming else {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 };
                 let identity = identity.clone();
-                let store = Arc::clone(&store);
+                let current_store = store_tx.subscribe();
                 let authority = authority.clone();
                 sessions.push(Box::pin(async move {
+                    // Keep setup in this session across timer/address wakes. A
+                    // store rotation may have occurred while TLS was pending.
+                    let Ok(stream) = setup.await else { return };
+                    let store = current_store.borrow().clone();
                     let mut stream: CarrierStreamV1<'_> = stream.into();
                     if matches!(
                         tokio::time::timeout(Duration::from_secs(3), stream.read_frame()).await,
