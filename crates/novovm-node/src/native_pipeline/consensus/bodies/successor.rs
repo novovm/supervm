@@ -285,10 +285,10 @@ impl CandidateBodies {
 
     /// The executed packet already bound each receipt ID to its signed command.
     /// Borrow its projection for selection without pinning the parent in Lookahead.
-    pub(crate) fn parent_application_ids(
+    pub(crate) fn parent_application_projection(
         &self,
         selection: &SuccessorSelection,
-    ) -> Result<std::collections::BTreeSet<Hash>> {
+    ) -> Result<&[crate::native_pipeline::persistence::packet::ApplicationReceiptProjection]> {
         let (id, basis) = selection.basis.context("missing local application basis")?;
         let body = self.bodies.get(&id).context("successor parent retired")?;
         let (Work::Ready(candidate) | Work::Registered(candidate)) = &body.work else {
@@ -308,13 +308,13 @@ impl CandidateBodies {
                     if raw_transactions.iter().any(|raw| raw.starts_with(b"NUAP"))),
                 "missing application receipt projection"
             );
-            return Ok(Default::default());
+            return Ok(&[]);
         };
         ensure!(
             rows.len() == packet.transaction_count(),
             "incomplete application receipts"
         );
-        Ok(rows.iter().map(|row| row.receipt.command_id).collect())
+        Ok(rows.as_slice())
     }
 
     pub(crate) fn successor_selection(

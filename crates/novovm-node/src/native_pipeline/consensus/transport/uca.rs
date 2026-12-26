@@ -111,7 +111,7 @@ pub(crate) fn uca_body_reference(
     })
 }
 
-fn reference_size(count: usize, limits: DecodeLimits) -> Result<usize> {
+pub(crate) fn reference_size(count: usize, limits: DecodeLimits) -> Result<usize> {
     limits.validate()?;
     ensure!(
         count > 0 && count <= limits.transactions,

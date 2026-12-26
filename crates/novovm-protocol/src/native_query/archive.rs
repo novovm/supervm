@@ -139,6 +139,33 @@ mod tests {
         let bytes = encode(response(Answer::FinalizedBody(chunk.clone()))).unwrap();
         assert!(decode_response(&bytes, &request).unwrap().is_some());
         assert!(encode(response(Answer::FinalizedHeader(chunk.clone()))).is_err());
+        assert!(encode(response(Answer::FinalizedApplicationReference(
+            chunk.clone()
+        )))
+        .is_err());
+        let order = Request {
+            query: Query::FinalizedApplicationReference(selector),
+            ..request.clone()
+        };
+        let order_response = |answer| {
+            Frame::Response(Response {
+                request: order.clone(),
+                answer,
+            })
+        };
+        let raw = encode(order_response(Answer::FinalizedApplicationReference(
+            chunk.clone(),
+        )))
+        .unwrap();
+        assert!(decode_response(&raw, &order).unwrap().is_some());
+        assert!(encode(order_response(Answer::FinalizedBody(chunk.clone()))).is_err());
+        assert!(encode(order_response(Answer::FinalizedApplicationReference(
+            ArchiveChunk {
+                digest: [4; 32],
+                ..chunk.clone()
+            }
+        )))
+        .is_err());
         assert!(encode(response(Answer::FinalizedBody(ArchiveChunk {
             digest: [4; 32],
             ..chunk

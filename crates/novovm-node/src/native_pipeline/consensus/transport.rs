@@ -30,6 +30,8 @@ pub use probe::NetworkProbe;
 mod apfl;
 pub use apfl::{apfl_body_id, apfl_early_body_id};
 mod uca;
+#[cfg(all(feature = "iroh-transport", feature = "consensus-qualification"))]
+pub(crate) use uca::reference_size;
 pub use uca::uca_body_id;
 pub(crate) use uca::{
     candidate_body_id, candidate_body_id_and_wire_len, candidate_request, native_v4,

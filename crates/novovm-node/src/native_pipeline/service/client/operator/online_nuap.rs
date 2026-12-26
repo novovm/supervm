@@ -20,6 +20,7 @@ struct LocalRows<'a> {
     paths: &'a [PathBuf],
     prefix_rows: Vec<Vec<u8>>,
     by_hash: HashMap<[u8; 32], usize>,
+    by_command: HashMap<[u8; 32], usize>,
     remaining: BTreeSet<usize>,
 }
 
@@ -29,6 +30,59 @@ impl LocalRows<'_> {
             return (bytes.len() <= limit).then(|| bytes.clone());
         }
         read_bounded(self.paths.get(index)?, limit).ok()
+    }
+
+    // IDs name local signed rows. Do not consume them until the existing
+    // exact-set check. ML-DSA, certified plan and receipts are still mandatory.
+    fn resolve_reference(
+        &self,
+        encoded: &[u8],
+        count: usize,
+        context: crate::native_pipeline::execution::plan::BatchContext,
+        limits: DecodeLimits,
+    ) -> Result<Vec<Vec<u8>>> {
+        use crate::native_pipeline::consensus::transport;
+        let transport::Message::ApplicationBodyReference {
+            context: actual,
+            transactions,
+            body_id,
+        } = transport::decode(encoded, limits)?
+        else {
+            anyhow::bail!("wrong application reference type")
+        };
+        ensure!(
+            actual == context && transactions.len() == count,
+            "wrong application reference context or count"
+        );
+        let originals = self.resolve_ids(&transactions, limits)?;
+        ensure!(
+            transport::body_id(&context, &originals, limits)? == body_id,
+            "application reference differs from signed originals"
+        );
+        Ok(originals)
+    }
+
+    fn resolve_ids(&self, ids: &[[u8; 32]], limits: DecodeLimits) -> Result<Vec<Vec<u8>>> {
+        ensure!(
+            !ids.is_empty() && ids.len() <= limits.transactions,
+            "application reference count"
+        );
+        let mut left = limits.body_bytes;
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let index = *self.by_command.get(id).context("unsubmitted command ID")?;
+            ensure!(
+                self.remaining.contains(&index) && seen.insert(index),
+                "consumed or repeated command ID"
+            );
+            let row = self
+                .input(index, left.min(limits.transaction_bytes))
+                .context("missing or oversized original")?;
+            left -= row.len();
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     // A local trace can suggest the permutation, never its validity. Accept
@@ -479,6 +533,7 @@ fn run(
         paths: requests,
         prefix_rows: Vec::new(),
         by_hash: HashMap::new(),
+        by_command: HashMap::new(),
         remaining: BTreeSet::new(),
     };
     if discover {
@@ -488,6 +543,15 @@ fn run(
         for (i, file) in requests.iter().enumerate() {
             let raw = read_bounded(file, budget.transaction_bytes)?;
             let digest: [u8; 32] = Sha256::digest(&raw).into();
+            if genesis.isolated_v4() {
+                let id = SignedApplicationGrantV1::decode(&raw)?
+                    .intent
+                    .command_id()?;
+                ensure!(
+                    expected.by_command.insert(id, i).is_none(),
+                    "duplicate application command ID"
+                );
+            }
             if i == expected.prefix_rows.len() && i < budget.transactions && raw.len() <= left {
                 left -= raw.len();
                 expected.prefix_rows.push(raw);
@@ -588,7 +652,53 @@ fn run(
         let mut chunks = 0usize;
         let mut reconstructed = false;
         let mut hinted = false;
-        let mut ordered = if discover {
+        let mut reference_chunks = 0usize;
+        let mut reference_bytes = 0usize;
+        let mut body_bytes = 0usize;
+        // Request the validators' ordered locator under this reader's body
+        // grant, within the same deadline. Only an explicitly unavailable
+        // locator can fall back to the original authenticated body query.
+        let reference = if discover && genesis.isolated_v4() {
+            let limits = crate::native_pipeline::service::native_decode_limits(1, true);
+            let size = crate::native_pipeline::consensus::transport::reference_size(count, limits)?;
+            let mut download = Download::application_reference(height, size);
+            loop {
+                ensure!(
+                    Instant::now() < deadline,
+                    "H{height} reference verification deadline"
+                );
+                let reply = authority::query_reply(&mut client, download.selector()?, deadline)
+                    .with_context(|| {
+                        format!("H{height} finalized reference offset={}", download.offset())
+                    })?;
+                match &reply {
+                    Answer::Error(native_query::QueryError::Busy) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Answer::Error(native_query::QueryError::Unavailable)
+                        if download.offset() == 0 =>
+                    {
+                        break None
+                    }
+                    Answer::FinalizedApplicationReference(chunk) => {
+                        reference_chunks += 1;
+                        reference_bytes += chunk.data.len();
+                    }
+                    _ => anyhow::bail!("unexpected reference response at H{height}"),
+                }
+                if let Some(bytes) = download.accept(reply)? {
+                    break Some(expected.resolve_reference(&bytes, count, context, limits)?);
+                }
+            }
+        } else {
+            None
+        };
+        let used_reference = reference.is_some();
+        let mut ordered = if let Some(rows) = reference {
+            reconstructed = true;
+            Some(rows.into_iter())
+        } else if discover {
             use crate::native_pipeline::consensus::transport;
             let limits = crate::native_pipeline::service::native_decode_limits(1, true);
             let mut body = Download::body(height, limits.message_bytes);
@@ -617,6 +727,7 @@ fn run(
                 }
                 let hint = if let Answer::FinalizedBody(chunk) = &reply {
                     chunks += 1;
+                    body_bytes += chunk.data.len();
                     let total = chunk.total_bytes as usize;
                     if chunks <= 2 && body.offset() + chunk.data.len() < total {
                         prefix.extend_from_slice(&chunk.data);
@@ -798,6 +909,8 @@ fn run(
                     "rows": count, "wait_for_height_us": wait_us, "header_fetch_us": fetch_us,
                     "qc_us": qc_us, "body_fetch_decode_us": body_us, "body_chunks": chunks,
                     "body_reconstructed": reconstructed, "local_order_hint": hinted,
+                    "body_bytes": body_bytes, "ordered_reference": used_reference,
+                    "reference_chunks": reference_chunks, "reference_bytes": reference_bytes,
                     "input_plan_receipts_us": execution.elapsed().as_micros(),
                     "verified_elapsed_us": started.elapsed().as_micros()
                 }),
@@ -1052,4 +1165,29 @@ fn grant_credit_uses_largest_ordered_prefix() {
         credit_prefix(&[([0; 32], 6565); 1024], 67108864 - 62032685),
         773
     );
+}
+
+#[test]
+fn ordered_nuap_reference_uses_only_remaining_originals_once() -> Result<()> {
+    let rows = LocalRows {
+        paths: &[],
+        prefix_rows: vec![vec![11, 12], vec![22, 23]],
+        by_hash: HashMap::new(),
+        by_command: HashMap::from([([1; 32], 0), ([2; 32], 1)]),
+        remaining: BTreeSet::from([0, 1]),
+    };
+    let mut limits = crate::native_pipeline::service::native_decode_limits(1, true);
+    let ids = [[2; 32], [1; 32]];
+    assert_eq!(
+        rows.resolve_ids(&ids, limits)?,
+        vec![vec![22, 23], vec![11, 12]]
+    );
+    assert!(rows.resolve_ids(&[[2; 32]; 2], limits).is_err());
+    assert!(rows.resolve_ids(&[[3; 32]], limits).is_err());
+    let mut rows = rows;
+    assert!(rows.remaining.remove(&1));
+    assert!(rows.resolve_ids(&ids, limits).is_err());
+    limits.body_bytes = 1;
+    assert!(rows.resolve_ids(&[[1; 32]], limits).is_err());
+    Ok(())
 }

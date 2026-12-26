@@ -268,6 +268,7 @@ enum DownloadTarget {
     Receipt(u64),
     Header(u64),
     Body(u64, usize),
+    ApplicationReference(u64, usize),
     UcaOriginProof(usize),
 }
 
@@ -290,6 +291,15 @@ impl Download {
     #[cfg(feature = "iroh-transport")]
     pub(crate) fn body(height: u64, max_bytes: usize) -> Self {
         Self::with_target(DownloadTarget::Body(height, max_bytes), [0; 32])
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[cfg(feature = "consensus-qualification")]
+    pub(super) fn application_reference(height: u64, max_bytes: usize) -> Self {
+        Self::with_target(
+            DownloadTarget::ApplicationReference(height, max_bytes),
+            [0; 32],
+        )
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -324,6 +334,13 @@ impl Download {
                 offset,
                 digest,
             }),
+            DownloadTarget::ApplicationReference(height, _) => {
+                Query::FinalizedApplicationReference(ArchiveSelector {
+                    height,
+                    offset,
+                    digest,
+                })
+            }
             DownloadTarget::Body(height, _) => Query::FinalizedBody(ArchiveSelector {
                 height,
                 offset,
@@ -343,6 +360,10 @@ impl Download {
         } = match (&self.target, answer) {
             (DownloadTarget::Receipt(_), Answer::ReceiptProof(chunk))
             | (DownloadTarget::Header(_), Answer::FinalizedHeader(chunk))
+            | (
+                DownloadTarget::ApplicationReference(_, _),
+                Answer::FinalizedApplicationReference(chunk),
+            )
             | (DownloadTarget::Body(_, _), Answer::FinalizedBody(chunk))
             | (DownloadTarget::UcaOriginProof(_), Answer::UcaOriginProof(chunk)) => chunk,
             (target, Answer::Error(QueryError::Busy))
@@ -356,7 +377,9 @@ impl Download {
         let limit = match self.target {
             DownloadTarget::Receipt(_) => MAX_ARCHIVE_PROOF_BYTES,
             DownloadTarget::Header(_) => finalized_header::MAX_BYTES,
-            DownloadTarget::Body(_, limit) => limit.min(MAX_ARCHIVE_PROOF_BYTES),
+            DownloadTarget::Body(_, limit) | DownloadTarget::ApplicationReference(_, limit) => {
+                limit.min(MAX_ARCHIVE_PROOF_BYTES)
+            }
             DownloadTarget::UcaOriginProof(limit) => limit.min(MAX_ARCHIVE_PROOF_BYTES),
         };
         if matches!(self.target, DownloadTarget::UcaOriginProof(_)) {

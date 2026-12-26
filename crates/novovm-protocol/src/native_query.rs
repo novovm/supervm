@@ -254,6 +254,9 @@ pub enum Query {
     UcaProofWork(UcaProofRequest),
     /// Ordered signed body of a finalized original block, served by an archive owner.
     FinalizedBody(ArchiveSelector),
+    /// Compact form for authorized readers with the original signed NUAP inputs.
+    /// Append only; existing archive request tags and payloads stay unchanged.
+    FinalizedApplicationReference(ArchiveSelector),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +714,7 @@ pub enum Answer {
     UcaOriginProof(ArchiveChunk),
     UcaProofWork(UcaProofStatus),
     FinalizedBody(ArchiveChunk),
+    FinalizedApplicationReference(ArchiveChunk),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UcaOriginMaterialV1 {
@@ -805,6 +809,7 @@ fn is_archive(query: &Query) -> bool {
             | Query::FinalizedHeader(_)
             | Query::UcaOriginProof(_)
             | Query::FinalizedBody(_)
+            | Query::FinalizedApplicationReference(_)
     )
 }
 fn reply_limit(query: &Query) -> usize {
@@ -863,7 +868,8 @@ fn valid_request(request: &Request) -> bool {
     }
     if let Query::ReceiptProof(selector)
     | Query::FinalizedHeader(selector)
-    | Query::FinalizedBody(selector) = &request.query
+    | Query::FinalizedBody(selector)
+    | Query::FinalizedApplicationReference(selector) = &request.query
     {
         return selector.is_valid();
     }
@@ -1028,7 +1034,11 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
         }
         (Query::ReceiptProof(selector), Answer::ReceiptProof(chunk))
         | (Query::FinalizedHeader(selector), Answer::FinalizedHeader(chunk))
-        | (Query::FinalizedBody(selector), Answer::FinalizedBody(chunk)) => chunk.matches(selector),
+        | (Query::FinalizedBody(selector), Answer::FinalizedBody(chunk))
+        | (
+            Query::FinalizedApplicationReference(selector),
+            Answer::FinalizedApplicationReference(chunk),
+        ) => chunk.matches(selector),
         (Query::UcaOriginProof(selector), Answer::UcaOriginProof(chunk)) => {
             chunk.matches_object(selector)
         }

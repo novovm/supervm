@@ -136,7 +136,10 @@ impl RpcLifecycle {
         let Some((peer, request)) = self.node.controller.take_client_query(now) else {
             return Ok(());
         };
-        let identity = if matches!(&request.query, Query::FinalizedBody(_)) {
+        let identity = if matches!(
+            &request.query,
+            Query::FinalizedBody(_) | Query::FinalizedApplicationReference(_)
+        ) {
             self.node
                 .controller
                 .client_query_peer_id(peer)
@@ -162,6 +165,7 @@ impl RpcLifecycle {
             | Query::ReceiptProof(_)
             | Query::FinalizedHeader(_)
             | Query::FinalizedBody(_)
+            | Query::FinalizedApplicationReference(_)
             | Query::UcaOriginMaterial { .. }
             | Query::UcaOriginMaterialAuto { .. }
             | Query::StateNode(_) => self.answer_authenticated_query(query, peer_id, now),
@@ -212,7 +216,16 @@ impl RpcLifecycle {
                 };
             }
         }
-        if let Query::FinalizedBody(selector) = query {
+        if let Query::FinalizedBody(selector) | Query::FinalizedApplicationReference(selector) =
+            query
+        {
+            let order = matches!(query, Query::FinalizedApplicationReference(_));
+            if order
+                && !(cfg!(feature = "consensus-qualification")
+                    && novovm_protocol::nov_network::ISOLATED_V4)
+            {
+                return Ok(Answer::Error(QueryError::Unavailable));
+            }
             if let Some(grant) = &self.node.qualification_body_read {
                 // Bootstrap permits some finalized reads, but does not
                 // authorize disclosure to a qualification reader.
@@ -241,9 +254,17 @@ impl RpcLifecycle {
                     return Ok(self.archive_queries.answer(
                         &self.node,
                         *selector,
-                        ProofKind::QualificationNuap,
+                        if order {
+                            ProofKind::QualificationNuapOrder
+                        } else {
+                            ProofKind::QualificationNuap
+                        },
                     ));
                 }
+            }
+            // No public, bootstrap or scoped-body fallback for ordered IDs.
+            if order {
+                return Ok(Answer::Error(QueryError::Unavailable));
             }
             let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
             let access = self.node.scoped_finalized_body_reads.get(&selector.height);
@@ -406,6 +427,7 @@ impl RpcLifecycle {
                     self.archive_queries
                         .answer(&self.node, *selector, ProofKind::FinalizedHeader)
                 }
+                Query::FinalizedApplicationReference(_) => Answer::Error(QueryError::Unavailable),
                 Query::FinalizedBody(selector) => {
                     self.archive_queries
                         .answer(&self.node, *selector, ProofKind::FinalizedBody)

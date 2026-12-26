@@ -11,6 +11,7 @@ use crate::native_pipeline::{
     },
     execution::plan::BatchContext,
     persistence::io::NodeReadReply,
+    persistence::packet::ApplicationReceiptProjection,
     pipeline::{CandidatePipeline, ReadSeedLease, SignatureAdmissionOutput},
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
 };
@@ -27,13 +28,23 @@ pub(super) struct ApplicationPosition {
     pub(super) grant_id: Hash,
     pub(super) additional_grant_ids: [Option<Hash>; 3],
     pub(super) expected_revision: u64,
-    // Selection provenance only. No authority is carried into execution.
+    // Decision at which the selector was checked or proved unchanged by
+    // contiguous, published NUAP writes. Never authority for execution.
     pub(super) checked_parent: Hash,
 }
 
 impl ApplicationPosition {
     fn grant_ids(self) -> impl Iterator<Item = Hash> {
         std::iter::once(self.grant_id).chain(self.additional_grant_ids.into_iter().flatten())
+    }
+
+    fn advance_unchanged(&mut self, old: Hash, new: Hash, written: &BTreeSet<Hash>) {
+        if self.checked_parent == old
+            && self.additional_grant_ids == [None; 3]
+            && !written.contains(&self.grant_id)
+        {
+            self.checked_parent = new;
+        }
     }
 
     fn independent_authorization(
@@ -53,6 +64,19 @@ impl ApplicationPosition {
                 expires_at_height, ..
             } if application_grant_allows_height(expires_at_height, height))
     }
+}
+
+// The checked NUAR projection binds every Authorize to just its signed
+// selector. Revoke and both replacement forms have revoked=true and the
+// latter may change *additional* selectors. Never infer their write set.
+fn single_grant_writes(rows: &[ApplicationReceiptProjection]) -> Option<BTreeSet<Hash>> {
+    let mut writes = BTreeSet::new();
+    for row in rows {
+        if row.receipt.revoked || !writes.insert(row.receipt.grant_id) {
+            return None;
+        }
+    }
+    (!writes.is_empty()).then_some(writes)
 }
 
 pub(super) fn skip_nonce_selection(
@@ -169,6 +193,12 @@ pub(super) struct ApplicationWork {
 }
 
 impl ApplicationWork {
+    pub(super) fn has_local_rows(&self) -> bool {
+        self.read
+            .as_ref()
+            .is_some_and(ApplicationRead::has_local_rows)
+    }
+
     pub(super) fn new(mut output: SignatureAdmissionOutput) -> Self {
         let mut rows = VecDeque::with_capacity(output.len());
         while let Some(row) = output.pop_admitted() {
@@ -310,17 +340,15 @@ impl RpcLifecycle {
         {
             return Ok(false);
         }
-        // Drain only ready rows of this capture within the existing turn deadline.
+        // Drain local rows and terminal rejections in the same turn. A
+        // pending reader or unchanged pool still yields immediately.
         let start = Instant::now();
         loop {
             let before = work.rows.len();
             let done = self.poll_application_row(work, broadcast, start)?;
             if done
                 || work.rows.len() == before
-                || !work
-                    .read
-                    .as_ref()
-                    .is_some_and(ApplicationRead::has_local_rows)
+                || (work.results.back().is_some_and(Result::is_ok) && !work.has_local_rows())
                 || start.elapsed() >= ROW_TURN
             {
                 return Ok(done);
@@ -380,6 +408,7 @@ impl RpcLifecycle {
                             &self.node.pipeline,
                             parent,
                             &self.node.business_context(parent.height.saturating_add(1)),
+                            &self.application_receipts,
                             work.rows.iter().map_while(|row| {
                                 row.as_ref().ok().map(|(input, admitted)| (input, admitted))
                             }),
@@ -464,13 +493,7 @@ impl RpcLifecycle {
             "application owner/profile mismatch"
         );
         let key = position(&admitted, self.node.controller.parent().decision_hash)?;
-        ensure!(
-            !matches!(
-                self.application_receipts.get(&hash),
-                Some(ApplicationCommandStatusV1::Finalized { .. })
-            ),
-            "application command already finalized"
-        );
+        batch::ensure_unfinalized(&self.application_receipts, hash)?;
         if let Some(existing) = self.pending.get(&hash) {
             ensure!(
                 matches!((&existing.input, &input), (AdmissionInput::Application(a), AdmissionInput::Application(b)) if a == b),
@@ -543,6 +566,7 @@ impl RpcLifecycle {
     // execution and its ACK. Only its source marker changes. Keep the
     // authenticated prefix, remaining IDs and any in-flight read together.
     pub(super) fn advance_application_selection(&mut self, source: VoteContext, round: u64) {
+        self.advance_unchanged_grants(source, round);
         let Some(window) = self.application_selection.as_mut() else {
             return;
         };
@@ -558,6 +582,40 @@ impl RpcLifecycle {
             window.position.source = None;
         } else {
             self.application_selection = None;
+        }
+    }
+
+    // Only an exact, local publication can extend a selection hint. Missing
+    // packets, skipped heights or business transitions force a fresh read.
+    fn advance_unchanged_grants(&mut self, source: VoteContext, round: u64) {
+        let controller = &self.node.controller;
+        let point = controller.parent();
+        if self.application_rows == 0
+            || point.height != source.height
+            || !SuccessorSelection::matches_ack(source, round, point, &controller.progress)
+        {
+            return;
+        }
+        let Some(packet) = controller.published_packet(point) else {
+            return;
+        };
+        let Some(rows) = packet.application_projection() else {
+            return;
+        };
+        if packet.context().parent_block_hash != source.parent_block_hash
+            || rows.len() != packet.transaction_count()
+            || rules(packet.context())
+                != rules(&self.node.business_context(controller.context().height))
+        {
+            return;
+        }
+        let Some(written) = single_grant_writes(rows) else {
+            return;
+        };
+        for row in self.pending.values_mut() {
+            if let PendingPosition::Application(key) = &mut row.position {
+                key.advance_unchanged(source.parent_decision_hash, point.decision_hash, &written);
+            }
         }
     }
 
@@ -631,29 +689,19 @@ impl RpcLifecycle {
     }
 
     // Reuse current-parent admission for simple, live, disjoint grants.
-    // A local, executed grant-only parent whose commands are all in this pool
-    // cannot change another single-grant selector or its issuer identity. A
-    // missing command, compound effect, old intake or expiry requires the usual
-    // selector read. This hint only nominates original inputs. The exact child
+    // A local, executed grant-only parent cannot change another single-grant
+    // selector or its issuer identity. Missing execution evidence, compound
+    // effects, stale intake or expiry require the usual selector read.
+    // This hint only nominates original inputs. The exact child
     // capture, account checks and AOEM execution still run on the new root.
     fn independent_application_window(
         &self,
-        excluded: Option<&BTreeSet<Hash>>,
+        parent_grants: &BTreeSet<Hash>,
         hashes: &VecDeque<Hash>,
         height: u64,
     ) -> bool {
-        if excluded.is_some_and(BTreeSet::is_empty) || hashes.is_empty() {
+        if hashes.is_empty() {
             return false;
-        }
-        let mut parent_grants = BTreeSet::new();
-        for id in excluded.into_iter().flatten() {
-            let Some(PendingPosition::Application(key)) = self.pending.get(id).map(|p| p.position)
-            else {
-                return false;
-            };
-            if key.additional_grant_ids != [None; 3] || !parent_grants.insert(key.grant_id) {
-                return false;
-            }
         }
         let checked_parent = self.node.controller.parent().decision_hash;
         hashes.iter().all(|hash| {
@@ -670,7 +718,7 @@ impl RpcLifecycle {
                             checked_parent,
                             height,
                             grant.intent(),
-                            &parent_grants,
+                            parent_grants,
                         )
                     })
             })
@@ -722,6 +770,19 @@ impl RpcLifecycle {
         if self.offered == Some(position) {
             return Ok(true);
         }
+        // A fresh leader otherwise freezes the first admitted row even when
+        // the same bounded capture already has more local rows. Yield only
+        // while that prefix is draining. At capture exhaustion the admission
+        // loop returns before opening another read. Never wait on a peer,
+        // a new signature batch, I/O, a full pool or an existing selection.
+        if successor.is_none()
+            && self.application_selection.is_none()
+            && !self.ingress_batch_boundary
+            && self.application_rows < self.batch_size.min(MAX_ROWS)
+            && self.admission.draining_application_capture()
+        {
+            return Ok(true);
+        }
         if self.application_selection.as_ref().is_none_or(|s| {
             s.position != position
                 || (s.hashes.is_empty()
@@ -729,21 +790,24 @@ impl RpcLifecycle {
                     && s.revision != self.pool_revision)
         }) {
             crate::native_pipeline::profile::application_stage("nuap_window", position.height);
-            let excluded = successor
-                .as_ref()
-                .map(|s| self.node.controller.parent_application_ids(s))
-                .transpose()?;
+            let (excluded, parent_grants) = if let Some(s) = &successor {
+                let rows = self.node.controller.parent_application_projection(s)?;
+                let ids = rows.iter().map(|r| r.receipt.command_id).collect();
+                (Some(ids), single_grant_writes(rows))
+            } else {
+                (None, Some(BTreeSet::new()))
+            };
             let mut hashes = self.application_window(excluded.as_ref());
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
-            let selected =
-                if self.independent_application_window(excluded.as_ref(), &hashes, position.height)
-                {
-                    std::mem::take(&mut hashes).into()
-                } else {
-                    Vec::new()
-                };
+            let selected = if parent_grants.as_ref().is_some_and(|writes| {
+                self.independent_application_window(writes, &hashes, position.height)
+            }) {
+                std::mem::take(&mut hashes).into()
+            } else {
+                Vec::new()
+            };
             self.application_selection = Some(ApplicationSelection {
                 position,
                 hashes,
@@ -772,6 +836,7 @@ impl RpcLifecycle {
                         &self.node.pipeline,
                         parent,
                         &self.node.business_context(parent.height.saturating_add(1)),
+                        &self.application_receipts,
                         selection.hashes.iter().map_while(|h| {
                             let row = self.pending.get(h)?;
                             Some((&row.input, row.admitted.as_ref()?))

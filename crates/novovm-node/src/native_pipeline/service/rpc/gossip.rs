@@ -175,9 +175,28 @@ fn repair_recipients(missing: u64, available: &[bool]) -> Vec<bool> {
         .collect()
 }
 
-// The primary selects the ordered prefix. Other missing peers may share
-// it only if their own current credit permits the entire original object.
-fn nuap_repair_recipients(
+// First offers and repairs share the same per-peer feedback. A positive
+// window may carry one indivisible legal row but cannot admit an entire
+// bulk message on a link that is still repairing an earlier object.
+fn nuap_offer_fits(rows: usize, bytes: usize, credit: usize) -> bool {
+    credit > 0 && (rows == 1 || bytes <= credit)
+}
+
+fn fresh_credit(available: &[bool], debt: u64, credit: impl Fn(usize) -> usize) -> usize {
+    let ready = bits(available);
+    let primary = if ready & !debt != 0 {
+        ready & !debt
+    } else {
+        ready
+    };
+    (0..available.len())
+        .filter(|peer| primary & (1u64 << peer) != 0)
+        .map(credit)
+        .max()
+        .unwrap_or(0)
+}
+
+fn nuap_recipients(
     missing: u64,
     available: &[bool],
     rows: &[Vec<u8>],
@@ -188,7 +207,7 @@ fn nuap_repair_recipients(
     for (peer, selected) in recipients.iter_mut().enumerate() {
         if *selected {
             let budget = credit(peer);
-            *selected = budget > 0 && (rows.len() == 1 || bytes <= budget);
+            *selected = nuap_offer_fits(rows.len(), bytes, budget);
         }
     }
     recipients
@@ -295,9 +314,16 @@ impl RpcLifecycle {
         );
         let repair_turn =
             self.gossip_repair.prefer_repair && self.gossip_repair.next_peer(&available).is_some();
+        // One original object for the best available fresh destination.
+        // Other peers retain ordered repair debt for any omitted rows.
+        let offer_credit = fresh_credit(&available, self.gossip_repair.mask, |peer| {
+            self.node.controller.input_offer_bytes(peer)
+        });
         if self.gossip_offer.as_ref().is_some_and(|offer| {
             offer.repair_peer.is_none()
                 && (repair_turn
+                    || matches!(offer.message.as_ref(), Message::Transactions { raw_transactions, .. }
+                        if !nuap_offer_fits(raw_transactions.len(), raw_transactions.iter().map(Vec::len).sum(), offer_credit))
                     || (available.iter().any(|ready| *ready)
                         && offer
                             .hashes
@@ -347,7 +373,7 @@ impl RpcLifecycle {
                 // Under backpressure leave fresh NUAP rows in the original
                 // queue. A frozen prefix would waste the next open slot on
                 // a tiny stale batch even after more signed rows arrived.
-                if !available.iter().any(|ready| *ready)
+                if offer_credit == 0
                     && self
                         .gossip_order
                         .front()
@@ -370,6 +396,12 @@ impl RpcLifecycle {
                         }
                         if hashes.len() == self.batch_size
                             || bytes + entry.canonical_len > self.input_body_limit()
+                            || (matches!(entry.position, PendingPosition::Application(_))
+                                && !nuap_offer_fits(
+                                    hashes.len() + 1,
+                                    bytes + entry.canonical_len,
+                                    offer_credit,
+                                ))
                         {
                             break;
                         }
@@ -435,12 +467,10 @@ impl RpcLifecycle {
                 raw_transactions, ..
             } = offer.message.as_ref()
             {
-                let recipients = nuap_repair_recipients(
-                    offer.repair_missing,
-                    &available,
-                    raw_transactions,
-                    |peer| self.node.controller.input_offer_bytes(peer),
-                );
+                let recipients =
+                    nuap_recipients(offer.repair_missing, &available, raw_transactions, |peer| {
+                        self.node.controller.input_offer_bytes(peer)
+                    });
                 if !recipients.iter().any(|ready| *ready) {
                     // A retained prefix may outgrow every peer's credit. No
                     // reservation occurred. Reselect from unchanged debt.
@@ -454,17 +484,20 @@ impl RpcLifecycle {
         } else {
             vec![true; available.len()]
         };
-        let targets = if offer.repair_peer.is_none()
-            && matches!(offer.message.as_ref(), Message::Transactions { .. })
-            && self.gossip_repair.mask != 0
-        {
-            Some(fresh_targets(
-                &available,
-                self.gossip_repair.mask,
-                offer.profile_wait,
-            ))
-        } else {
-            None
+        let targets = match offer.message.as_ref() {
+            Message::Transactions {
+                raw_transactions, ..
+            } if offer.repair_peer.is_none() => {
+                let eligible =
+                    fresh_targets(&available, self.gossip_repair.mask, offer.profile_wait);
+                Some(nuap_recipients(
+                    bits(&eligible),
+                    &available,
+                    raw_transactions,
+                    |peer| self.node.controller.input_offer_bytes(peer),
+                ))
+            }
+            _ => None,
         };
         #[cfg(feature = "consensus-qualification")]
         let mut fragment = [0; 32];
@@ -1074,11 +1107,8 @@ mod tests {
         }
         let available = [true, true];
         let budgets = [rows.len() * 5513, 48 * 1024];
-        let reserve = |batch: &[Vec<u8>]| {
-            bits(&nuap_repair_recipients(0b11, &available, batch, |p| {
-                budgets[p]
-            }))
-        };
+        let reserve =
+            |batch: &[Vec<u8>]| bits(&nuap_recipients(0b11, &available, batch, |p| budgets[p]));
         assert_eq!(reserve(&rows[..8]), 0b11);
         let reserved = reserve(&rows);
         assert_eq!(reserved, 0b01);
@@ -1092,10 +1122,37 @@ mod tests {
         // credit still permits one indivisible, protocol-checked row.
         for (batch, expected) in [(&rows[..], 0), (&rows[..1], 0b10)] {
             assert_eq!(
-                bits(&nuap_repair_recipients(0b11, &available, batch, |p| p)),
+                bits(&nuap_recipients(0b11, &available, batch, |p| p)),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn fresh_nuap_honors_each_links_credit_without_blocking_healthy_peers() {
+        let rows = vec![vec![0; 5513]; 9];
+        let bytes = rows.iter().map(Vec::len).sum();
+        let credit = [bytes, 48 * 1024, 0];
+        let all = [true, true, false];
+        let fresh = fresh_credit(&all, 0, |p| credit[p]);
+        assert!(nuap_offer_fits(rows.len(), bytes, fresh));
+        let reserved = bits(&nuap_recipients(0b111, &all, &rows, |p| credit[p]));
+        assert_eq!(reserved, 0b001);
+        let mut debt = RepairHints::default();
+        for _ in &rows {
+            debt.replace(0, 0b111 & !reserved);
+        }
+        assert_eq!(debt.counts[..3], [0, 9, 9]);
+        assert_eq!(debt.next_peer(&all), Some(1));
+        // Only the recovering peer remains eligible for the next fresh
+        // prefix. A retained larger message must be reselected in order.
+        for (available, blocked) in [([false, true, false], 0), (all, 0b001)] {
+            let next = fresh_credit(&available, blocked, |p| credit[p]);
+            assert!(!nuap_offer_fits(rows.len(), bytes, next));
+            assert!(nuap_offer_fits(8, 8 * 5513, next));
+        }
+        assert!(nuap_offer_fits(1, 5513, 1));
+        assert!(!nuap_offer_fits(1, 5513, 0));
     }
 
     #[test]

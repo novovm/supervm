@@ -4,6 +4,20 @@ use super::*;
 use crate::native_pipeline::state::frontier::{CaptureBudget, OwnedStateInput};
 use std::collections::BTreeSet;
 
+pub(super) fn ensure_unfinalized(
+    receipts: &BTreeMap<Hash, ApplicationCommandStatusV1>,
+    id: Hash,
+) -> Result<()> {
+    ensure!(
+        !matches!(
+            receipts.get(&id),
+            Some(ApplicationCommandStatusV1::Finalized { .. })
+        ),
+        "application command already finalized"
+    );
+    Ok(())
+}
+
 fn union_limit(budget: CaptureBudget) -> usize {
     // Patricia v1 read-only paths have at most one branch per hash bit and
     // one leaf. No deletion sibling. See tree.rs and frontier/witness.rs.
@@ -45,6 +59,7 @@ impl ApplicationRead {
         pipeline: &CandidatePipeline,
         parent: ParentPoint,
         candidate: &BatchContext,
+        receipts: &BTreeMap<Hash, ApplicationCommandStatusV1>,
         input: &AdmissionInput,
         admitted: &AdmittedTransfer,
     ) -> Result<(Hash, BTreeSet<Vec<u8>>)> {
@@ -88,18 +103,25 @@ impl ApplicationRead {
                 }),
             "persistent application device grant is outside its activated business contract"
         );
+        // A checked batch can wait behind an earlier capture across multiple
+        // decisions. Stop the prefix before a terminal row and reject that row
+        // in order, before allocating or reading another tree. The insertion
+        // guard still handles parent changes during async I/O.
+        let id = checked.intent().command_id()?;
+        ensure_unfinalized(receipts, id)?;
         let mut keys = std::collections::BTreeSet::new();
         for effect in checked.intent().state_effects() {
             let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
             keys.extend(target.declarations().iter().map(|d| d.key.clone()));
         }
-        Ok((checked.intent().command_id()?, keys))
+        Ok((id, keys))
     }
 
     pub(super) fn new<'a>(
         pipeline: &CandidatePipeline,
         parent: ParentPoint,
         candidate: &BatchContext,
+        receipts: &BTreeMap<Hash, ApplicationCommandStatusV1>,
         rows: impl Iterator<Item = (&'a AdmissionInput, &'a AdmittedTransfer)>,
         started: Instant,
     ) -> Result<Self> {
@@ -112,12 +134,13 @@ impl ApplicationRead {
             if !commands.is_empty() && (keys.len() >= limit || started.elapsed() >= ROW_TURN) {
                 break;
             }
-            let (id, row) = match Self::prepare(pipeline, parent, candidate, input, admitted) {
-                Ok(pair) => pair,
-                Err(error) if commands.is_empty() => return Err(error),
-                // Leave this row at its original position for its own outcome.
-                Err(_) => break,
-            };
+            let (id, row) =
+                match Self::prepare(pipeline, parent, candidate, receipts, input, admitted) {
+                    Ok(pair) => pair,
+                    Err(error) if commands.is_empty() => return Err(error),
+                    // Leave this row at its original position for its own outcome.
+                    Err(_) => break,
+                };
             if !extend_keys(&mut keys, row, limit) {
                 break;
             }
@@ -283,6 +306,48 @@ impl ApplicationRead {
 mod tests {
     use super::*;
     use crate::native_pipeline::state::tree::{self, StateChange, StateNodeReader};
+
+    #[test]
+    fn nuap_capture_skips_only_finalized_ids_after_authority_wait() -> Result<()> {
+        use novovm_protocol::uca_application::ApplicationGrantReceiptV1;
+        let id = [1; 32];
+        let mut receipts = BTreeMap::new();
+        ensure_unfinalized(&receipts, id)?;
+        for status in [
+            ApplicationCommandStatusV1::Received,
+            ApplicationCommandStatusV1::Rejected,
+            ApplicationCommandStatusV1::NotRecent,
+        ] {
+            receipts.insert(id, status);
+            ensure_unfinalized(&receipts, id)?;
+        }
+        let status = ApplicationCommandStatusV1::Finalized {
+            receipt: ApplicationGrantReceiptV1 {
+                command_id: id,
+                grant_id: [2; 32],
+                issuer_key_ref: [3; 32],
+                previous_revision: 0,
+                revision: 1,
+                revoked: false,
+                not_before_height: 7,
+                expires_at_height: 11,
+            },
+            height: 7,
+            block_hash: [4; 32],
+            state_root: [5; 32],
+        };
+        receipts.insert(id, status.clone());
+        assert!(ensure_unfinalized(&receipts, id).is_err());
+        ensure_unfinalized(&receipts, [6; 32])?;
+        remember_status(
+            &mut receipts,
+            &mut VecDeque::new(),
+            id,
+            ApplicationCommandStatusV1::Rejected,
+        );
+        assert_eq!(receipts.get(&id), Some(&status));
+        Ok(())
+    }
 
     #[test]
     fn nuap_union_preserves_whole_rows_and_small_profile_fallback() {

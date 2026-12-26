@@ -250,11 +250,23 @@ impl NativeLifecycle {
             .reuse_remote_successor_admitted(message, pipeline, &self.progress, admitted)
     }
 
+    pub(crate) fn parent_application_projection(
+        &self,
+        selection: &SuccessorSelection,
+    ) -> Result<&[crate::native_pipeline::persistence::packet::ApplicationReceiptProjection]> {
+        self.bodies.parent_application_projection(selection)
+    }
+
+    #[cfg(test)]
     pub(crate) fn parent_application_ids(
         &self,
         selection: &SuccessorSelection,
     ) -> Result<BTreeSet<Hash>> {
-        self.bodies.parent_application_ids(selection)
+        Ok(self
+            .parent_application_projection(selection)?
+            .iter()
+            .map(|row| row.receipt.command_id)
+            .collect())
     }
 
     pub fn successor_selection(&self) -> Result<Option<SuccessorSelection>> {

@@ -370,8 +370,11 @@ async fn serve(
             expires = now + IDLE;
             let (answer, waiting) = oneshot::channel();
             let answer = match requests.try_send(Read {
-                peer_id: matches!(&request.query, wire::Query::FinalizedBody(_))
-                    .then(|| peer_id.to_owned()),
+                peer_id: matches!(
+                    &request.query,
+                    wire::Query::FinalizedBody(_) | wire::Query::FinalizedApplicationReference(_)
+                )
+                .then(|| peer_id.to_owned()),
                 request: request.clone(),
                 answer,
                 locator_authority: false,

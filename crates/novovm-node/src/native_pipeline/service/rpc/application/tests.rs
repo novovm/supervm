@@ -183,6 +183,49 @@ fn application_selection_access_bound_matches_original_grant_compiler() -> Resul
 }
 
 #[test]
+fn nuap_successor_hint_advances_only_across_disjoint_single_grant_receipts() {
+    use novovm_protocol::uca_application::ApplicationGrantReceiptV1;
+    let row = |id: u8, revoked| ApplicationReceiptProjection {
+        receipt: ApplicationGrantReceiptV1 {
+            command_id: [id + 1; 32],
+            grant_id: [id; 32],
+            issuer_key_ref: [21; 32],
+            previous_revision: 1,
+            revision: 2,
+            revoked,
+            not_before_height: 4,
+            expires_at_height: 31,
+        },
+        #[cfg(feature = "consensus-qualification")]
+        raw_hash: [22; 32],
+    };
+    assert!(single_grant_writes(&[]).is_none());
+    assert!(single_grant_writes(&[row(1, false), row(2, true)]).is_none());
+    assert!(single_grant_writes(&[row(1, false), row(1, false)]).is_none());
+    let writes = single_grant_writes(&[row(1, false), row(2, false)]).unwrap();
+    let mut key = ApplicationPosition {
+        grant_id: [5; 32],
+        additional_grant_ids: [None; 3],
+        expected_revision: 1,
+        checked_parent: [7; 32],
+    };
+    let mut conflict = key;
+    conflict.grant_id = [2; 32];
+    let mut compound = key;
+    compound.additional_grant_ids[1] = Some([6; 32]);
+    for bad in [&mut conflict, &mut compound] {
+        bad.advance_unchanged([7; 32], [8; 32], &writes);
+        assert_eq!(bad.checked_parent, [7; 32]);
+    }
+    key.advance_unchanged([8; 32], [9; 32], &writes);
+    assert_eq!(key.checked_parent, [7; 32]);
+    key.advance_unchanged([7; 32], [8; 32], &writes);
+    key.advance_unchanged([8; 32], [9; 32], &writes);
+    assert_eq!(key.checked_parent, [9; 32]);
+    assert_eq!(key.expected_revision, 1);
+}
+
+#[test]
 fn nuap_successor_hint_requires_current_intake_disjoint_grants_and_live_window() -> Result<()> {
     use novovm_protocol::uca_application::{ApplicationGrantIntentV1, ApplicationGrantSelectorV1};
     let selector = ApplicationGrantSelectorV1 {

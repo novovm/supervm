@@ -37,6 +37,7 @@ pub(super) enum ProofKind {
     FinalizedBody,
     ScopedFinalizedBody(Hash),
     QualificationNuap,
+    QualificationNuapOrder,
     OriginMaterial,
 }
 
@@ -70,7 +71,8 @@ impl ArchiveQueries {
             {
                 return None;
             }
-            if *kind == ProofKind::QualificationNuap {
+            let mut order = Vec::new();
+            if matches!(*kind, ProofKind::QualificationNuap | ProofKind::QualificationNuapOrder) {
                 use crate::native_pipeline::business::uca_application::{
                     application_program_id_v1, application_receipt_codec_v1,
                     APPLICATION_SEMANTIC_VERSION_V1,
@@ -89,14 +91,21 @@ impl ArchiveQueries {
                         || !uca_registration::supports_phone_recovery(context)
                         || block.stored().spend_outputs().is_some()
                         || rows.is_empty()
-                        || !rows.iter().all(|raw| SignedApplicationGrantV1::decode(raw).is_ok_and(|tx| {
-                            tx.intent.selector.chain_id == net::CHAIN_ID
-                                && tx.intent.selector.genesis == net::GENESIS
-                        }))
                     {
                         return None;
                     }
-                } else if context.business_program != application_program_id_v1()
+                    for raw in rows {
+                        let tx = SignedApplicationGrantV1::decode(raw).ok()?;
+                        if tx.intent.selector.chain_id != net::CHAIN_ID
+                            || tx.intent.selector.genesis != net::GENESIS
+                        {
+                            return None;
+                        }
+                        if *kind == ProofKind::QualificationNuapOrder {
+                            order.push(tx.intent.command_id().ok()?);
+                        }
+                    }
+                } else if *kind == ProofKind::QualificationNuapOrder || context.business_program != application_program_id_v1()
                     || context.receipt_codec != application_receipt_codec_v1()
                     || context.semantic_version != APPLICATION_SEMANTIC_VERSION_V1
                 {
@@ -112,6 +121,14 @@ impl ArchiveQueries {
                     let limits = super::super::super::native_decode_limits(1, true);
                     transport::stored_body(block.stored(), limits)
                         .and_then(|body| transport::encode(&body, limits))
+                }
+                ProofKind::QualificationNuapOrder => {
+                    let limits = super::super::super::native_decode_limits(1, true);
+                    let stored = block.stored();
+                    let body_id = transport::body_id(stored.context(), stored.raw_transactions(), limits).ok()?;
+                    transport::encode(&transport::Message::ApplicationBodyReference {
+                        context: *stored.context(), body_id, transactions: order,
+                    }, limits)
                 }
                 ProofKind::OriginMaterial => return None,
             }
@@ -170,6 +187,7 @@ impl ArchiveQueries {
                 ProofKind::FinalizedBody
                 | ProofKind::ScopedFinalizedBody(_)
                 | ProofKind::QualificationNuap => Answer::FinalizedBody(chunk),
+                ProofKind::QualificationNuapOrder => Answer::FinalizedApplicationReference(chunk),
                 ProofKind::OriginMaterial => return unavailable,
             };
         }

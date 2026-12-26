@@ -216,6 +216,14 @@ impl AdmissionState {
         self.application.is_none()
     }
 
+    pub(super) fn draining_application_capture(&self) -> bool {
+        self.made_progress
+            && self
+                .application
+                .as_ref()
+                .is_some_and(|(_, work)| work.has_local_rows())
+    }
+
     fn authority_busy(&self) -> bool {
         self.uca.is_some() || self.application.is_some()
     }
