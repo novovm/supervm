@@ -58,7 +58,21 @@ fn control_reservation(
         .context("control byte reserve overflow")?;
     Ok((messages, bytes))
 }
+// An expired ordinary attempt closes re-admission on a silent session.
+// The original time exchange and transport probes still run in both directions.
+#[derive(Clone, Copy)]
+struct SendAttempt {
+    session: [u8; 16],
+    started: Instant,
+}
+impl SendAttempt {
+    fn silent(self, session: Option<[u8; 16]>, last: Option<Instant>) -> bool {
+        session == Some(self.session) && last.is_none_or(|at| at <= self.started)
+    }
+}
+
 struct Delivery {
+    attempt: Option<SendAttempt>,
     prepared: PreparedMessage,
     // NUAP gossip only. A partial projection never changes the wire object.
     unfinalized_commands: Vec<Hash>,
@@ -114,6 +128,7 @@ pub struct NativeLifecycle {
     limits: DeliveryLimits,
     control_reserve_messages: usize,
     control_reserve_bytes: usize,
+    paused: Vec<Option<SendAttempt>>,
     deliveries: Vec<VecDeque<Delivery>>,
     bytes: Vec<usize>,
     send_turn: usize,
@@ -275,6 +290,7 @@ impl NativeLifecycle {
             limits,
             control_reserve_messages,
             control_reserve_bytes,
+            paused: vec![None; count],
             deliveries: (0..count).map(|_| VecDeque::new()).collect(),
             bytes: vec![0; count],
             send_turn: 0,
@@ -674,6 +690,19 @@ impl NativeLifecycle {
                 delivery.prepared.traffic_payload,
                 u8::from(delivery.realtime) | (u8::from(delivery.archive) << 1),
             );
+            // Even superseded traffic can expire during an outage. Replacing
+            // its queue entry must not restart a full repair budget every round.
+            if completed.state == ObjectSendState::Expired {
+                let peer = completed.peer;
+                if let Some(attempt) = queue[index].attempt.take() {
+                    if attempt.silent(
+                        self.channel.session_id(peer),
+                        self.channel.peer_last_authenticated(peer),
+                    ) {
+                        self.paused[peer] = Some(attempt);
+                    }
+                }
+            }
             if queue[index].retiring {
                 let done = queue.remove(index).expect("retired delivery");
                 self.bytes[completed.peer] -= done.prepared.byte_len();
@@ -752,7 +781,15 @@ impl NativeLifecycle {
                 .probe
                 .as_ref()
                 .and_then(|state| state.object_for_peer(peer));
-            let regular_control_due = probe_object.is_some()
+            let session = self.channel.session_id(peer);
+            let paused = self.paused[peer].is_some_and(|attempt| {
+                attempt.silent(session, self.channel.peer_last_authenticated(peer))
+            });
+            if !paused {
+                self.paused[peer] = None;
+            }
+            let regular_control_due = !paused
+                && probe_object.is_some()
                 && self.deliveries[peer].iter().any(|delivery| {
                     !delivery.admitted
                         && !delivery.retiring
@@ -775,6 +812,11 @@ impl NativeLifecycle {
                 }
                 let time_window =
                     self.time_peers[peer].send_window(delivery.prepared.fragment_id());
+                let ordinary =
+                    time_window.is_none() && Some(delivery.prepared.fragment_id()) != probe_object;
+                if paused && ordinary {
+                    continue;
+                }
                 if time_window.is_some_and(|(not_before, _)| now < not_before) {
                     continue;
                 }
@@ -791,6 +833,10 @@ impl NativeLifecycle {
                     self.channel.try_send(peer, &delivery.prepared, now)?
                 };
                 if admitted {
+                    delivery.attempt = session.filter(|_| ordinary).map(|session| SendAttempt {
+                        session,
+                        started: now,
+                    });
                     delivery.admitted = true;
                     if let Some(record) = self.proposal_dispatch.as_mut().filter(|record| {
                         record.fragment == delivery.prepared.fragment_id()
@@ -937,6 +983,7 @@ impl NativeLifecycle {
             self.bytes[peer] += prepared.byte_len();
             let auxiliary = archive || !prepared.is_durable_control();
             self.deliveries[peer].push_back(Delivery {
+                attempt: None,
                 prepared,
                 unfinalized_commands: Vec::new(),
                 reply_source: None,
@@ -1429,4 +1476,18 @@ fn rejects_late_fallback_after_native_authentication() {
         now,
         window
     ));
+}
+#[test]
+fn silent_expiry_waits_for_authenticated_progress_or_a_new_session() {
+    let started = Instant::now();
+    let attempt = SendAttempt {
+        session: [1; 16],
+        started,
+    };
+    let same = Some(attempt.session);
+    assert!(attempt.silent(same, None));
+    assert!(attempt.silent(same, Some(started)));
+    assert!(attempt.silent(same, started.checked_sub(std::time::Duration::from_secs(1))));
+    assert!(!attempt.silent(same, Some(started + std::time::Duration::from_nanos(1))));
+    assert!(!attempt.silent(Some([2; 16]), Some(started)));
 }
