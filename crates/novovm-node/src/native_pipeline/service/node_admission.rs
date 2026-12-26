@@ -283,9 +283,29 @@ pub(super) fn bootstrap_read(query: &Query) -> bool {
         | Query::UcaNumber { .. }
         | Query::UcaOriginMaterial { .. }
         | Query::UcaOriginMaterialAuto { .. } => true,
+        // Route only to the same authenticated grant check as FinalizedBody.
+        // While the node revalidates its device at a new head, an authorized
+        // reader must see Busy, not a permanent miss and a full body download.
+        Query::FinalizedApplicationReference(_) => {
+            cfg!(feature = "consensus-qualification") && novovm_protocol::nov_network::ISOLATED_V4
+        }
         Query::UcaApplicationGrant { selector } => selector.is_novonet_self_device(),
         _ => false,
     }
+}
+
+#[test]
+fn ordered_reference_during_device_refresh_reaches_only_the_isolated_grant_check() {
+    let selector = novovm_protocol::native_query::ArchiveSelector {
+        height: 99,
+        offset: 0,
+        digest: [0; 32],
+    };
+    assert!(bootstrap_read(&Query::FinalizedBody(selector)));
+    assert_eq!(
+        bootstrap_read(&Query::FinalizedApplicationReference(selector)),
+        cfg!(feature = "consensus-qualification") && novovm_protocol::nov_network::ISOLATED_V4
+    );
 }
 
 pub(super) fn bootstrap_intake(parent: ParentPoint, message: &Message) -> bool {

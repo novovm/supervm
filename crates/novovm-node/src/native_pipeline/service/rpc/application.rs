@@ -408,12 +408,18 @@ impl RpcLifecycle {
                             &self.node.pipeline,
                             parent,
                             &self.node.business_context(parent.height.saturating_add(1)),
-                            &self.application_receipts,
-                            work.rows.iter().map_while(|row| {
-                                row.as_ref().ok().map(|(input, admitted)| (input, admitted))
-                            }),
-                            started,
                         )?);
+                    }
+                    if !work.read.as_mut().expect("application read").plan(
+                        &self.node.pipeline,
+                        &self.application_receipts,
+                        work.rows.iter().map_while(|row| {
+                            row.as_ref().ok().map(|(input, admitted)| (input, admitted))
+                        }),
+                        started,
+                    )? {
+                        self.admission.made_progress = true;
+                        return Ok(None);
                     }
                     work.read.as_mut().expect("application read").poll(
                         &self.node.pipeline,
@@ -775,8 +781,7 @@ impl RpcLifecycle {
         // while that prefix is draining. At capture exhaustion the admission
         // loop returns before opening another read. Never wait on a peer,
         // a new signature batch, I/O, a full pool or an existing selection.
-        if successor.is_none()
-            && self.application_selection.is_none()
+        if self.application_selection.is_none()
             && !self.ingress_batch_boundary
             && self.application_rows < self.batch_size.min(MAX_ROWS)
             && self.admission.draining_application_capture()
@@ -836,13 +841,19 @@ impl RpcLifecycle {
                         &self.node.pipeline,
                         parent,
                         &self.node.business_context(parent.height.saturating_add(1)),
-                        &self.application_receipts,
-                        selection.hashes.iter().map_while(|h| {
-                            let row = self.pending.get(h)?;
-                            Some((&row.input, row.admitted.as_ref()?))
-                        }),
-                        start,
                     )?);
+                }
+                if !selection.read.as_mut().expect("application read").plan(
+                    &self.node.pipeline,
+                    &self.application_receipts,
+                    selection.hashes.iter().map_while(|h| {
+                        let row = self.pending.get(h)?;
+                        Some((&row.input, row.admitted.as_ref()?))
+                    }),
+                    start,
+                )? {
+                    self.admission.made_progress = true;
+                    return Ok(None);
                 }
                 selection
                     .read

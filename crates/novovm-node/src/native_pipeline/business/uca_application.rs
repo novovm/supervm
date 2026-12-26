@@ -111,21 +111,16 @@ impl ApplicationGrantAccessV1 {
 
     pub(crate) fn preflight(
         &self,
-        state: &OwnedStateInput,
+        parent: &mut state::GrantParent<OwnedStateInput>,
         checked: &CheckedApplicationGrantV1,
-        parent_root: NodeHash,
-        parent_height: u64,
-        native_registration: bool,
     ) -> Result<()> {
+        let (_, parent_height) = parent.point();
         let height = parent_height
             .checked_add(1)
             .context("application height exhausted")?;
-        for row in self.execution_rows(
-            &mut state::GrantParent::new(state, parent_root, parent_height, native_registration),
-            checked,
-            height,
-            state::GrantIdSource::Declaration,
-        )? {
+        for row in
+            self.execution_rows(parent, checked, height, state::GrantIdSource::Declaration)?
+        {
             row.check_admission()?;
         }
         Ok(())
@@ -133,7 +128,7 @@ impl ApplicationGrantAccessV1 {
 
     fn execution_rows(
         &self,
-        parent: &mut state::GrantParent<'_>,
+        parent: &mut state::GrantParent<impl std::borrow::Borrow<OwnedStateInput>>,
         checked: &CheckedApplicationGrantV1,
         execution_height: u64,
         source: state::GrantIdSource<'_>,

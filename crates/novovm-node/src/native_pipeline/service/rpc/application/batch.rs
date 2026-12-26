@@ -1,6 +1,7 @@
 //! Coalesce a contiguous authenticated prefix. Only immutable tree bytes are
 //! shared. Per-command authority, admission outcomes and grants stay separate.
 use super::*;
+use crate::native_pipeline::business::uca_application::state::GrantParent;
 use crate::native_pipeline::state::frontier::{CaptureBudget, OwnedStateInput};
 use std::collections::BTreeSet;
 
@@ -44,7 +45,8 @@ fn extend_keys(keys: &mut BTreeSet<Vec<u8>>, row: BTreeSet<Vec<u8>>, limit: usiz
 /// One bounded read-only capture, always anchored by the controller, not input.
 pub(super) struct ApplicationRead {
     commands: VecDeque<Hash>,
-    state: Option<OwnedStateInput>,
+    planning: Option<BTreeSet<Vec<u8>>>,
+    state: Option<GrantParent<OwnedStateInput>>,
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
     wait: Option<profile::Span>,
@@ -117,50 +119,16 @@ impl ApplicationRead {
         Ok((id, keys))
     }
 
-    pub(super) fn new<'a>(
+    pub(super) fn new(
         pipeline: &CandidatePipeline,
         parent: ParentPoint,
         candidate: &BatchContext,
-        receipts: &BTreeMap<Hash, ApplicationCommandStatusV1>,
-        rows: impl Iterator<Item = (&'a AdmissionInput, &'a AdmittedTransfer)>,
-        started: Instant,
     ) -> Result<Self> {
         let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
-        let mut keys = BTreeSet::new();
-        let mut commands = VecDeque::new();
-        let limit = union_limit(pipeline.capture_budget());
-        for (input, admitted) in rows.take(MAX_ROWS) {
-            // Respect the existing native UCA local-turn latency budget.
-            if !commands.is_empty() && (keys.len() >= limit || started.elapsed() >= ROW_TURN) {
-                break;
-            }
-            let (id, row) =
-                match Self::prepare(pipeline, parent, candidate, receipts, input, admitted) {
-                    Ok(pair) => pair,
-                    Err(error) if commands.is_empty() => return Err(error),
-                    // Leave this row at its original position for its own outcome.
-                    Err(_) => break,
-                };
-            if !extend_keys(&mut keys, row, limit) {
-                break;
-            }
-            commands.push_back(id);
-        }
-        ensure!(!commands.is_empty(), "empty NUAP capture");
-        let declarations: Vec<_> = keys
-            .into_iter()
-            .map(|key| DeclaredAccess {
-                key,
-                may_put: false,
-                may_delete: false,
-            })
-            .collect();
         ensure!(
             parent.state_root != [0; 32],
             "published application root missing"
         );
-        let capture =
-            BulkCapture::new(parent.state_root, &declarations, pipeline.capture_budget())?;
         // Only authenticated tree nodes can be reused. Bind the template to
         // the controller's exact published parent, as for native UCA reads.
         let mut context = *candidate;
@@ -175,10 +143,11 @@ impl ApplicationRead {
         context.parent_state_version = parent.state_version;
         Ok(Self {
             context,
-            seed: pipeline.capture_read_seed(context, parent),
-            commands,
+            seed: None,
+            commands: VecDeque::new(),
+            planning: Some(BTreeSet::new()),
             state: None,
-            capture: Some(capture),
+            capture: None,
             ticket: None,
             wait: None,
             parent,
@@ -188,6 +157,69 @@ impl ApplicationRead {
                     .as_ref()
                     .is_some_and(|schedule| schedule.is_active_at(parent.height)),
         })
+    }
+
+    // A CPU turn is a yield point, never a batch boundary. Keep only
+    // declarations and IDs for this exact immutable prefix. The existing
+    // owner drops the entire read on parent change or admission failure.
+    pub(super) fn plan<'a>(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        receipts: &BTreeMap<Hash, ApplicationCommandStatusV1>,
+        rows: impl Iterator<Item = (&'a AdmissionInput, &'a AdmittedTransfer)>,
+        started: Instant,
+    ) -> Result<bool> {
+        let Some(keys) = self.planning.as_mut() else {
+            return Ok(true);
+        };
+        let commands = &mut self.commands;
+        let resume = commands.len();
+        let limit = union_limit(pipeline.capture_budget());
+        for (input, admitted) in rows.take(MAX_ROWS).skip(resume) {
+            // Respect the existing native UCA local-turn latency budget.
+            if !commands.is_empty() && keys.len() >= limit {
+                break;
+            }
+            if commands.len() > resume && started.elapsed() >= ROW_TURN {
+                return Ok(false);
+            }
+            let (id, row) = match Self::prepare(
+                pipeline,
+                self.parent,
+                &self.context,
+                receipts,
+                input,
+                admitted,
+            ) {
+                Ok(pair) => pair,
+                Err(error) if commands.is_empty() => return Err(error),
+                // Leave this row at its original position for its own outcome.
+                Err(_) => break,
+            };
+            if !extend_keys(keys, row, limit) {
+                break;
+            }
+            commands.push_back(id);
+        }
+        ensure!(!commands.is_empty(), "empty NUAP capture");
+        let declarations: Vec<_> = self
+            .planning
+            .take()
+            .expect("in progress")
+            .into_iter()
+            .map(|key| DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            })
+            .collect();
+        self.capture = Some(BulkCapture::new(
+            self.parent.state_root,
+            &declarations,
+            pipeline.capture_budget(),
+        )?);
+        self.seed = pipeline.capture_read_seed(self.context, self.parent);
+        Ok(true)
     }
 
     pub(super) fn poll(
@@ -207,18 +239,13 @@ impl ApplicationRead {
             pipeline.owns_admitted(admitted) && self.commands.front() == Some(&id),
             "application capture order mismatch"
         );
-        ApplicationGrantAccessV1::new(checked.intent().selector.clone())?.preflight(
-            self.state.as_ref().context(StateReadFailed)?,
-            &checked,
-            self.parent.state_root,
-            self.parent.height,
-            self.native_registration,
-        )?;
+        ApplicationGrantAccessV1::new(checked.intent().selector.clone())?
+            .preflight(self.state.as_mut().context(StateReadFailed)?, &checked)?;
         self.commands.pop_front();
         if self.commands.is_empty() {
             pipeline
                 .retain_capture_read_seed(
-                    self.state.take().context(StateReadFailed)?,
+                    self.state.take().context(StateReadFailed)?.into_input(),
                     self.context,
                     self.parent,
                 )
@@ -288,13 +315,21 @@ impl ApplicationRead {
                 Ok(false)
             }
             CaptureStep::Complete => {
-                self.state = Some(
-                    self.capture
-                        .take()
-                        .context(StateReadFailed)?
-                        .finish()
-                        .context(StateReadFailed)?,
+                let state = self
+                    .capture
+                    .take()
+                    .context(StateReadFailed)?
+                    .finish()
+                    .context(StateReadFailed)?;
+                ensure!(
+                    state.parent_root() == self.parent.state_root,
+                    StateReadFailed
                 );
+                self.state = Some(GrantParent::admission(
+                    state,
+                    self.parent.height,
+                    self.native_registration,
+                ));
                 self.seed = None;
                 Ok(true)
             }

@@ -120,6 +120,18 @@ fn batch_identity_reads_are_scoped_to_one_parent_and_domain() -> Result<()> {
         .is_err());
     let mut wrong = state::GrantParent::new(&input, empty_root(), 10, false).share_identities();
     assert!(first.read_parent(&mut wrong).is_err());
+    // Admission owns the capture across cooperative turns. The same
+    // two grants must share identity pages and re-read each grant.
+    let mut admission = state::GrantParent::admission(input, 10, false);
+    let (calls, keys) = read_batch_stats_for_test();
+    first.read_parent(&mut admission)?.current_identity(root)?;
+    second.read_parent(&mut admission)?.current_identity(root)?;
+    assert_eq!(read_batch_stats_for_test(), (calls + 3, keys + 37));
+    assert!(foreign
+        .read_parent(&mut admission)?
+        .current_identity(root)
+        .is_err());
+    assert_eq!(admission.into_input().parent_root(), root);
     Ok(())
 }
 

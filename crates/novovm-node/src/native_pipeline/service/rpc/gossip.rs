@@ -382,6 +382,36 @@ impl RpcLifecycle {
                 {
                     return Ok(());
                 }
+                // Only coalesce the already resident, authenticated capture.
+                // Do not hold an existing repair, a full credit window, or a
+                // source boundary. No IO or future arrivals are awaited.
+                if !self.ingress_batch_boundary
+                    && self.admission.draining_application_capture()
+                    && self.gossip_order.len() < self.batch_size
+                    && self
+                        .gossip_order
+                        .front()
+                        .and_then(|h| self.pending.get(h))
+                        .is_some_and(|row| matches!(row.position, PendingPosition::Application(_)))
+                {
+                    let mut left = offer_credit.min(self.input_body_limit());
+                    for row in self
+                        .gossip_order
+                        .iter()
+                        .filter_map(|id| self.pending.get(id))
+                    {
+                        if !matches!(row.position, PendingPosition::Application(_))
+                            || row.canonical_len >= left
+                        {
+                            left = 0;
+                            break;
+                        }
+                        left -= row.canonical_len;
+                    }
+                    if left > 0 {
+                        return Ok(());
+                    }
+                }
                 let mut hashes = Vec::new();
                 let mut bytes = 0;
                 while let Some(hash) = self.gossip_order.front().copied() {

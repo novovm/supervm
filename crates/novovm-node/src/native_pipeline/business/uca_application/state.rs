@@ -41,21 +41,16 @@ pub(super) enum GrantIdSource<'a> {
 
 /// A batch may share original identity reads only within this immutable input,
 /// parent and rule set. Grant pages and each effect's authorization stay distinct.
-pub(super) struct GrantParent<'a> {
-    input: &'a OwnedStateInput,
+pub(crate) struct GrantParent<I> {
+    input: I,
     root: NodeHash,
     height: u64,
     native_registration: bool,
     identities: Option<BTreeMap<Vec<u8>, UcaIdentityViewV1>>,
 }
 
-impl<'a> GrantParent<'a> {
-    pub(super) fn new(
-        input: &'a OwnedStateInput,
-        root: NodeHash,
-        height: u64,
-        native_registration: bool,
-    ) -> Self {
+impl<I> GrantParent<I> {
+    pub(super) fn new(input: I, root: NodeHash, height: u64, native_registration: bool) -> Self {
         Self {
             input,
             root,
@@ -72,6 +67,19 @@ impl<'a> GrantParent<'a> {
 
     pub(super) fn point(&self) -> (NodeHash, u64) {
         (self.root, self.height)
+    }
+}
+
+impl GrantParent<OwnedStateInput> {
+    // Keep the immutable input and its decoded identities together. There
+    // is no API for transferring the map to another capture or parent.
+    pub(crate) fn admission(input: OwnedStateInput, height: u64, native: bool) -> Self {
+        let root = input.parent_root();
+        Self::new(input, root, height, native).share_identities()
+    }
+
+    pub(crate) fn into_input(self) -> OwnedStateInput {
+        self.input
     }
 }
 
@@ -136,10 +144,10 @@ impl ApplicationGrantAccessV1 {
 
     pub(super) fn read_parent(
         &self,
-        parent: &mut GrantParent<'_>,
+        parent: &mut GrantParent<impl std::borrow::Borrow<OwnedStateInput>>,
     ) -> Result<ApplicationGrantObservationV1> {
         let (parent_root, height) = parent.point();
-        let input = parent.input;
+        let input = std::borrow::Borrow::<OwnedStateInput>::borrow(&parent.input);
         // The original prefix includes chain, genesis and the complete UCA ID.
         let key = self.identity.prefix();
         let identity = match parent.identities.as_ref().and_then(|map| map.get(key)) {
