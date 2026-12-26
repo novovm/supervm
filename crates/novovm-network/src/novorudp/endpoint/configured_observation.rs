@@ -19,7 +19,7 @@ pub struct ObservedUdpAddressV1 {
 pub struct ConfiguredUdpObservationsV1 {
     #[cfg(feature = "iroh-transport")]
     binding: Arc<std::sync::OnceLock<(crate::novorudp::stun::Mapping, tokio::runtime::Handle)>>,
-    samples: Arc<Mutex<Vec<ObservedUdpAddressV1>>>,
+    samples: Arc<Mutex<Vec<Published>>>,
     selected: Arc<Mutex<Option<Selection>>>,
     generation: Arc<AtomicU64>,
     responder: bool,
@@ -29,6 +29,53 @@ pub struct ConfiguredUdpObservationsV1 {
 enum Selection {
     Pair(Arc<observer_refresh::Witnesses>),
     Probe(Arc<observer_refresh::ProbeHint>),
+    Reverse(Arc<LeasedReverse>),
+}
+
+struct Published {
+    observation: ObservedUdpAddressV1,
+    lease: Option<(u64, NativeRecoveryLocatorV1)>,
+}
+
+struct LeasedReverse {
+    key: Vec<u8>,
+    id: String,
+    authority: NativeRecoveryAuthorityV1,
+}
+
+fn renewal(old: NativeRecoveryLocatorV1, new: NativeRecoveryLocatorV1) -> bool {
+    old.address == new.address
+        && old.grant_revision == new.grant_revision
+        && old.sequence <= new.sequence
+}
+
+impl LeasedReverse {
+    fn current(&self, wall: u64) -> Option<NativeRecoveryLocatorV1> {
+        let lease = (self.authority)(&self.key, wall)?;
+        (lease.sequence > 0
+            && lease.grant_revision > 0
+            && wall < lease.expires_at_ms
+            && (is_public_observed_endpoint_v2(lease.address)
+                || cfg!(test) && lease.address.ip().is_loopback()))
+        .then_some(lease)
+    }
+
+    fn client(
+        &self,
+        endpoint: &NativeEndpoint,
+        wall: u64,
+    ) -> Option<(usize, NativeRecoveryLocatorV1)> {
+        let lease = self.current(wall)?;
+        let route = NativeRoute::Udp(lease.address);
+        let peer = *endpoint.sources.get(&route)?;
+        let p = endpoint.peers.get(&peer)?;
+        (p.configured_key.is_none()
+            && !p.observation_only
+            && p.id.as_ref() == self.id
+            && endpoint.local_key != self.key
+            && endpoint.peer_route(peer).ok() == Some(route))
+        .then_some((peer, lease))
+    }
 }
 
 impl ConfiguredUdpObservationsV1 {
@@ -63,8 +110,27 @@ impl ConfiguredUdpObservationsV1 {
     pub fn failed_observer_v1(&self) -> Option<Vec<u8>> {
         match self.selected.lock().ok()?.as_ref()? {
             Selection::Pair(w) => w.failed_key(),
-            Selection::Probe(_) => None,
+            Selection::Probe(_) | Selection::Reverse(_) => None,
         }
+    }
+
+    /// Only an already authenticated UDP client can answer. The authority must
+    /// bind the signed observer lease to the current finalized head and grant.
+    /// Unlike a bootstrap hint this evidence can corroborate a configured peer.
+    pub fn install_leased_reverse_v1(
+        &self,
+        key: Vec<u8>,
+        authority: NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        ensure!(
+            self.responder && key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid leased reverse witness"
+        );
+        self.replace(Some(Selection::Reverse(Arc::new(LeasedReverse {
+            id: peer_id_from_mldsa65_public_key_v1(&key).to_string(),
+            key,
+            authority,
+        }))))
     }
 
     /// Help one authorized responder obtain a reciprocal challenge on this socket.
@@ -109,19 +175,36 @@ impl ConfiguredUdpObservationsV1 {
     }
 
     pub fn current(&self, wall_ms: u64) -> Vec<ObservedUdpAddressV1> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let snapshot = self.selected.lock().ok().and_then(|s| s.clone());
+        let lease = match &snapshot {
+            Some(Selection::Reverse(w)) => w.current(wall_ms).map(|l| (generation, l)),
+            _ => None,
+        };
         let mut current: Vec<_> = self
             .samples
             .lock()
             .map(|observations| {
                 observations
                     .iter()
-                    .copied()
+                    .filter_map(|entry| {
+                        let mut result = entry.observation;
+                        if let Some((epoch, old)) = entry.lease {
+                            let (selected, new) = lease?;
+                            if epoch != selected
+                                || !renewal(old, new)
+                                || self.generation.load(Ordering::Acquire) != generation
+                            {
+                                return None;
+                            }
+                            result.expires_at_ms = result.expires_at_ms.min(new.expires_at_ms);
+                        }
+                        Some(result)
+                    })
                     .filter(|entry| entry.expires_at_ms > wall_ms)
                     .collect()
             })
             .unwrap_or_default();
-        let generation = self.generation.load(Ordering::Acquire);
-        let snapshot = self.selected.lock().ok().and_then(|s| s.clone());
         if let Some(Selection::Pair(w)) = snapshot {
             if let Some(m) = w.state.current(wall_ms, Instant::now()) {
                 if m.leases.is_some()
@@ -144,18 +227,23 @@ struct Attempt {
     challenge: EndpointObservationProbeV2,
     session: [u8; 16],
     deadline: Instant,
+    lease_end: u64,
 }
 
 struct Sample {
     session: [u8; 16],
     observer: SocketAddr,
     expires: Instant,
+    lease_end: u64,
 }
 
 pub(super) struct ProbeState {
     #[cfg(test)]
     verified_replies: BTreeMap<SocketAddr, SocketAddr>,
     reverse: Option<String>,
+    leased: Option<Arc<LeasedReverse>>,
+    client: Option<(usize, NativeRecoveryLocatorV1)>,
+    next_client: Option<Instant>,
     shared: ConfiguredUdpObservationsV1,
     generation: u64,
     probe: observer_refresh::ProbeOnly,
@@ -214,6 +302,9 @@ impl NativeEndpoint {
             #[cfg(test)]
             verified_replies: BTreeMap::new(),
             reverse: None,
+            leased: None,
+            client: None,
+            next_client: None,
             shared: shared.clone(),
             generation: 0,
             probe: Default::default(),
@@ -269,6 +360,20 @@ impl NativeEndpoint {
 }
 
 impl ProbeState {
+    fn set_client(&mut self, client: Option<(usize, NativeRecoveryLocatorV1)>, wall: u64) {
+        if self.client != client {
+            if let Some((old, prior)) = self.client {
+                if !client.is_some_and(|(p, l)| {
+                    p == old && wall < prior.expires_at_ms && renewal(prior, l)
+                }) {
+                    self.attempts.remove(&old);
+                    self.samples.retain(|&(p, _), _| p != old);
+                }
+            }
+            self.client = client;
+        }
+    }
+
     pub(super) fn replaced(&self) -> bool {
         self.generation != self.shared.generation.load(Ordering::Acquire)
     }
@@ -295,6 +400,8 @@ impl ProbeState {
         // owner alone removes the old temporary peer. Do not touch a listener
         // refresh or any established configured business session.
         if self.replaced() {
+            self.set_client(None, wall_ms);
+            self.leased = None;
             self.probe.clear(endpoint, frames);
             if let Some(refresh) = endpoint.observer_refresh.take() {
                 if !refresh.is_configured() {
@@ -312,6 +419,10 @@ impl ProbeState {
                             Some(observer_refresh::Refresh::configured(w.clone(), local, now));
                     }
                     Some(Selection::Probe(hint)) => self.probe.hint = Some(hint.clone()),
+                    Some(Selection::Reverse(w)) if self.reverse.is_none() => {
+                        self.leased = Some(w.clone())
+                    }
+                    Some(Selection::Reverse(_)) => {}
                     None => {}
                 }
             }
@@ -319,21 +430,35 @@ impl ProbeState {
         if self.probe.hint.is_some() && endpoint.observer_refresh.is_none() {
             self.probe.poll(endpoint, frames, wall_ms, now);
         }
+        if let Some(w) = &self.leased {
+            self.set_client(w.client(endpoint, wall_ms), wall_ms);
+        }
+        let client = self.client;
+        let lease_end = |peer| {
+            client
+                .filter(|(id, _)| *id == peer)
+                .map_or(u64::MAX, |(_, l)| l.expires_at_ms)
+        };
         let reverse = self.reverse.as_deref();
         let eligible = |peer: usize| {
             endpoint.configured_udp_peer(peer)
+                || client.is_some_and(|(id, _)| peer == id)
                 || (reverse.is_some()
                     && endpoint.peer_id(peer).ok() == reverse
                     && endpoint.session_id(peer).is_some()
                     && matches!(endpoint.peer_route(peer), Ok(NativeRoute::Udp(_))))
         };
         self.attempts.retain(|&peer, attempt| {
-            now < attempt.deadline
+            attempt.lease_end = attempt.lease_end.min(lease_end(peer));
+            wall_ms < attempt.lease_end
+                && now < attempt.deadline
                 && eligible(peer)
                 && endpoint.session_id(peer) == Some(attempt.session)
         });
         self.samples.retain(|&(peer, _), sample| {
-            now < sample.expires
+            sample.lease_end = sample.lease_end.min(lease_end(peer));
+            wall_ms < sample.lease_end
+                && now < sample.expires
                 && eligible(peer)
                 && endpoint.session_id(peer) == Some(sample.session)
         });
@@ -347,6 +472,7 @@ impl ProbeState {
                 return true;
             };
             let session = attempt.session;
+            let lease_end = attempt.lease_end;
             self.attempts.remove(&peer);
             if let (Some(local), Ok(NativeRoute::Udp(observer))) =
                 (local, endpoint.peer_route(peer))
@@ -360,6 +486,7 @@ impl ProbeState {
                             session,
                             observer,
                             expires: now + SAMPLE_LIFETIME,
+                            lease_end,
                         },
                     );
                 }
@@ -367,65 +494,25 @@ impl ProbeState {
             false
         });
 
-        let mut addresses = BTreeMap::<SocketAddr, BTreeMap<std::net::IpAddr, Instant>>::new();
-        for (&(_, address), sample) in &self.samples {
-            addresses
-                .entry(address)
-                .or_default()
-                .entry(sample.observer.ip())
-                .and_modify(|expires| *expires = (*expires).max(sample.expires))
-                .or_insert(sample.expires);
-        }
-        if let Ok(mut current) = self.shared.samples.lock() {
-            *current = addresses
-                .into_iter()
-                .filter_map(|(address, observers)| {
-                    let minimum = if is_public_observed_endpoint_v2(address) {
-                        2
-                    } else {
-                        1
-                    };
-                    let independent_observers = observers.len();
-                    let mut leases = observers.into_values().collect::<Vec<_>>();
-                    leases.sort_unstable_by(|a, b| b.cmp(a));
-                    let expires = *leases.get(minimum - 1)?;
-                    Some(ObservedUdpAddressV1 {
-                        address,
-                        independent_observers,
-                        expires_at_ms: wall_ms.saturating_add(
-                            expires.saturating_duration_since(now).as_millis() as u64,
-                        ),
-                    })
-                })
-                .collect();
-        }
+        self.publish_samples(wall_ms, now);
         // The original listener releases temporary sessions after its answer.
-        // Challenge the authenticated caller first, on that exact session. Never
-        // interpret the inbound request, a carrier or a socket as evidence.
-        if let Some(id) = reverse {
-            if let Some(peer) = frames.iter().find_map(|frame| {
+        // A leased reverse client may already be connected before discovery.
+        let incoming = reverse.and_then(|id| {
+            frames.iter().find_map(|frame| {
                 (frame.peer_id() == id
                     && !self.attempts.contains_key(&frame.peer())
                     && crate::endpoint_observation::observation_reply_v2(endpoint, frame).is_some())
                 .then_some(frame.peer())
-            }) {
-                if let Some(session) = endpoint.session_id(peer) {
-                    let challenge = EndpointObservationProbeV2::default();
-                    if endpoint
-                        .try_send(peer, &challenge.request(session))
-                        .unwrap_or(false)
-                    {
-                        self.attempts.insert(
-                            peer,
-                            Attempt {
-                                challenge,
-                                session,
-                                deadline: now + ATTEMPT,
-                            },
-                        );
-                    }
-                }
+            })
+        });
+        let leased = client.map(|(peer, _)| peer).filter(|peer| {
+            self.next_client.is_none_or(|next| now >= next) && !self.attempts.contains_key(peer)
+        });
+        if let Some(peer) = incoming.or(leased) {
+            if leased.is_some() {
+                self.next_client = Some(now + INTERVAL);
             }
+            self.challenge(endpoint, peer, now, lease_end(peer));
         }
         if self.next.is_some_and(|next| now < next) {
             return;
@@ -441,23 +528,88 @@ impl ProbeState {
         }
         self.next = Some(now + INTERVAL);
         for peer in peers {
-            let Some(session) = endpoint.session_id(peer) else {
+            self.challenge(endpoint, peer, now, u64::MAX);
+        }
+    }
+
+    fn challenge(
+        &mut self,
+        endpoint: &mut NativeEndpoint,
+        peer: usize,
+        now: Instant,
+        lease_end: u64,
+    ) {
+        let Some(session) = endpoint.session_id(peer) else {
+            return;
+        };
+        let challenge = EndpointObservationProbeV2::default();
+        if endpoint
+            .try_send(peer, &challenge.request(session))
+            .unwrap_or(false)
+        {
+            self.attempts.insert(
+                peer,
+                Attempt {
+                    challenge,
+                    session,
+                    deadline: now + ATTEMPT,
+                    lease_end,
+                },
+            );
+        }
+    }
+
+    fn publish_samples(&self, wall_ms: u64, now: Instant) {
+        let client = self.client;
+        let mut addresses = BTreeMap::<SocketAddr, BTreeMap<std::net::IpAddr, Instant>>::new();
+        for (&(peer, address), sample) in &self.samples {
+            if client.is_some_and(|(id, _)| peer == id) {
                 continue;
-            };
-            let challenge = EndpointObservationProbeV2::default();
-            if endpoint
-                .try_send(peer, &challenge.request(session))
-                .is_ok_and(|sent| sent)
-            {
-                self.attempts.insert(
-                    peer,
-                    Attempt {
-                        challenge,
-                        session,
-                        deadline: now + ATTEMPT,
-                    },
-                );
             }
+            addresses
+                .entry(address)
+                .or_default()
+                .entry(sample.observer.ip())
+                .and_modify(|expires| *expires = (*expires).max(sample.expires))
+                .or_insert(sample.expires);
+        }
+        if let Ok(mut current) = self.shared.samples.lock() {
+            *current = addresses
+                .into_iter()
+                .filter_map(|(address, mut observers)| {
+                    let minimum = if is_public_observed_endpoint_v2(address) {
+                        2
+                    } else {
+                        1
+                    };
+                    // Only a missing second public witness may use this lease.
+                    // Keep independently valid configured samples unconditionally.
+                    let lease = if observers.len() < minimum {
+                        let (peer, mut lease) = client?;
+                        let sample = self.samples.get(&(peer, address))?;
+                        lease.expires_at_ms = lease.expires_at_ms.min(sample.lease_end);
+                        observers.insert(sample.observer.ip(), sample.expires);
+                        Some((self.generation, lease))
+                    } else {
+                        None
+                    };
+                    let independent_observers = observers.len();
+                    let mut leases = observers.into_values().collect::<Vec<_>>();
+                    leases.sort_unstable_by(|a, b| b.cmp(a));
+                    let expires = *leases.get(minimum - 1)?;
+                    let expires = wall_ms
+                        .saturating_add(expires.saturating_duration_since(now).as_millis() as u64);
+                    Some(Published {
+                        observation: ObservedUdpAddressV1 {
+                            address,
+                            independent_observers,
+                            expires_at_ms: lease
+                                .map_or(expires, |(_, l)| expires.min(l.expires_at_ms)),
+                        },
+                        lease,
+                    })
+                })
+                .collect();
         }
     }
 }
@@ -649,6 +801,172 @@ mod tests {
         assert!(endpoint.observer_refresh.is_none());
         assert!(shared.failed_observer_v1().is_none());
         assert_eq!(endpoint.local_addr()?, local);
+        Ok(())
+    }
+
+    #[test]
+    fn leased_reverse_borrows_only_the_existing_authenticated_client() -> Result<()> {
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let budget = NativeHandshakeBudget {
+            lifetime: ATTEMPT,
+            retry: Duration::from_millis(40),
+        };
+        let mut node = NativeEndpoint::listen_clients(
+            UdpSocket::bind("127.0.0.1:0")?,
+            key(10),
+            1,
+            vec![7],
+            budget.clone(),
+        )?;
+        let shared = node.observe_configured_udp_v1()?;
+        let local = node.local_addr()?;
+        let socket = UdpSocket::bind("127.0.0.2:0")?;
+        let address = socket.local_addr()?;
+        let lease = NativeRecoveryLocatorV1 {
+            address,
+            grant_revision: 1,
+            sequence: 3,
+            expires_at_ms: wall + 30_000,
+        };
+        let pin = key(11).public_key().to_vec();
+        shared.install_leased_reverse_v1(pin.clone(), Arc::new(move |_, _| Some(lease)))?;
+        node.poll(wall, start, 16)?;
+        assert!(node.observation_peer.is_none() && node.peers.is_empty());
+        let mut client = NativeEndpoint::connect_client(
+            socket,
+            key(11),
+            NativePeer {
+                address: local,
+                key: key(10).public_key().to_vec(),
+            },
+            budget,
+            wall,
+            start,
+        )?;
+        shared.install_leased_reverse_v1(
+            key(12).public_key().to_vec(),
+            Arc::new(move |_, _| Some(lease)),
+        )?;
+        let mut authorized = false;
+        while start.elapsed() < ATTEMPT {
+            let now = Instant::now();
+            let time = wall + start.elapsed().as_millis() as u64;
+            assert!(node.poll(time, now, 16)?.frames.is_empty());
+            assert!(node.observation_peer.is_none() && shared.current(time).is_empty());
+            for frame in client.poll(time, now, 16)?.frames {
+                assert!(authorized, "unrelated client received a challenge");
+                let (seen, reply) =
+                    crate::endpoint_observation::observation_reply_v2(&client, &frame)
+                        .context("expected a reverse challenge")?;
+                assert_eq!(seen, local);
+                assert!(client.try_send(0, &reply)?);
+            }
+            if !authorized && node.session_id(0).is_some() {
+                assert!(node
+                    .configured_observation
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .is_none());
+                shared.install_leased_reverse_v1(pin.clone(), Arc::new(move |_, _| Some(lease)))?;
+                authorized = true;
+            }
+            if node
+                .configured_observation
+                .as_ref()
+                .unwrap()
+                .verified_replies
+                .get(&address)
+                == Some(&local)
+            {
+                let session = node.session_id(0).context("original session missing")?;
+                assert!(!node.configured_udp_peer(0));
+                shared.clear_observers_v1()?;
+                node.poll(time, now, 16)?;
+                assert!(node
+                    .configured_observation
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .is_none());
+                assert_eq!(node.session_id(0), Some(session));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::bail!("leased reverse challenge was not answered")
+    }
+
+    #[test]
+    fn leased_reverse_requires_a_second_ip_and_cannot_extend_evidence() -> Result<()> {
+        let now = Instant::now();
+        let mut node = NativeEndpoint::listen_clients(
+            UdpSocket::bind("127.0.0.1:0")?,
+            key(1),
+            1,
+            vec![7],
+            NativeHandshakeBudget {
+                lifetime: ATTEMPT,
+                retry: Duration::from_millis(40),
+            },
+        )?;
+        let shared = node.observe_configured_udp_v1()?;
+        let lease = NativeRecoveryLocatorV1 {
+            address: "12.1.1.1:43001".parse()?,
+            sequence: 2,
+            grant_revision: 1,
+            expires_at_ms: 30_000,
+        };
+        let active = Arc::new(Mutex::new(Some(lease)));
+        let proof = active.clone();
+        shared.install_leased_reverse_v1(
+            key(2).public_key().to_vec(),
+            Arc::new(move |_, _| *proof.lock().unwrap()),
+        )?;
+        node.poll(100, now, 16)?;
+        let state = node.configured_observation.as_mut().unwrap();
+        // Unit test of the publication rule only. Loopback is never publishable.
+        let address = "12.1.1.2:43002".parse()?;
+        let sample = |observer| Sample {
+            session: [1; 16],
+            observer,
+            expires: now + SAMPLE_LIFETIME,
+            lease_end: 30_000,
+        };
+        state.set_client(Some((1, lease)), 100);
+        state.samples.insert((1, address), sample(lease.address));
+        state.publish_samples(100, now);
+        assert!(shared.current(100).is_empty());
+        state
+            .samples
+            .insert((0, address), sample("12.1.1.1:43003".parse()?));
+        state.publish_samples(100, now);
+        assert!(shared.current(100).is_empty());
+        state
+            .samples
+            .insert((0, address), sample("12.1.1.3:43003".parse()?));
+        state.publish_samples(100, now);
+        assert_eq!(shared.current(100)[0].independent_observers, 2);
+        let newer = NativeRecoveryLocatorV1 {
+            sequence: 3,
+            expires_at_ms: 40_000,
+            ..lease
+        };
+        *active.lock().unwrap() = Some(newer);
+        state.set_client(Some((1, newer)), 10_000);
+        state.publish_samples(10_000, now);
+        assert_eq!(shared.current(10_000)[0].expires_at_ms, 30_000);
+        assert!(shared.current(30_000).is_empty());
+        *active.lock().unwrap() = Some(NativeRecoveryLocatorV1 {
+            grant_revision: 2,
+            ..newer
+        });
+        assert!(shared.current(10_001).is_empty());
+        *active.lock().unwrap() = None;
+        assert!(shared.current(10_002).is_empty());
+        state.set_client(None, 10_002);
+        assert!(!state.samples.contains_key(&(1, address)));
         Ok(())
     }
 

@@ -42,6 +42,17 @@ struct ObserverPair {
     addresses: [SocketAddr; 2],
 }
 
+// A certified observer may already be calling the original socket. A
+// lease permits answering on that session, never dialing it as a validator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LeasedReverse {
+    key: Vec<u8>,
+    owner: ProofPositionV2,
+    head: relay::CertifiedHead,
+    revision: u64,
+    address: SocketAddr,
+}
+
 impl ObserverPair {
     fn contains_route(&self, key: &[u8], address: Option<SocketAddr>) -> bool {
         self.keys
@@ -52,6 +63,7 @@ impl ObserverPair {
 }
 
 struct CheckedLocator {
+    observer_only: bool,
     provider: Option<(ProofPositionV2, u64)>,
     retry_after: Option<Instant>,
     head: relay::CertifiedHead,
@@ -230,6 +242,59 @@ impl RecoveryDirectory {
             lease.head = head;
             self.observations_changed.store(true, Ordering::Release);
         }
+    }
+
+    fn leased_reverse(
+        &self,
+        key: &[u8],
+        head: Option<relay::CertifiedHead>,
+        wall: u64,
+        now: Instant,
+    ) -> Option<LeasedReverse> {
+        let head = head?;
+        let leases = self.leases.lock().ok()?;
+        let lease = leases.get(key)?;
+        let (owner, address) = self.candidate(key, lease, wall, now)?;
+        (lease.head == head && lease.provider?.0 == owner && lease.observer_only).then(|| {
+            LeasedReverse {
+                key: key.to_vec(),
+                owner,
+                head,
+                revision: lease.revision,
+                address,
+            }
+        })
+    }
+
+    fn reverse_authority(
+        &self,
+        pin: LeasedReverse,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    ) -> NativeRecoveryAuthorityV1 {
+        let leases = Arc::downgrade(&self.leases);
+        Arc::new(move |key, wall| {
+            if key != pin.key || *finality.borrow() != Some(pin.head) {
+                return None;
+            }
+            let leases = leases.upgrade()?;
+            let leases = leases.lock().ok()?;
+            let grant = leases.get(key)?;
+            let (owner, expires) = grant.provider?;
+            let expires_at_ms = expires.min(grant.record.expires_at_ms);
+            (grant.head == pin.head
+                && owner == pin.owner
+                && grant.revision == pin.revision
+                && grant.address == Some(pin.address)
+                && grant.record.issued_at_ms <= wall
+                && wall < expires_at_ms
+                && grant.observer_only)
+                .then_some(NativeRecoveryLocatorV1 {
+                    address: pin.address,
+                    sequence: grant.record.sequence,
+                    grant_revision: pin.revision,
+                    expires_at_ms,
+                })
+        })
     }
 
     fn select(
@@ -419,6 +484,9 @@ async fn check_records(
         directory.accept(
             key.clone(),
             CheckedLocator {
+                observer_only: found.provider.is_some()
+                    && address.is_some()
+                    && native_observation_address(&record).ok().flatten() == address,
                 provider: found.provider,
                 retry_after: None,
                 head,
@@ -459,6 +527,7 @@ pub(super) struct RecoveryPoll<'a> {
     directory: RecoveryDirectory,
     probe: Option<SeedProbe>,
     probing: bool,
+    reverse: Option<LeasedReverse>,
     sample_next: bool,
     reader: query_carrier::Ingress,
     finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
@@ -482,6 +551,7 @@ impl<'a> RecoveryPoll<'a> {
             directory,
             probe: probe.map(SeedProbe::new),
             probing: false,
+            reverse: None,
             sample_next: false,
             reader,
             finality,
@@ -523,7 +593,11 @@ impl<'a> RecoveryPoll<'a> {
                 .observers
                 .as_ref()
                 .is_some_and(|policy| Some(policy.local) == local_owner);
-        if !due && !changed && (!self.probing || probe_enabled) {
+        if !due
+            && !changed
+            && (!self.probing || probe_enabled)
+            && (self.reverse.is_none() || local_owner.is_some())
+        {
             return;
         }
         // Sample often enough to collect two independent leases even when the
@@ -543,7 +617,25 @@ impl<'a> RecoveryPoll<'a> {
                 .as_ref()
                 .filter(|_| probe_enabled && selected.is_none())
                 .and_then(|p| p.current(head, wall, now));
-            if selected != self.active || self.probing != single.is_some() {
+            // Only a currently authorized pinned seed with its own signed
+            // observer-only record can contribute via an inbound session.
+            // A bootstrap probe carries no such authority.
+            let reverse = if selected.is_none()
+                && self.probe.is_none()
+                && local_owner == Some(policy.local)
+            {
+                seeds
+                    .iter()
+                    .filter(|s| s.quarantined.is_none())
+                    .filter_map(|s| s.key.as_deref())
+                    .find_map(|key| self.directory.leased_reverse(key, head, wall, now))
+            } else {
+                None
+            };
+            if selected != self.active
+                || self.probing != single.is_some()
+                || self.reverse != reverse
+            {
                 let handle = &policy.publication.observations;
                 let result = match &selected {
                     Some(pair) => handle.install_observers_v1(
@@ -556,13 +648,21 @@ impl<'a> RecoveryPoll<'a> {
                             key.clone(),
                             probe.resolver(self.finality.clone()),
                         ),
-                        _ => handle.clear_observers_v1(),
+                        _ => match &reverse {
+                            Some(pin) => handle.install_leased_reverse_v1(
+                                pin.key.clone(),
+                                self.directory
+                                    .reverse_authority(pin.clone(), self.finality.clone()),
+                            ),
+                            None => handle.clear_observers_v1(),
+                        },
                     },
                 };
                 match result {
                     Ok(()) => {
                         self.active = selected;
                         self.probing = single.is_some();
+                        self.reverse = reverse;
                     }
                     Err(error) => failures.record("discovery_observer_update", None, &error),
                 }
@@ -724,7 +824,7 @@ mod tests {
             );
         }
         let lookup = directory.authority(finality.clone());
-        let probe = directory.locator_authority(finality, true);
+        let probe = directory.locator_authority(finality.clone(), true);
         let select =
             |wall| directory.select(Some(head), wall, Instant::now(), None, Duration::ZERO);
         for (i, number, addr) in [
@@ -755,6 +855,7 @@ mod tests {
             directory.accept(
                 key.to_vec(),
                 CheckedLocator {
+                    observer_only: true,
                     provider,
                     retry_after: None,
                     head,
@@ -766,6 +867,16 @@ mod tests {
             assert!(lookup(key, 1001).is_none());
             assert_eq!(probe(key, 1001).unwrap().expires_at_ms, 1500);
             assert!(probe(key, 1500).is_none());
+            let lease = directory
+                .leased_reverse(key, Some(head), 1001, Instant::now())
+                .unwrap();
+            let reverse = directory.reverse_authority(lease, finality.clone());
+            assert_eq!(reverse(key, 1001).unwrap().address, address);
+            assert!(reverse(key, 1500).is_none());
+            assert!(reverse(keys[1 - i].public_key(), 1001).is_none());
+            tip.send_replace(Some((8, [3; 32])));
+            assert!(reverse(key, 1001).is_none());
+            tip.send_replace(Some(head));
             assert_eq!(select(1001).is_some(), i == 1);
         }
         assert!(select(1500).is_none());
@@ -827,6 +938,7 @@ mod tests {
             directory.accept(
                 vec![k],
                 CheckedLocator {
+                    observer_only: false,
                     provider: Some((u.parse()?, expiry)),
                     retry_after: None,
                     head,
@@ -929,6 +1041,7 @@ mod tests {
         let lookup = directory.authority(observed);
         let address = "192.0.2.1:1234".parse()?;
         let record = |head, sequence, revision, address| CheckedLocator {
+            observer_only: false,
             provider: None,
             retry_after: None,
             head,
