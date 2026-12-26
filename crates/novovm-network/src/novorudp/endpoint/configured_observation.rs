@@ -20,9 +20,15 @@ pub struct ConfiguredUdpObservationsV1 {
     #[cfg(feature = "iroh-transport")]
     binding: Arc<std::sync::OnceLock<(crate::novorudp::stun::Mapping, tokio::runtime::Handle)>>,
     samples: Arc<Mutex<Vec<ObservedUdpAddressV1>>>,
-    selected: Arc<Mutex<Option<Arc<observer_refresh::Witnesses>>>>,
+    selected: Arc<Mutex<Option<Selection>>>,
     generation: Arc<AtomicU64>,
     responder: bool,
+}
+
+#[derive(Clone)]
+enum Selection {
+    Pair(Arc<observer_refresh::Witnesses>),
+    Probe(Arc<observer_refresh::ProbeHint>),
 }
 
 impl ConfiguredUdpObservationsV1 {
@@ -35,12 +41,12 @@ impl ConfiguredUdpObservationsV1 {
         hint.request();
         Some(hint.clone())
     }
-    fn replace(&self, witnesses: Option<observer_refresh::Witnesses>) -> Result<()> {
+    fn replace(&self, selection: Option<Selection>) -> Result<()> {
         let mut selected = self
             .selected
             .lock()
             .map_err(|_| anyhow::anyhow!("observer lock poisoned"))?;
-        *selected = witnesses.map(Arc::new);
+        *selected = selection;
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -55,7 +61,27 @@ impl ConfiguredUdpObservationsV1 {
 
     /// Persistent for this selection until a successful round or replacement.
     pub fn failed_observer_v1(&self) -> Option<Vec<u8>> {
-        self.selected.lock().ok()?.as_ref()?.failed_key()
+        match self.selected.lock().ok()?.as_ref()? {
+            Selection::Pair(w) => w.failed_key(),
+            Selection::Probe(_) => None,
+        }
+    }
+
+    /// Help one authorized responder obtain a reciprocal challenge on this socket.
+    /// The nonblocking resolver must withdraw the hint on expiry or loss of authority.
+    /// This selection cannot produce a mapping or a recovery route.
+    pub fn install_probe_only_v1(
+        &self,
+        key: Vec<u8>,
+        resolve: Arc<dyn Fn(u64) -> Option<SocketAddr> + Send + Sync>,
+    ) -> Result<()> {
+        ensure!(
+            self.responder && key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid observer probe identity or listener"
+        );
+        self.replace(Some(Selection::Probe(Arc::new(
+            observer_refresh::ProbeHint { key, resolve },
+        ))))
     }
 
     /// Two independent peer keys, including live business peers. Resolve their addresses only through
@@ -72,12 +98,14 @@ impl ConfiguredUdpObservationsV1 {
                     .all(|k| k.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES),
             "distinct observation identities required"
         );
-        self.replace(Some(observer_refresh::Witnesses {
-            keys,
-            authority,
-            state: Default::default(),
-            failed: Default::default(),
-        }))
+        self.replace(Some(Selection::Pair(Arc::new(
+            observer_refresh::Witnesses {
+                keys,
+                authority,
+                state: Default::default(),
+                failed: Default::default(),
+            },
+        ))))
     }
 
     pub fn current(&self, wall_ms: u64) -> Vec<ObservedUdpAddressV1> {
@@ -94,7 +122,7 @@ impl ConfiguredUdpObservationsV1 {
             .unwrap_or_default();
         let generation = self.generation.load(Ordering::Acquire);
         let snapshot = self.selected.lock().ok().and_then(|s| s.clone());
-        if let Some(w) = snapshot {
+        if let Some(Selection::Pair(w)) = snapshot {
             if let Some(m) = w.state.current(wall_ms, Instant::now()) {
                 if m.leases.is_some()
                     && m.leases == w.leases(wall_ms)
@@ -130,6 +158,7 @@ pub(super) struct ProbeState {
     reverse: Option<String>,
     shared: ConfiguredUdpObservationsV1,
     generation: u64,
+    probe: observer_refresh::ProbeOnly,
     attempts: BTreeMap<usize, Attempt>,
     samples: BTreeMap<(usize, SocketAddr), Sample>,
     next: Option<Instant>,
@@ -187,6 +216,7 @@ impl NativeEndpoint {
             reverse: None,
             shared: shared.clone(),
             generation: 0,
+            probe: Default::default(),
             attempts: BTreeMap::new(),
             samples: BTreeMap::new(),
             next: None,
@@ -226,6 +256,16 @@ impl NativeEndpoint {
                 .peer_route(index)
                 .is_ok_and(|route| matches!(route, NativeRoute::Udp(_)))
     }
+
+    // Retire before the handshake loop can transmit a retry to a stale address.
+    pub(super) fn retire_stale_probe(&mut self, wall_ms: u64, now: Instant) {
+        if let Some(state) = self.configured_observation.as_mut() {
+            let replaced = state.replaced();
+            if let Some(peer) = state.probe.retire_if_stale(replaced, wall_ms, now) {
+                self.end_observation_peer(peer);
+            }
+        }
+    }
 }
 
 impl ProbeState {
@@ -255,6 +295,7 @@ impl ProbeState {
         // owner alone removes the old temporary peer. Do not touch a listener
         // refresh or any established configured business session.
         if self.replaced() {
+            self.probe.clear(endpoint, frames);
             if let Some(refresh) = endpoint.observer_refresh.take() {
                 if !refresh.is_configured() {
                     endpoint.observer_refresh = Some(refresh);
@@ -265,10 +306,18 @@ impl ProbeState {
             if let (Ok(selected), Ok(local)) = (self.shared.selected.lock(), endpoint.local_addr())
             {
                 self.generation = self.shared.generation.load(Ordering::Acquire);
-                endpoint.observer_refresh = selected
-                    .as_ref()
-                    .map(|w| observer_refresh::Refresh::configured(w.clone(), local, now));
+                match selected.as_ref() {
+                    Some(Selection::Pair(w)) => {
+                        endpoint.observer_refresh =
+                            Some(observer_refresh::Refresh::configured(w.clone(), local, now));
+                    }
+                    Some(Selection::Probe(hint)) => self.probe.hint = Some(hint.clone()),
+                    None => {}
+                }
             }
+        }
+        if self.probe.hint.is_some() && endpoint.observer_refresh.is_none() {
+            self.probe.poll(endpoint, frames, wall_ms, now);
         }
         let reverse = self.reverse.as_deref();
         let eligible = |peer: usize| {
@@ -550,8 +599,35 @@ mod tests {
                 address: if k == second_key { second } else { first },
             })
         });
+        let probe_sink = UdpSocket::bind("127.0.0.3:0")?;
+        probe_sink.set_nonblocking(true)?;
+        let target = probe_sink.local_addr()?;
+        let until = wall + 1;
+        shared.install_probe_only_v1(pin(5), Arc::new(move |t| (t < until).then_some(target)))?;
+        endpoint.poll(wall, now, 16)?;
+        let temporary = endpoint.observation_peer.context("probe did not start")?;
+        endpoint.poll(until, now + Duration::from_millis(1), 16)?;
+        assert!(!endpoint.peers.contains_key(&temporary));
+        assert!(endpoint.observation_peer.is_none());
+        assert_eq!(
+            probe_sink.recv(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        shared.install_probe_only_v1(pin(5), Arc::new(move |_| Some(target)))?;
+        endpoint.poll(until, now + Duration::from_millis(1), 16)?;
+        assert!(
+            endpoint.observation_peer.is_none(),
+            "hint change bypassed cadence"
+        );
+        let now = now + INTERVAL;
+        let wall = wall + INTERVAL.as_millis() as u64;
+        endpoint.poll(wall, now, 16)?;
+        let replaced = endpoint
+            .observation_peer
+            .context("second probe did not start")?;
         shared.install_observers_v1([pin(2), pin(3)], resolve.clone())?;
         endpoint.poll(wall, now, 16)?;
+        assert!(!endpoint.peers.contains_key(&replaced));
         endpoint.poll(wall, now, 16)?;
         let old = endpoint.observation_peer.context("first attempt")?;
         shared.install_observers_v1([pin(4), pin(3)], resolve.clone())?;
@@ -574,6 +650,80 @@ mod tests {
         assert!(shared.failed_observer_v1().is_none());
         assert_eq!(endpoint.local_addr()?, local);
         Ok(())
+    }
+
+    #[test]
+    fn probe_only_answers_on_original_socket_without_learning_a_mapping() -> Result<()> {
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let budget = NativeHandshakeBudget {
+            lifetime: ATTEMPT,
+            retry: Duration::from_millis(40),
+        };
+        let sink = UdpSocket::bind("127.0.0.3:0")?;
+        let mut directory = NativeEndpoint::bind(
+            UdpSocket::bind("127.0.0.2:0")?,
+            key(11),
+            vec![NativePeer {
+                key: key(10).public_key().to_vec(),
+                address: sink.local_addr()?,
+            }],
+            budget.clone(),
+            wall,
+            start,
+        )?;
+        directory.allow_clients(
+            key(11),
+            1,
+            vec![crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM],
+            budget.clone(),
+        )?;
+        let remote = directory.local_addr()?;
+        let directory_samples = directory.observe_configured_udp_v1()?;
+        directory.enable_reverse_witness_v1(key(12).public_key())?;
+        let mut caller = NativeEndpoint::listen_clients(
+            UdpSocket::bind("127.0.0.1:0")?,
+            key(12),
+            1,
+            vec![7],
+            budget,
+        )?;
+        let local = caller.local_addr()?;
+        let shared = caller.observe_configured_udp_v1()?;
+        shared.install_probe_only_v1(
+            key(11).public_key().to_vec(),
+            Arc::new(move |_| Some(remote)),
+        )?;
+        while start.elapsed() < ATTEMPT {
+            let now = Instant::now();
+            let wall = wall + now.saturating_duration_since(start).as_millis() as u64;
+            assert!(caller.poll(wall, now, 16)?.frames.is_empty());
+            assert!(directory.poll(wall, now, 16)?.frames.is_empty());
+            assert!(shared.current(wall).is_empty());
+            assert!(directory_samples.current(wall).is_empty());
+            assert!(caller
+                .configured_observation
+                .as_ref()
+                .unwrap()
+                .verified_replies
+                .is_empty());
+            if directory
+                .configured_observation
+                .as_ref()
+                .unwrap()
+                .verified_replies
+                .get(&local)
+                == Some(&remote)
+            {
+                assert_eq!(caller.local_addr()?, local);
+                assert!(caller.observation_peer.is_none());
+                assert_eq!(caller.peer_count(), 0);
+                assert!(shared.failed_observer_v1().is_none());
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::bail!("no authenticated reciprocal challenge on the original socket")
     }
 
     #[test]

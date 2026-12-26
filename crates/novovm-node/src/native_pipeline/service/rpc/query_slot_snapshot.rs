@@ -487,6 +487,7 @@ fn clean_device_discovers_and_verifies_original_receipt_over_same_carrier() -> R
         peer_records: Vec::new(),
         discovery: true,
         discovery_seeds: Vec::new(),
+        observer_probe: None,
         publish_public_read_provider: false,
         uca_number: None,
         uca_bootstrap_only: owner.config.genesis.protocol_commitment

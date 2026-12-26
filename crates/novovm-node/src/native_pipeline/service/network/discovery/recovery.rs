@@ -4,6 +4,8 @@ use novovm_network::{
     novorudp::endpoint::{NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1},
 };
 use std::collections::BTreeMap;
+mod seed_probe;
+use seed_probe::SeedProbe;
 
 type Targets = Vec<(ProofPositionV2, Vec<u8>)>;
 type RecoveryJob<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
@@ -455,6 +457,9 @@ async fn check_records(
 
 pub(super) struct RecoveryPoll<'a> {
     directory: RecoveryDirectory,
+    probe: Option<SeedProbe>,
+    probing: bool,
+    sample_next: bool,
     reader: query_carrier::Ingress,
     finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     interval: Duration,
@@ -468,12 +473,16 @@ pub(super) struct RecoveryPoll<'a> {
 impl<'a> RecoveryPoll<'a> {
     pub(super) fn new(
         directory: RecoveryDirectory,
+        probe: Option<ObserverProbePin>,
         reader: query_carrier::Ingress,
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
         interval: Duration,
     ) -> Self {
         Self {
             directory,
+            probe: probe.map(SeedProbe::new),
+            probing: false,
+            sample_next: false,
             reader,
             finality,
             interval,
@@ -493,6 +502,7 @@ impl<'a> RecoveryPoll<'a> {
     pub(super) fn maintain(
         &mut self,
         seeds: &mut [Seed<'a>],
+        local_owner: Option<ProofPositionV2>,
         scope: Option<&'a IrohScopeV1>,
         identity: &TransportIdentity,
         pins: Pins,
@@ -507,7 +517,13 @@ impl<'a> RecoveryPoll<'a> {
             .directory
             .observations_changed
             .swap(false, Ordering::AcqRel);
-        if !due && !changed {
+        let probe_enabled = self.probe.is_some()
+            && self
+                .directory
+                .observers
+                .as_ref()
+                .is_some_and(|policy| Some(policy.local) == local_owner);
+        if !due && !changed && (!self.probing || probe_enabled) {
             return;
         }
         // Sample often enough to collect two independent leases even when the
@@ -522,7 +538,12 @@ impl<'a> RecoveryPoll<'a> {
             let selected = self
                 .directory
                 .select(head, wall, now, self.active.as_ref(), cadence);
-            if selected != self.active {
+            let single = self
+                .probe
+                .as_ref()
+                .filter(|_| probe_enabled && selected.is_none())
+                .and_then(|p| p.current(head, wall, now));
+            if selected != self.active || self.probing != single.is_some() {
                 let handle = &policy.publication.observations;
                 let result = match &selected {
                     Some(pair) => handle.install_observers_v1(
@@ -530,10 +551,19 @@ impl<'a> RecoveryPoll<'a> {
                         self.directory
                             .locator_authority(self.finality.clone(), true),
                     ),
-                    None => handle.clear_observers_v1(),
+                    None => match (&self.probe, &single) {
+                        (Some(probe), Some(key)) => handle.install_probe_only_v1(
+                            key.clone(),
+                            probe.resolver(self.finality.clone()),
+                        ),
+                        _ => handle.clear_observers_v1(),
+                    },
                 };
                 match result {
-                    Ok(()) => self.active = selected,
+                    Ok(()) => {
+                        self.active = selected;
+                        self.probing = single.is_some();
+                    }
                     Err(error) => failures.record("discovery_observer_update", None, &error),
                 }
             }
@@ -572,9 +602,31 @@ impl<'a> RecoveryPoll<'a> {
             let Ok(Some(candidate)) = seed.dial_candidate(wall) else {
                 continue;
             };
+            // Share the existing observation turn. A missing or slow seed proof
+            // must never block sampling or take a business lookup slot.
+            let mut observation = discover.then_some(Exchange::ObservationReader);
+            if discover
+                && probe_enabled
+                && self.active.is_none()
+                && self
+                    .probe
+                    .as_ref()
+                    .is_some_and(|p| p.matches(&candidate.key))
+                && candidate.key != identity.public_key()
+                && !self
+                    .directory
+                    .targets
+                    .iter()
+                    .any(|(_, key)| key == &candidate.key)
+            {
+                if !self.sample_next {
+                    observation = Some(Exchange::ProbeReader);
+                }
+                self.sample_next = !self.sample_next;
+            }
             for exchange in [
                 (!targets.is_empty()).then(|| Exchange::RecoveryReader(targets.clone())),
-                discover.then_some(Exchange::ObservationReader),
+                observation,
             ]
             .into_iter()
             .flatten()
@@ -587,8 +639,13 @@ impl<'a> RecoveryPoll<'a> {
                 let failures = failures.clone();
                 let own = identity.public_key().to_vec();
                 let interval = self.interval;
+                let floor = candidate.sequence;
+                let probe = self.probe.clone();
                 self.jobs.push((
-                    matches!(exchange, Exchange::ObservationReader),
+                    matches!(
+                        exchange,
+                        Exchange::ObservationReader | Exchange::ProbeReader
+                    ),
                     Box::pin(async move {
                         let lookup = query(
                             scope,
@@ -607,6 +664,26 @@ impl<'a> RecoveryPoll<'a> {
                                 return;
                             }
                         };
+                        if let Some((record, expiry)) = found.probe.as_ref() {
+                            if let Some(probe) = probe {
+                                let verify =
+                                    probe.verify(record, *expiry, floor, reader, pins, &finality);
+                                match tokio::time::timeout(interval, verify).await {
+                                    Ok(Ok(())) => directory
+                                        .observations_changed
+                                        .store(true, Ordering::Release),
+                                    Ok(Err(e)) => {
+                                        failures.record("discovery_observer_seed", None, &e)
+                                    }
+                                    Err(_) => failures.record(
+                                        "discovery_observer_seed",
+                                        None,
+                                        &anyhow::anyhow!("observer authorization deadline"),
+                                    ),
+                                }
+                            }
+                            return;
+                        }
                         check_records(&directory, &reader, &finality, &own, pins, interval, found)
                             .await;
                     }),

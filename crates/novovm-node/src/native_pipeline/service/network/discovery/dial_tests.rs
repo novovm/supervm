@@ -655,6 +655,7 @@ fn resident_config(
         peer_records: Vec::new(),
         discovery: true,
         discovery_seeds: seeds,
+        observer_probe: None,
         uca_bootstrap_only: uca_number.is_none(),
         uca_number,
         publish_native_query_address: false,

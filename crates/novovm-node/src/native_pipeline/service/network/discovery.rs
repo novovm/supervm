@@ -220,6 +220,7 @@ enum Exchange {
         after: [u8; 32],
     },
     ObservationReader,
+    ProbeReader,
     RecoveryReader(Vec<(ProofPositionV2, Vec<u8>)>),
     Reader {
         sample_until: Option<Instant>,
@@ -738,12 +739,13 @@ impl<'a> Discovery<'a> {
     pub(super) fn enable_recovery(
         &mut self,
         directory: RecoveryDirectory,
+        probe: Option<ObserverProbePin>,
         reader: query_carrier::Ingress,
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
         interval: Duration,
     ) {
         self.recovery = Some(recovery::RecoveryPoll::new(
-            directory, reader, finality, interval,
+            directory, probe, reader, finality, interval,
         ));
     }
 
@@ -813,9 +815,11 @@ impl<'a> Discovery<'a> {
                 tx.send_replace(self.tls_phase(key));
             }
         }
+        let local_owner = self.active_uca();
         if let Some(recovery) = &mut self.recovery {
             recovery.maintain(
                 &mut self.seeds,
+                local_owner,
                 self.scope,
                 &self.identity,
                 self.pins,
@@ -1541,6 +1545,25 @@ async fn exchange_on_carrier(
                 return Ok(found);
             }
         }
+        Exchange::ProbeReader => {
+            stage("signed observer seed lookup");
+            let start = wall_ms()?;
+            if let Some(wire) = client.get_node_locator_v1(&directory_key).await? {
+                let record = decode_node_locator_v1(
+                    &wire.ciphertext,
+                    &directory_key,
+                    pins,
+                    wall_ms()?,
+                    &identity,
+                )?;
+                ensure!(
+                    wire.revision == record.sequence,
+                    "observer seed revision differs"
+                );
+                // Never mix this carrier-only proof with referrals or validator records.
+                found.probe = Some((record, start.saturating_add(wire.remaining_ttl_ms)));
+            }
+        }
         Exchange::ObservationReader => {
             stage("UDP observation provider referral");
             match read_observation(&mut client, &identity, pins, None).await {
@@ -1601,7 +1624,7 @@ async fn exchange_on_carrier(
     finish_directory_close(
         client.close(),
         deadline,
-        published || !found.records.is_empty(),
+        published || found.probe.is_some() || !found.records.is_empty(),
     )
     .await?;
     Ok(found)
@@ -1630,6 +1653,7 @@ async fn finish_directory_close(
 
 #[derive(Debug, Default)]
 struct LookupResult {
+    probe: Option<(PeerSignedRelayRecordV1, u64)>,
     provider: Option<(ProofPositionV2, u64)>,
     uca_continuation: Option<[u8; 32]>,
     records: Vec<PeerSignedRelayRecordV1>,
@@ -1969,6 +1993,7 @@ mod tests {
                                     peer_records: Vec::new(),
                                     discovery: true,
                                     discovery_seeds: Vec::new(),
+                                    observer_probe: None,
                                     publish_native_query_address: false,
                                     publish_public_read_provider: false,
                                     uca_number: None,

@@ -1266,6 +1266,9 @@ impl NativeEndpoint {
             (1..=64).contains(&quantum),
             "invalid native endpoint quantum"
         );
+        if self.observation_peer.is_some() {
+            self.retire_stale_probe(wall_ms, now);
+        }
         // Detach the scratch so the original handshake/session methods can
         // borrow this owner. Restore on EVERY Result path, including I/O errors.
         // Exclusive &mut self prevents a second safe caller from reentering.

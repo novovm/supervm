@@ -127,6 +127,15 @@ fn native_locator_renewal(protocol: [u8; 32], publishes_public_read: bool) -> Du
     }
 }
 
+/// Local pin for the first reciprocal challenge. Never a locator or a business route.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::native_pipeline::service) struct ObserverProbePin {
+    transport_sha256: String,
+    uca: String,
+    address: SocketAddr,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -151,6 +160,8 @@ pub struct Config {
     /// Locally selected bootstrap coordinates; they grant no consensus rights.
     #[serde(default)]
     pub discovery_seeds: Vec<PathBuf>,
+    #[serde(default)]
+    pub(in crate::native_pipeline::service) observer_probe: Option<ObserverProbePin>,
     /// Permanent owner enrollment for publication through this carrier.
     #[serde(default)]
     pub uca_number: Option<String>,
@@ -268,6 +279,33 @@ impl Config {
     ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
         use novovm_protocol::uca_number::ProofPositionV2;
         let requires_uca = protocol == super::config::phone_recovery_genesis_protocol_commitment();
+        if let Some(pin) = &self.observer_probe {
+            ensure!(
+                requires_uca
+                    && self.iroh_enabled()
+                    && !self.uca_bootstrap_only
+                    && self.publish_native_query_address
+                    && self.discovery
+                    && pin.transport_sha256.len() == 64
+                    && pin.transport_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+                    && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(
+                        pin.address
+                    )
+                    && pin.address.port() >= 1024,
+                "invalid directory observation probe scope"
+            );
+            let owner = ProofPositionV2::identity(
+                novovm_protocol::uca_number::parse_identity_number(&pin.uca)?,
+            );
+            ensure!(
+                self.uca_number
+                    .as_deref()
+                    .map(str::parse::<ProofPositionV2>)
+                    .transpose()?
+                    != Some(owner),
+                "own UCA cannot witness the local endpoint"
+            );
+        }
         if self.uca_bootstrap_only {
             ensure!(
                 requires_uca && self.uca_number.is_none() && !self.relay_forwarding
@@ -1282,6 +1320,7 @@ async fn serve<'a>(
     if let (Some(discovery), Some(recovery)) = (&mut discovery, recovery) {
         discovery.enable_recovery(
             recovery,
+            config.observer_probe.clone(),
             queries.clone(),
             uca_finality.clone(),
             Duration::from_millis(config.udp_recovery_ms),
@@ -1348,6 +1387,7 @@ async fn serve<'a>(
                             directory.discover_observers(address, publication.clone());
                             owner.enable_recovery(
                                 directory,
+                                None,
                                 queries.clone(),
                                 uca_finality.clone(),
                                 Duration::from_millis(config.udp_recovery_ms),

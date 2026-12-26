@@ -101,6 +101,129 @@ struct Attempt {
     answered_reverse: bool,
 }
 
+impl Attempt {
+    fn send_challenge(&mut self, endpoint: &mut NativeEndpoint) {
+        if self.sent.is_none() {
+            if let Some(session) = endpoint.session_id(self.peer) {
+                if endpoint
+                    .try_send(self.peer, &self.probe.request(session))
+                    .unwrap_or(false)
+                {
+                    self.sent = Some(session);
+                }
+            }
+        }
+    }
+
+    fn answer_reverse(&mut self, endpoint: &mut NativeEndpoint, frames: &[NativeReceivedFrame]) {
+        if self.sent.is_some()
+            && self.sent == endpoint.session_id(self.peer)
+            && !self.answered_reverse
+        {
+            if let Some((_, reply)) = frames
+                .iter()
+                .filter(|f| f.peer() == self.peer)
+                .find_map(|f| crate::endpoint_observation::observation_reply_v2(endpoint, f))
+            {
+                self.answered_reverse = endpoint.try_send(self.peer, &reply).unwrap_or(false);
+            }
+        }
+    }
+}
+
+pub(super) struct ProbeHint {
+    pub key: Vec<u8>,
+    pub resolve: Arc<dyn Fn(u64) -> Option<SocketAddr> + Send + Sync>,
+}
+
+// The responder needs a caller before it can make its own reverse challenge.
+// No Observation, leases, or recovery route are held by this caller.
+#[derive(Default)]
+pub(super) struct ProbeOnly {
+    pub hint: Option<Arc<ProbeHint>>,
+    active: Option<(SocketAddr, Attempt)>,
+    next: Option<Instant>,
+}
+
+impl ProbeOnly {
+    pub fn retire_if_stale(&mut self, replaced: bool, wall_ms: u64, now: Instant) -> Option<usize> {
+        let (address, attempt) = self.active.as_ref()?;
+        if replaced
+            || now >= attempt.deadline
+            || self.hint.as_ref().and_then(|h| (h.resolve)(wall_ms)) != Some(*address)
+        {
+            return self.active.take().map(|(_, a)| a.peer);
+        }
+        None
+    }
+
+    pub fn clear(&mut self, endpoint: &mut NativeEndpoint, frames: &mut Vec<NativeReceivedFrame>) {
+        self.hint = None;
+        if let Some((_, attempt)) = self.active.take() {
+            frames.retain(|f| f.peer() != attempt.peer);
+            endpoint.end_observation_peer(attempt.peer);
+        }
+        // Changing a hint cannot accelerate the existing probe cadence.
+    }
+
+    pub fn poll(
+        &mut self,
+        endpoint: &mut NativeEndpoint,
+        frames: &mut Vec<NativeReceivedFrame>,
+        wall_ms: u64,
+        now: Instant,
+    ) {
+        let Some(hint) = &self.hint else { return };
+        if let Some((address, attempt)) = self.active.as_mut() {
+            let id = attempt.peer;
+            let valid = now < attempt.deadline
+                && endpoint.observation_peer == Some(id)
+                && endpoint.sources.get(&NativeRoute::Udp(*address)) == Some(&id)
+                && attempt
+                    .sent
+                    .is_none_or(|s| Some(s) == endpoint.session_id(id))
+                && (hint.resolve)(wall_ms) == Some(*address);
+            if valid {
+                attempt.answer_reverse(endpoint, frames);
+                attempt.send_challenge(endpoint);
+            }
+            // Consume even a late response here. Never admit these frames into
+            // configured observations, open-client replies or business streams.
+            frames.retain(|f| f.peer() != id);
+            if !valid || attempt.answered_reverse {
+                endpoint.end_observation_peer(id);
+                self.active = None;
+            }
+            return;
+        }
+        if self.next.is_some_and(|next| now < next) || endpoint.observation_peer.is_some() {
+            return;
+        }
+        self.next = Some(now + INTERVAL);
+        let Some(address) = (hint.resolve)(wall_ms) else {
+            return;
+        };
+        let Ok(local) = endpoint.local_addr() else {
+            return;
+        };
+        if address.is_ipv4() != local.is_ipv4()
+            || address.ip() == local.ip()
+            || !is_public_observed_endpoint_v2(address)
+                && !(cfg!(test) && address.ip().is_loopback() && local.ip().is_loopback())
+            || endpoint.sources.contains_key(&NativeRoute::Udp(address))
+        {
+            return;
+        }
+        let peer = NativePeer {
+            key: hint.key.clone(),
+            address,
+        };
+        if let Ok(attempt) = endpoint.start_observation_peer(&peer, wall_ms, now) {
+            self.active = Some((address, attempt));
+        }
+    }
+}
+
 impl NativeEndpoint {
     #[cfg(any(test, feature = "iroh-transport"))]
     pub(crate) fn observe_listener_mapping(
@@ -202,7 +325,7 @@ impl NativeEndpoint {
         })
     }
 
-    fn end_observation_peer(&mut self, peer: usize) {
+    pub(super) fn end_observation_peer(&mut self, peer: usize) {
         if self.observation_peer == Some(peer) {
             self.sources.retain(|_, handle| *handle != peer);
             self.peers.remove(&peer);
@@ -410,13 +533,7 @@ impl Refresh {
                     && peers[index].address == expected.address
             })
         {
-            if let Some((_, reply)) = frames
-                .iter()
-                .filter(|f| f.peer() == attempt.peer)
-                .find_map(|f| crate::endpoint_observation::observation_reply_v2(endpoint, f))
-            {
-                attempt.answered_reverse = endpoint.try_send(attempt.peer, &reply).unwrap_or(false);
-            }
+            attempt.answer_reverse(endpoint, frames);
         }
         let mut observed = None;
         frames.retain(|frame| {
@@ -482,16 +599,7 @@ impl Refresh {
             endpoint.end_observation_peer(attempt.peer);
             self.failed(endpoint, now, round.peers, index);
         } else {
-            if attempt.sent.is_none() {
-                if let Some(session) = endpoint.session_id(attempt.peer) {
-                    if endpoint
-                        .try_send(attempt.peer, &attempt.probe.request(session))
-                        .unwrap_or(false)
-                    {
-                        attempt.sent = Some(session);
-                    }
-                }
-            }
+            attempt.send_challenge(endpoint);
             self.round = Some(round);
         }
     }

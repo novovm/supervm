@@ -74,6 +74,7 @@ fn cold_client_uses_published_provider_without_a_provider_pin() -> Result<()> {
         peer_records: Vec::new(),
         discovery: true,
         discovery_seeds: Vec::new(),
+        observer_probe: None,
         publish_native_query_address: false,
         publish_public_read_provider: false,
         uca_number: None,
@@ -109,6 +110,7 @@ fn cold_client_uses_published_provider_without_a_provider_pin() -> Result<()> {
             nameserver: approved.nameserver,
             public_record_file: provider_file.clone(),
             discovery_seeds: vec![bootstrap_file.clone()],
+            observer_probe: None,
             publish_public_read_provider: true,
             uca_number: None,
             ..basic

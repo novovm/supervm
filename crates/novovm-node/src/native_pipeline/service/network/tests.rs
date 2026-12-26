@@ -258,6 +258,7 @@ impl Pair {
                 publish_public_read_provider: false,
                 uca_number: None,
                 uca_bootstrap_only: false,
+                observer_probe: None,
                 discovery_seeds: if discovery && side != 0 {
                     vec![root.join("0.json")]
                 } else {
