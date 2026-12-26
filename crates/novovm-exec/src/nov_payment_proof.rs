@@ -43,6 +43,8 @@ pub struct NovPaymentProofSession {
     batch_verification: bool,
     k13_available: bool,
     k13_prover: bool,
+    b2_path8: bool,
+    b2_prover: bool,
     k13_runtime: std::sync::Arc<crate::AoemDyn>,
     k13_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
 }
@@ -105,6 +107,11 @@ impl NovPaymentProofSession {
                 == Some(true),
             k13_available,
             k13_prover,
+            b2_path8: capabilities["compute_zk_nov_payment_b2_path8_v1"].as_bool() == Some(true)
+                && capabilities["compute_zk_nov_payment_b2_frame_v1"].as_bool() == Some(true),
+            b2_prover: capabilities["compute_zk_nov_payment_prove_v1"].as_bool() == Some(true)
+                && capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
+                    == Some("aoem-nov-b2-uca32-path8-v1"),
             k13_runtime: std::sync::Arc::clone(&facade.dynlib),
             k13_signature: None,
         })

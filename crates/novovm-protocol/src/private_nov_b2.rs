@@ -3,7 +3,14 @@
 use crate::uca_spend::{AssetSpendIntentV3, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use sha2::{Digest, Sha256};
 type Hash = [u8; 32];
+pub const MAX_PATH_DEPTH: u16 = 8;
 pub const PROOF_BYTES: usize = 28_736;
+/// K16 adds one IPA round with two compressed points.
+pub const PATH8_PROOF_BYTES: usize = PROOF_BYTES + 2 * 32;
+
+pub fn valid_receipt_width(bytes: usize) -> bool {
+    matches!(bytes, PROOF_BYTES | PATH8_PROOF_BYTES)
+}
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const APPROVAL_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-delegation/v1";
 pub const ENVELOPE: &[u8] = b"NVXAUTH1";

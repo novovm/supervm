@@ -156,6 +156,53 @@ impl NovPaymentProofSession {
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
     ) -> Result<()> {
+        Self::check_wallet_shape(intent, one_time_key, payment, input, MAX_PATH_DEPTH)
+    }
+
+    pub fn require_b2_depth(&self, depth: u16) -> Result<()> {
+        ensure!(
+            depth
+                == if self.b2_path8 {
+                    novovm_protocol::private_nov_b2::MAX_PATH_DEPTH
+                } else {
+                    5
+                },
+            "AOEM B2 verifier differs from certified depth"
+        );
+        Ok(())
+    }
+
+    pub fn require_b2_prover(&self) -> Result<()> {
+        self.require_b2_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)?;
+        ensure!(
+            self.b2_prover && private_nov_k13::UCA32 && !private_nov_k13::SIX_RESEARCH,
+            "AOEM B2 path8 UCA32 prover unavailable"
+        );
+        Ok(())
+    }
+
+    pub fn check_b2_wallet_shape(
+        intent: &AssetSpendIntentV3,
+        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        input: &NovWalletInputPath<'_>,
+    ) -> Result<()> {
+        Self::check_wallet_shape(
+            intent,
+            one_time_key,
+            payment,
+            input,
+            novovm_protocol::private_nov_b2::MAX_PATH_DEPTH,
+        )
+    }
+
+    fn check_wallet_shape(
+        intent: &AssetSpendIntentV3,
+        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        input: &NovWalletInputPath<'_>,
+        limit: u16,
+    ) -> Result<()> {
         ensure!(
             intent.authority == AssetSpendAuthorityV3::Controller
                 && intent.payer.len() == 32
@@ -172,8 +219,7 @@ impl NovPaymentProofSession {
         );
         let depth = input.state_path.iter().take_while(|b| b.is_some()).count();
         ensure!(
-            depth <= usize::from(MAX_PATH_DEPTH)
-                && input.state_path[depth..].iter().all(Option::is_none),
+            depth <= usize::from(limit) && input.state_path[depth..].iter().all(Option::is_none),
             "NOV B2 noncanonical or unsupported authenticated path"
         );
         Ok(())
@@ -201,19 +247,15 @@ impl NovPaymentProofSession {
         delegated: Option<&B2DelegationPaths<'_>>,
     ) -> Result<Vec<u8>> {
         use novovm_protocol::private_nov_b2 as b2;
-        if delegated.is_some() {
-            ensure!(
-                private_nov_k13::UCA32
-                    && !private_nov_k13::SIX_RESEARCH
-                    && cfg!(target_os = "android"),
-                "full B2 requires Android UCA32"
-            );
+        let limit = if delegated.is_some() {
+            self.require_b2_prover()?;
+            b2::MAX_PATH_DEPTH
         } else {
             self.require_k13_prover()?;
-        }
-
+            MAX_PATH_DEPTH
+        };
         let intent = approval.intent;
-        Self::check_k13_wallet_shape(intent, approval.public_key, payment, input)?;
+        Self::check_wallet_shape(intent, approval.public_key, payment, input, limit)?;
         fee.check_private_witness(intent, payment)?;
         let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
         let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
@@ -249,7 +291,7 @@ impl NovPaymentProofSession {
         witness.extend(intent.spend_key_ref);
         encode_note(&mut witness, &payment.consumed[0]);
         witness.extend(payment.consumed[0].recovery_ciphertext);
-        encode_path(&mut witness, input.state_path.iter().rev().flatten())?;
+        encode_path(&mut witness, limit, input.state_path.iter().rev().flatten())?;
         witness.extend(input.nullifier_seed);
         if let Some(paths) = delegated {
             if let Some(key) = paths.recovery {
@@ -258,10 +300,10 @@ impl NovPaymentProofSession {
             } else {
                 witness.push(0);
             }
-            encode_path(&mut witness, paths.length.iter().rev().flatten())?;
-            encode_path(&mut witness, paths.page.iter().rev().flatten())?;
+            encode_path(&mut witness, limit, paths.length.iter().rev().flatten())?;
+            encode_path(&mut witness, limit, paths.page.iter().rev().flatten())?;
             witness.extend(paths.salt);
-            encode_path(&mut witness, paths.grant.iter().rev().flatten())?;
+            encode_path(&mut witness, limit, paths.grant.iter().rev().flatten())?;
         } else {
             witness.extend([0; 36]);
         }
@@ -302,9 +344,9 @@ impl NovPaymentProofSession {
                 PROVE_SEMANTIC,
                 "novovm-nov-payment-b2-prove",
                 &frame,
-                b2::PROOF_BYTES,
+                b2::PATH8_PROOF_BYTES,
             )?;
-            ensure!(receipt.len() == b2::PROOF_BYTES, "B2 receipt length");
+            ensure!(receipt.len() == b2::PATH8_PROOF_BYTES, "B2 receipt length");
             return b2::Authorization {
                 public_key: approval.public_key,
                 signature: approval.signature,
@@ -380,7 +422,12 @@ impl NovPaymentProofSession {
         use novovm_protocol::private_nov_b2 as b2;
         let auth = b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
         ensure!(
-            auth.receipt.len() == b2::PROOF_BYTES,
+            auth.receipt.len()
+                == if self.b2_path8 {
+                    b2::PATH8_PROOF_BYTES
+                } else {
+                    b2::PROOF_BYTES
+                },
             "full B2 proof length"
         );
         let statement =
@@ -461,13 +508,14 @@ fn encode_note(bytes: &mut Vec<u8>, note: &PrivateNovNoteWitnessV1<'_>) {
 
 fn encode_path<'a>(
     bytes: &mut Vec<u8>,
+    limit: u16,
     branches: impl Iterator<Item = &'a NovWalletPathBranch>,
 ) -> Result<()> {
     let start = bytes.len();
     bytes.push(0);
     for branch in branches {
         ensure!(
-            u16::from(bytes[start]) < MAX_PATH_DEPTH,
+            u16::from(bytes[start]) < limit,
             "NOV B2 path exceeds the fixed circuit profile"
         );
         bytes[start] += 1;
