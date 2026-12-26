@@ -9,7 +9,7 @@ use super::business_activation::{matches_configured, BusinessSchedule};
 use super::collector::{CollectorLimits, VoteCollector, VoteInsert};
 use super::journal::{CandidateLocator, ReplayEvidence, ReplayRecord, MAX_REPLAY_RECORDS};
 use super::message_evidence::{self, MessageDomain, VerifiedEvidence};
-use super::pacemaker::{Pacemaker, TimeoutPolicy};
+use super::pacemaker::{Pacemaker, TimeoutPolicy, TimerAction};
 use super::statement::ParentPoint;
 use super::transport::Message;
 use super::wire::{
@@ -18,6 +18,7 @@ use super::wire::{
 };
 use super::{DurableMessage, TimeoutStep, ValidatorJournal};
 use crate::native_pipeline::pipeline::{CandidatePipeline, DurableCandidate};
+use crate::native_pipeline::profile::{self, CriticalEvent};
 use anyhow::{ensure, Context, Result};
 use novovm_consensus::round_bft::{
     journal::{backend::JournalBackend, PendingTransitionKind},
@@ -144,14 +145,9 @@ impl FutureVotes {
         for (_, verified) in std::mem::take(&mut self.tips) {
             let vote = verified.vote();
             if vote.context == *collector.context() {
-                collector.insert_verified(&verified)?;
-                crate::native_pipeline::profile::critical_event(
-                    crate::native_pipeline::profile::CriticalEvent::VoteReceived,
-                    vote.context.height,
-                    vote.round,
-                    vote.value,
-                    None,
-                );
+                if collector.insert_verified(&verified)? == VoteInsert::Inserted {
+                    profile::critical_vote(CriticalEvent::VoteReceived, vote);
+                }
             }
         }
         Ok(())
@@ -506,6 +502,15 @@ impl RoundProgress {
         })
     }
 
+    // A new leader must repropose this exact value. Do not spend the proposal
+    // window executing a competing local batch when the certified value is ready.
+    pub(super) fn certified_candidate_ready(&self) -> bool {
+        self.journal
+            .verified_valid_certificate()
+            .and_then(|qc| qc.value())
+            .is_some_and(|value| self.candidates.contains_key(&value))
+    }
+
     /// Read the existing candidate pool and self-verified proposal for this
     /// round. Match the exact transaction against the executed packet.
     pub(super) fn current_local_candidate(
@@ -770,13 +775,9 @@ impl RoundProgress {
             (Message::Vote(vote), VerifiedEvidence::Vote(verified)) => {
                 let admission = if vote.context == self.context() {
                     let inserted = self.collector.insert_verified(&verified)?;
-                    crate::native_pipeline::profile::critical_event(
-                        crate::native_pipeline::profile::CriticalEvent::VoteReceived,
-                        vote.context.height,
-                        vote.round,
-                        vote.value,
-                        None,
-                    );
+                    if inserted == VoteInsert::Inserted {
+                        profile::critical_vote(CriticalEvent::VoteReceived, vote);
+                    }
                     match inserted {
                         VoteInsert::Duplicate => VoteAdmission::Duplicate,
                         VoteInsert::Inserted if vote.round == self.round() => {
@@ -809,13 +810,19 @@ impl RoundProgress {
                     "proposal body hint is not from proposer"
                 );
                 if p.context == self.context() && p.round == self.round() {
-                    crate::native_pipeline::profile::critical_event(
-                        crate::native_pipeline::profile::CriticalEvent::ProposalReceived,
-                        p.context.height,
-                        p.round,
-                        Some(p.value),
-                        Some(*body_id),
-                    );
+                    if profile::critical_enabled()
+                        && self.offers.get(&(peer, false)).is_none_or(|old| {
+                            old.body_id != *body_id || old.proposal.proposal().value != p.value
+                        })
+                    {
+                        profile::critical_event(
+                            CriticalEvent::ProposalReceived,
+                            p.context.height,
+                            p.round,
+                            Some(p.value),
+                            Some(*body_id),
+                        );
+                    }
                     self.offers.insert(
                         (peer, false),
                         Offered {
@@ -901,6 +908,25 @@ impl RoundProgress {
             .get(&key)
             .is_none_or(|old| old.proposal.proposal().round <= proposal.round)
         {
+            if profile::critical_enabled()
+                && self.future_offers.get(&key).is_none_or(|old| {
+                    old.body_id != offer.body_id
+                        || old.proposal.proposal().round != proposal.round
+                        || old.proposal.proposal().value != proposal.value
+                })
+            {
+                profile::consensus_stage(
+                    if key.2 {
+                        "future_decision"
+                    } else {
+                        "future_proposal"
+                    },
+                    key.0,
+                    proposal.round,
+                    Some(proposal.value),
+                    Some(offer.body_id),
+                );
+            }
             crate::native_pipeline::profile::delivery_event(
                 if key.2 {
                     "future_decision"
@@ -926,6 +952,17 @@ impl RoundProgress {
             let proposal = offer.proposal.proposal();
             if proposal.context == context {
                 if offer.decision.is_some() || proposal.round == round {
+                    profile::consensus_stage(
+                        if key.2 {
+                            "promoted_decision"
+                        } else {
+                            "promoted_proposal"
+                        },
+                        key.0,
+                        proposal.round,
+                        Some(proposal.value),
+                        Some(offer.body_id),
+                    );
                     crate::native_pipeline::profile::delivery_event(
                         if key.2 {
                             "promoted_decision"
@@ -1084,8 +1121,24 @@ impl RoundProgress {
             if self.waiting_for_first_work() {
                 return Ok(());
             }
-            self.pacemaker
-                .poll(&mut self.journal, &self.collector, now)?;
+            if let TimerAction::Timeout(step) =
+                self.pacemaker
+                    .poll(&mut self.journal, &self.collector, now)?
+            {
+                // Only the journal's actual timeout action, never a sampled
+                // deadline or a pending, not-yet-durable vote.
+                profile::consensus_stage(
+                    match step {
+                        TimeoutStep::Propose => "propose_timeout",
+                        TimeoutStep::Prevote => "prevote_timeout",
+                        TimeoutStep::Precommit => "precommit_timeout",
+                    },
+                    self.context().height,
+                    self.round(),
+                    None,
+                    None,
+                );
+            }
             if self.journal.is_pending() {
                 // Submit the existing transition before the rest of this Host
                 // turn. Enqueue is NOT an ACK: only poll_acknowledgements may
@@ -1125,13 +1178,7 @@ impl RoundProgress {
         if let Some(message) = self.journal.poll(pipeline)? {
             match &message {
                 Some(DurableMessage::Vote(vote)) => {
-                    crate::native_pipeline::profile::critical_event(
-                        crate::native_pipeline::profile::CriticalEvent::LocalVoteDurable,
-                        vote.context.height,
-                        vote.round,
-                        vote.value,
-                        None,
-                    );
+                    profile::critical_vote(CriticalEvent::LocalVoteDurable, vote);
                 }
                 Some(DurableMessage::Decision { proposal, .. }) => {
                     let body = self.candidate(proposal.value).map(|candidate| candidate.0);
@@ -1168,6 +1215,13 @@ impl RoundProgress {
             } else if self.round() != round {
                 self.collector
                     .advance_round_and_retire(self.round(), self.round())?;
+                profile::consensus_stage(
+                    "round_advanced",
+                    self.context().height,
+                    self.round(),
+                    None,
+                    None,
+                );
                 self.proposed_round = None;
                 let current = self.round();
                 self.offers
@@ -1276,6 +1330,13 @@ impl RoundProgress {
                     .candidate(proposal.value)
                     .context("durable proposal lost local candidate")?
                     .0;
+                profile::consensus_stage(
+                    "local_proposal_durable",
+                    proposal.context.height,
+                    proposal.round,
+                    Some(proposal.value),
+                    Some(body_id),
+                );
                 Message::Proposal {
                     proposal,
                     body_id,

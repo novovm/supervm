@@ -1,10 +1,33 @@
-//! Homogeneous ABCD qualification only. No peer is assumed to retain inputs.
+//! Homogeneous qualification only. No peer is assumed to retain inputs.
 //! Announce once while the local candidate executes. A lost or rejected hint
 //! never disables the normal signed proposal, RequestBody or archive repair.
 use super::*;
 
+use novovm_protocol::nov_network as net;
+
+fn pinned_reference_domain(chain: u64, genesis: Hash, protocol: Hash, validators: Hash) -> bool {
+    net::ISOLATED_V4
+        && chain == net::CHAIN_ID
+        && genesis == net::GENESIS
+        && protocol == net::PROTOCOL
+        && validators == net::VALIDATOR_SET
+}
+
 impl NativeLifecycle {
     pub(super) fn application_hints_enabled(&self) -> bool {
+        let c = self.context();
+        self.legacy_application_hints_enabled()
+            || (cfg!(feature = "consensus-qualification")
+                && pinned_reference_domain(
+                    c.chain_id,
+                    c.genesis_config_commitment,
+                    c.protocol_commitment,
+                    c.validator_set_hash,
+                ))
+    }
+
+    // Keep the separate archive continuation experiment confined to its original domain.
+    pub(super) fn legacy_application_hints_enabled(&self) -> bool {
         cfg!(feature = "consensus-qualification")
             && self.context().chain_id == 7_875_411_804
             && std::env::var("NOVOVM_ABCD_NUAP_REFERENCE").as_deref() == Ok("1")
@@ -191,5 +214,30 @@ impl NativeLifecycle {
                 .rejections
                 .record(&mut self.rejected_messages, |r| &mut r.reference_body),
         }
+    }
+}
+
+#[test]
+fn reference_domain_requires_the_entire_isolated_context() {
+    let valid = pinned_reference_domain;
+    assert_eq!(
+        valid(
+            net::CHAIN_ID,
+            net::GENESIS,
+            net::PROTOCOL,
+            net::VALIDATOR_SET
+        ),
+        net::ISOLATED_V4
+    );
+    assert!(!valid(
+        net::CHAIN_ID ^ 1,
+        net::GENESIS,
+        net::PROTOCOL,
+        net::VALIDATOR_SET
+    ));
+    for index in 0..3 {
+        let mut ctx = [net::GENESIS, net::PROTOCOL, net::VALIDATOR_SET];
+        ctx[index][0] ^= 1;
+        assert!(!valid(net::CHAIN_ID, ctx[0], ctx[1], ctx[2]));
     }
 }

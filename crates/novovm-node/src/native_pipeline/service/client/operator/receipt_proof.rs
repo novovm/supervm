@@ -250,6 +250,18 @@ impl FinalityVerifier {
     ) -> Result<finalized_header::VerifiedHeader> {
         finalized_header::verify(bytes, &self.set, self.context(parent)?, parent)
     }
+
+    #[cfg(all(feature = "iroh-transport", feature = "consensus-qualification"))]
+    pub(super) fn verify_header_with_decision(
+        &self,
+        bytes: &[u8],
+        parent: &ParentPoint,
+    ) -> Result<(
+        finalized_header::VerifiedHeader,
+        novovm_consensus::round_bft::VerifiedDecision,
+    )> {
+        finalized_header::verify_with_decision(bytes, &self.set, self.context(parent)?, parent)
+    }
 }
 
 enum DownloadTarget {

@@ -630,22 +630,23 @@ impl RpcLifecycle {
         )
     }
 
+    // Reuse current-parent admission for simple, live, disjoint grants.
     // A local, executed grant-only parent whose commands are all in this pool
     // cannot change another single-grant selector or its issuer identity. A
     // missing command, compound effect, old intake or expiry requires the usual
     // selector read. This hint only nominates original inputs. The exact child
     // capture, account checks and AOEM execution still run on the new root.
-    fn independent_successor_window(
+    fn independent_application_window(
         &self,
-        excluded: &BTreeSet<Hash>,
+        excluded: Option<&BTreeSet<Hash>>,
         hashes: &VecDeque<Hash>,
         height: u64,
     ) -> bool {
-        if excluded.is_empty() || hashes.is_empty() {
+        if excluded.is_some_and(BTreeSet::is_empty) || hashes.is_empty() {
             return false;
         }
         let mut parent_grants = BTreeSet::new();
-        for id in excluded {
+        for id in excluded.into_iter().flatten() {
             let Some(PendingPosition::Application(key)) = self.pending.get(id).map(|p| p.position)
             else {
                 return false;
@@ -736,14 +737,13 @@ impl RpcLifecycle {
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
-            let selected = if excluded
-                .as_ref()
-                .is_some_and(|ids| self.independent_successor_window(ids, &hashes, position.height))
-            {
-                std::mem::take(&mut hashes).into()
-            } else {
-                Vec::new()
-            };
+            let selected =
+                if self.independent_application_window(excluded.as_ref(), &hashes, position.height)
+                {
+                    std::mem::take(&mut hashes).into()
+                } else {
+                    Vec::new()
+                };
             self.application_selection = Some(ApplicationSelection {
                 position,
                 hashes,

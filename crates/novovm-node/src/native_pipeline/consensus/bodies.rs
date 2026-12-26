@@ -467,6 +467,13 @@ impl CandidateBodies {
             },
         );
         self.bytes += charge;
+        crate::native_pipeline::profile::consensus_stage(
+            "body_retained",
+            context.height,
+            progress.round(),
+            None,
+            Some(id),
+        );
         if reference.is_some() {
             crate::native_pipeline::profile::application_stage(
                 "nuap_reference_rebuilt",
@@ -652,9 +659,12 @@ impl CandidateBodies {
                 match pipeline.try_submit_authenticated_owned(owned) {
                     Ok(AuthenticatedSubmission::Accepted(ticket)) => {
                         if matches!(body.message.as_ref(), Message::Body { .. }) {
-                            crate::native_pipeline::profile::application_stage(
+                            crate::native_pipeline::profile::consensus_stage(
                                 "body_submitted",
                                 body.context.height,
+                                progress.round(),
+                                None,
+                                Some(*id),
                             );
                         }
                         body.work = Work::Running(ticket);
@@ -679,9 +689,12 @@ impl CandidateBodies {
                 .context("body request lost on backpressure")?;
             match pipeline.try_submit_owned(owned) {
                 Ok(Submission::Accepted(ticket)) => {
-                    crate::native_pipeline::profile::application_stage(
+                    crate::native_pipeline::profile::consensus_stage(
                         "body_submitted",
                         body.context.height,
+                        progress.round(),
+                        None,
+                        Some(*id),
                     );
                     body.work = Work::Running(ticket);
                     running += 1;

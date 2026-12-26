@@ -14,6 +14,13 @@ fn main() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     use novovm_node::native_pipeline::service::client::operator::online_nuap;
+    if args.first().is_some_and(|mode| mode == "--header") {
+        let [_, path, pin] = args.as_slice() else {
+            anyhow::bail!("--header trust.json trust_sha256")
+        };
+        println!("{}", online_nuap::header(std::path::Path::new(path), pin)?);
+        return Ok(());
+    }
     let (mode, args) = match args.as_slice() {
         [mode, tail @ ..]
             if matches!(

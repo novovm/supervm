@@ -523,7 +523,7 @@ impl NativeLifecycle {
                         .cached
                         .as_ref()
                         .is_some_and(|c| c.pull_only)
-                        && self.application_hints_enabled()
+                        && self.legacy_application_hints_enabled()
                     {
                         if let Some(session) = self.channel.session_id(peer) {
                             self.archives[peer].continuation = Continuation::Sending(session);

@@ -215,6 +215,7 @@ fn nuap_successor_hint_requires_current_intake_disjoint_grants_and_live_window()
             expires_at_height: 10,
         },
     };
+    assert!(position.independent_authorization(parent, 9, &child, &BTreeSet::new()));
     assert!(position.independent_authorization(parent, 9, &child, &writes));
     assert!(!position.independent_authorization([0; 32], 9, &child, &writes));
     for height in [6, 10, 11] {

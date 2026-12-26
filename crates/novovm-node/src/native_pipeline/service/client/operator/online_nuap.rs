@@ -158,6 +158,10 @@ struct Trust {
     genesis: GenesisConfig,
     initialization: crate::native_pipeline::service::config::uca_genesis::UcaInitializationConfigV2,
     parent: ParentPoint,
+    /// Optional sibling file, never a trust anchor. The independent digest
+    /// of the original novovmctl verification must be pinned at build time.
+    #[serde(default)]
+    verified_h0_report: Option<String>,
 }
 
 const TRUST_BYTES: usize = if net::ISOLATED_V4 {
@@ -165,6 +169,103 @@ const TRUST_BYTES: usize = if net::ISOLATED_V4 {
 } else {
     MAX_CLIENT_CONFIG_BYTES
 };
+
+fn checked_h0_report(raw: &[u8], pin: Option<&str>, trust: &[u8], library: &str) -> Result<()> {
+    let pin = pin.context("missing build pin for verified V4 H0")?;
+    ensure!(
+        pin.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(raw))),
+        "V4 H0 report digest mismatch"
+    );
+    let report: Value = serde_json::from_slice(raw)?;
+    let data = &report["data"];
+    let startup = &data["review_only_startup_fragment"];
+    let trust: Value = serde_json::from_slice(trust)?;
+    // The economic domain and roots alone do not commit to the randomized
+    // approval signatures or all proof bytes. Match the entire verified input.
+    ensure!(
+        report["ok"] == true
+            && report["command"] == "native-genesis"
+            && data["action"] == "verify-approvals"
+            && data["identity_and_asset_approvals_verified"] == true
+            && data["expected_domain_verified"] == true
+            && data["aoem_library_sha256"] == library
+            && startup["genesis"].is_object()
+            && startup["uca_initialization"].is_object()
+            && startup["genesis"] == trust["genesis"]
+            && startup["uca_initialization"] == trust["initialization"],
+        "verified V4 H0 materials differ from pinned client inputs"
+    );
+    let hex = |hash: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(hash));
+    ensure!(
+        data["observed_signing_domain"] == hex(net::GENESIS)
+            && data["observed_initial_root"] == hex(net::INITIAL_ROOT)
+            && data["observed_final_commitment"] == hex(net::FINAL_COMMITMENT)
+            && data["isolated_v4_build"]
+                == json!({
+                    "NOVOVM_ISOLATED_V4_CHAIN": net::CHAIN_ID.to_string(),
+                    "NOVOVM_ISOLATED_V4_GENESIS": hex(net::GENESIS),
+                    "NOVOVM_ISOLATED_V4_INITIAL_ROOT": hex(net::INITIAL_ROOT),
+                    "NOVOVM_ISOLATED_V4_FINAL_COMMITMENT": hex(net::FINAL_COMMITMENT),
+                    "NOVOVM_ISOLATED_V4_VALIDATOR_SET": hex(net::VALIDATOR_SET),
+                    "NOVOVM_ISOLATED_V4_TRANSPORT_BINDINGS": hex(net::TRANSPORT_BINDINGS),
+                    "NOVOVM_ISOLATED_V4_ECONOMY": hex(net::ECONOMY),
+                }),
+        "verified V4 H0 report belongs to a different build"
+    );
+    Ok(())
+}
+
+#[test]
+fn h0_success_claim_cannot_replace_the_independent_pin_or_approved_inputs() {
+    // Malformed local input. The status booleans alone confer no authority.
+    let raw = br#"{"ok":true,"command":"native-genesis","data":{"action":"verify-approvals","identity_and_asset_approvals_verified":true,"expected_domain_verified":true,"aoem_library_sha256":"lib","review_only_startup_fragment":{"genesis":{},"uca_initialization":{"approvals":[]}}}}"#;
+    let changed = br#"{"genesis":{},"initialization":{"approvals":[1]}}"#;
+    let pin = format!("{:x}", Sha256::digest(raw));
+    assert!(checked_h0_report(raw, None, changed, "lib").is_err());
+    let tampered = [&raw[..], b" "].concat();
+    assert!(checked_h0_report(&tampered, Some(&pin), changed, "lib")
+        .unwrap_err()
+        .to_string()
+        .contains("digest mismatch"));
+    assert!(checked_h0_report(raw, Some(&pin), changed, "lib")
+        .unwrap_err()
+        .to_string()
+        .contains("materials differ"));
+}
+
+impl Trust {
+    fn check_h0(&self, path: &Path, trust_bytes: &[u8]) -> Result<()> {
+        ensure!(
+            net::ISOLATED_V4 && self.genesis.isolated_v4() && self.parent.height >= 2,
+            "verified H0 reuse requires a post-enrollment isolated V4 checkpoint"
+        );
+        receipt_proof::validate_parent(&self.parent)?;
+        self.initialization
+            .validate_manifest(&self.genesis)?
+            .v4_commitments(&self.initialization)?;
+        if let Some(name) = &self.verified_h0_report {
+            ensure!(
+                name.ends_with(".json")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "expected a sibling H0 report file"
+            );
+            let file = path.with_file_name(name);
+            ensure!(
+                file.symlink_metadata()?.is_file(),
+                "expected a regular H0 report file"
+            );
+            checked_h0_report(
+                &read_bounded(&file, TRUST_BYTES)?,
+                option_env!("NOVOVM_ISOLATED_V4_H0_SHA256"),
+                trust_bytes,
+                &self.client.library_sha256,
+            )?;
+        }
+        Ok(())
+    }
+}
 
 fn qualification_client(config: &ClientConfig) -> bool {
     if net::ISOLATED_V4 {
@@ -189,15 +290,9 @@ pub fn reader_id(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<String>
     );
     let trust: Trust = serde_json::from_slice(&bytes)?;
     ensure!(qualification_client(&trust.client), "qualification only");
-    if net::ISOLATED_V4 {
-        ensure!(
-            trust.parent.height >= 2 && !requests.is_empty(),
-            "missing V4 history or requests"
-        );
-        trust
-            .initialization
-            .validate_manifest(&trust.genesis)?
-            .v4_commitments(&trust.initialization)?;
+    if net::ISOLATED_V4 || trust.verified_h0_report.is_some() {
+        ensure!(!requests.is_empty(), "missing V4 requests");
+        trust.check_h0(&path, &bytes)?;
         let limit = native_asset_plan_budget().transaction_bytes;
         for file in requests {
             let raw = read_bounded(file, limit)?;
@@ -217,20 +312,20 @@ pub fn reader_id(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<String>
 /// A complete block is required: an isolated receipt cannot reconstruct the
 /// candidate ID or ordered receipt commitment. No submission or signer RPC.
 pub fn verify(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, false, false, None)
+    run(path, sha256, requests, Scope::Block, None)
 }
 
 /// Verify a contiguous sequence of fresh authorizations in committed order.
 /// One independently authenticated header per block. Reconstruct every receipt
 /// from its signed input and reject any disagreement with the certified root.
 pub fn series(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, true, false, None)
+    run(path, sha256, requests, Scope::Series, None)
 }
 
 /// Match a set of signed inputs to the node's untrusted order. Release no
 /// result until every block plan and ordered receipt root matches its QC.
 pub fn unordered(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, true, true, None)
+    run(path, sha256, requests, Scope::Unordered, None)
 }
 
 /// Start verification immediately after delivery, including H0 and input
@@ -241,7 +336,42 @@ pub fn follow_unordered(
     requests: &[PathBuf],
     until: Instant,
 ) -> Result<Value> {
-    run(path, sha256, requests, true, true, Some(until))
+    run(path, sha256, requests, Scope::Unordered, Some(until))
+}
+
+/// Read the next certificate only. No body request or transaction verification.
+pub fn header(path: &Path, sha256: &str) -> Result<Value> {
+    ensure!(net::ISOLATED_V4, "isolated V4 header only");
+    run(path, sha256, &[], Scope::Header, None)
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Block,
+    Series,
+    Unordered,
+    Header,
+}
+
+fn with_decision(
+    mut report: Value,
+    decision: &novovm_consensus::round_bft::VerifiedDecision,
+    timestamp_unix_ms: u64,
+) -> Value {
+    use crate::native_pipeline::service::rpc::hex;
+    let proposal = decision.proposal();
+    report["round"] = json!(proposal.round);
+    report["valid_round"] = json!(proposal.valid_round);
+    report["proposer"] = json!(hex(&proposal.proposer_id));
+    report["precommit_signers"] = json!(decision
+        .certificate()
+        .votes
+        .iter()
+        .map(|v| hex(&v.validator_id))
+        .collect::<Vec<_>>());
+    report["signed_weight"] = json!(decision.signed_weight());
+    report["timestamp_unix_ms"] = json!(timestamp_unix_ms);
+    report
 }
 
 // Status is an untrusted availability watermark from the same pinned peer.
@@ -277,10 +407,12 @@ fn run(
     path: &Path,
     sha256: &str,
     requests: &[PathBuf],
-    series: bool,
-    discover: bool,
+    scope: Scope,
     until: Option<Instant>,
 ) -> Result<Value> {
+    let series = matches!(scope, Scope::Series | Scope::Unordered);
+    let discover = matches!(scope, Scope::Unordered);
+    let header_only = matches!(scope, Scope::Header);
     let started = Instant::now();
     let path = path.canonicalize()?;
     let bytes = read_bounded(&path, TRUST_BYTES)?;
@@ -288,22 +420,20 @@ fn run(
         format!("{:x}", Sha256::digest(&bytes)) == sha256,
         "trust pin mismatch"
     );
-    let Trust {
-        client: config,
-        genesis,
-        initialization,
-        mut parent,
-    } = serde_json::from_slice(&bytes)?;
+    let trust: Trust = serde_json::from_slice(&bytes)?;
+    let config = &trust.client;
+    let genesis = &trust.genesis;
+    let initialization = &trust.initialization;
+    let mut parent = trust.parent;
 
     receipt_proof::validate_parent(&parent)?;
     ensure!(
-        qualification_client(&config)
+        qualification_client(config)
             && (genesis.identity_only()
                 || (genesis.isolated_v4()
                     && initialization.version == 4
                     && parent.height >= 2
-                    && discover
-                    && series))
+                    && (discover || header_only)))
             && config.chain_id == genesis.chain_id
             && config.genesis == genesis.genesis_config_commitment
             && config.protocol == genesis.protocol_commitment
@@ -313,7 +443,10 @@ fn run(
     );
     let budget = native_asset_plan_budget();
     ensure!(
-        !requests.is_empty() && (series || requests.len() <= budget.transactions),
+        (header_only && requests.is_empty())
+            || (!header_only
+                && !requests.is_empty()
+                && (series || requests.len() <= budget.transactions)),
         "invalid NUAP count"
     );
     let base = path.parent().context("trust directory")?;
@@ -328,12 +461,17 @@ fn run(
     )?;
     let runtime_open_us = runtime_start.elapsed().as_micros();
     let genesis_start = Instant::now();
-    let initial = initialization.verify(&genesis, &runtime)?.into_state();
-    if parent.height == 0 {
-        ensure!(
-            parent == crate::native_pipeline::service::native_genesis_parent(initial.root()),
-            "wrong approved H0 parent"
-        );
+    let genesis_reused = trust.verified_h0_report.is_some();
+    if genesis_reused {
+        trust.check_h0(&path, &bytes)?;
+    } else {
+        let initial = initialization.verify(genesis, &runtime)?.into_state();
+        if parent.height == 0 {
+            ensure!(
+                parent == crate::native_pipeline::service::native_genesis_parent(initial.root()),
+                "wrong approved H0 parent"
+            );
+        }
     }
     let genesis_verify_us = genesis_start.elapsed().as_micros();
     let index_start = Instant::now();
@@ -378,7 +516,11 @@ fn run(
         }
         let wait_us = waiting.elapsed().as_micros();
         let begin = Instant::now();
-        let deadline = if series { begin } else { started } + timeout;
+        let deadline = if series || header_only {
+            begin
+        } else {
+            started
+        } + timeout;
         let deadline = until.map_or(deadline, |limit| deadline.min(limit));
         let mut download = Download::header(height);
         let evidence = loop {
@@ -394,19 +536,43 @@ fn run(
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            if let Some(bytes) = download.accept(answer)? {
+            if let Some(bytes) = download.accept(answer).with_context(|| {
+                format!(
+                    "H{height} finalized header rejected offset={}",
+                    download.offset()
+                )
+            })? {
                 break bytes;
             }
             std::thread::sleep(Duration::from_millis(1));
         };
         let fetch_us = begin.elapsed().as_micros();
         let qc = Instant::now();
-        let header = verifier.verify_header(&evidence, &parent)?;
+        let (header, decision) = verifier.verify_header_with_decision(&evidence, &parent)?;
         let qc_us = qc.elapsed().as_micros();
         let context = *header.execution_context();
         let point = header.point();
         query_us += begin.elapsed().as_micros();
         let count = usize::try_from(header.transaction_count())?;
+        if header_only {
+            ensure!(
+                Instant::now() < deadline,
+                "H{height} header verification deadline"
+            );
+            return Ok(with_decision(
+                json!({
+                    "kind": "certified_finalized_header_only",
+                    "verified_header": true, "transactions_verified": false,
+                    "chain_id": genesis.chain_id, "height": height, "point": point,
+                    "header_sha256": format!("{:x}", Sha256::digest(&evidence)),
+                    "certified_transaction_count": count,
+                    "genesis_reused": genesis_reused, "genesis_verify_us": genesis_verify_us,
+                    "header_fetch_us": fetch_us, "qc_us": qc_us,
+                }),
+                &decision,
+                context.timestamp_unix_ms,
+            ));
+        }
         ensure!(
             count > 0
                 && count <= budget.transactions
@@ -461,7 +627,12 @@ fn run(
                 } else {
                     None
                 };
-                if let Some(bytes) = body.accept(reply)? {
+                if let Some(bytes) = body.accept(reply).with_context(|| {
+                    format!(
+                        "H{height} finalized body rejected offset={} chunks={chunks}",
+                        body.offset()
+                    )
+                })? {
                     break bytes;
                 }
                 if let Some((total, digest)) = hint {
@@ -621,14 +792,18 @@ fn run(
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
-            timings.push(json!({
-                "height": height, "point": point, "plan_commitment": plan.plan().commitment(),
-                "rows": count, "wait_for_height_us": wait_us, "header_fetch_us": fetch_us,
-                "qc_us": qc_us, "body_fetch_decode_us": body_us, "body_chunks": chunks,
-                "body_reconstructed": reconstructed, "local_order_hint": hinted,
-                "input_plan_receipts_us": execution.elapsed().as_micros(),
-                "verified_elapsed_us": started.elapsed().as_micros()
-            }));
+            timings.push(with_decision(
+                json!({
+                    "height": height, "point": point, "plan_commitment": plan.plan().commitment(),
+                    "rows": count, "wait_for_height_us": wait_us, "header_fetch_us": fetch_us,
+                    "qc_us": qc_us, "body_fetch_decode_us": body_us, "body_chunks": chunks,
+                    "body_reconstructed": reconstructed, "local_order_hint": hinted,
+                    "input_plan_receipts_us": execution.elapsed().as_micros(),
+                    "verified_elapsed_us": started.elapsed().as_micros()
+                }),
+                &decision,
+                context.timestamp_unix_ms,
+            ));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
@@ -645,7 +820,8 @@ fn run(
                 "rows": requests.len(), "header_query_and_qc_us": query_us,
                 "verify_process_us": started.elapsed().as_micros(), "follow": until.is_some(),
                 "identity_us": identity_us, "runtime_open_us": runtime_open_us,
-                "genesis_verify_us": genesis_verify_us, "input_index_us": input_index_us
+                "genesis_verify_us": genesis_verify_us, "genesis_reused": genesis_reused,
+                "input_index_us": input_index_us
             }));
         }
         return Ok(

@@ -3,6 +3,7 @@
 //! added as a critical path or called CPU utilization. The separately enabled
 //! critical timeline retains only bounded stage identifiers, never transaction
 //! bodies, signatures, keys or protocol authority.
+use novovm_consensus::round_bft::wire::{Phase as VotePhase, Vote};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,6 +60,7 @@ struct CriticalRecord {
     body: Option<[u8; 32]>,
     duration_ns: Option<u64>,
     fragment: Option<[u8; 32]>,
+    vote: Option<(VotePhase, [u8; 32])>,
 }
 
 #[derive(Clone)]
@@ -202,13 +204,14 @@ pub(crate) fn delivery_event(
             body: Some(fragment),
             duration_ns: None,
             fragment: None,
+            vote: None,
         });
     } else {
         DELIVERY_CONTENDED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-fn critical_enabled() -> bool {
+pub(crate) fn critical_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("NOVOVM_PROFILE_CRITICAL_PATH")
@@ -219,24 +222,7 @@ fn critical_enabled() -> bool {
 }
 
 pub(crate) fn application_stage(event: &'static str, height: u64) {
-    if !critical_enabled() {
-        return;
-    }
-    let started = CRITICAL_START.get_or_init(Instant::now);
-    if let Ok(mut buffer) = CRITICAL.lock() {
-        buffer.push(CriticalRecord {
-            seq: 0,
-            elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-            wall_unix_us: wall_unix_us(),
-            event,
-            height,
-            round: None,
-            value: None,
-            body: None,
-            duration_ns: None,
-            fragment: None,
-        });
-    }
+    record_critical(event, height, None, None, None, None);
 }
 
 pub(crate) fn critical_event(
@@ -246,23 +232,58 @@ pub(crate) fn critical_event(
     value: Option<[u8; 32]>,
     body: Option<[u8; 32]>,
 ) {
+    consensus_stage(event.name(), height, round, value, body);
+}
+
+pub(crate) fn consensus_stage(
+    event: &'static str,
+    height: u64,
+    round: u64,
+    value: Option<[u8; 32]>,
+    body: Option<[u8; 32]>,
+) {
+    record_critical(event, height, Some(round), value, body, None);
+}
+
+pub(crate) fn critical_vote(event: CriticalEvent, vote: &Vote) {
+    record_critical(
+        event.name(),
+        vote.context.height,
+        Some(vote.round),
+        vote.value,
+        None,
+        Some(vote),
+    );
+}
+
+fn record_critical(
+    event: &'static str,
+    height: u64,
+    round: Option<u64>,
+    value: Option<[u8; 32]>,
+    body: Option<[u8; 32]>,
+    vote: Option<&Vote>,
+) {
     if !critical_enabled() {
         return;
     }
     let started = CRITICAL_START.get_or_init(Instant::now);
     let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     if let Ok(mut buffer) = CRITICAL.lock() {
-        buffer.push(CriticalRecord {
+        // Long-running nodes must continue to expose late rounds. Readers
+        // merge snapshots by process_id + seq and report gaps explicitly.
+        buffer.push_latest(CriticalRecord {
             seq: 0,
             elapsed_ns,
             wall_unix_us: wall_unix_us(),
-            event: event.name(),
+            event,
             height,
-            round: Some(round),
+            round,
             value,
             body,
             duration_ns: None,
             fragment: None,
+            vote: vote.map(|v| (v.phase, v.validator_id)),
         });
     }
 }
@@ -280,7 +301,7 @@ pub(crate) fn critical_projection_visible(height: u64, value: [u8; 32]) {
             .rev()
             .find(|record| record.value == Some(value) && record.event == "decision_durable_ack")
             .cloned();
-        buffer.push(CriticalRecord {
+        buffer.push_latest(CriticalRecord {
             seq: 0,
             elapsed_ns,
             wall_unix_us: wall_unix_us(),
@@ -291,6 +312,7 @@ pub(crate) fn critical_projection_visible(height: u64, value: [u8; 32]) {
             body: source.and_then(|record| record.body),
             duration_ns: None,
             fragment: None,
+            vote: None,
         });
     }
 }
@@ -299,6 +321,28 @@ fn hash(value: Option<[u8; 32]>) -> Value {
     value.map_or(Value::Null, |bytes| {
         Value::String(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
     })
+}
+
+impl CriticalRecord {
+    fn timeline_entry(&self) -> Value {
+        let mut item = json!({
+            "seq":self.seq, "elapsed_ns":self.elapsed_ns,
+            "wall_unix_us":self.wall_unix_us, "event":self.event,
+            "height":self.height, "round":self.round, "value":hash(self.value),
+            "body":hash(self.body), "duration_ns":self.duration_ns,
+            "fragment":hash(self.fragment),
+        });
+        if let Some((phase, signer)) = self.vote {
+            item["phase"] = match phase {
+                VotePhase::Prevote => "prevote",
+                VotePhase::Precommit => "precommit",
+            }
+            .into();
+            // Validator ID from the verified vote, never the relay address.
+            item["signer"] = hash(Some(signer));
+        }
+        item
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -535,6 +579,7 @@ pub(crate) fn work_interval(
         body,
         duration_ns: Some(duration_ns),
         fragment,
+        vote: None,
     };
     // Keep first-height synchronous work as well as a bounded latest window.
     if height == 1
@@ -542,7 +587,7 @@ pub(crate) fn work_interval(
             || duration_ns >= 5_000_000)
     {
         if let Ok(mut buffer) = CRITICAL.lock() {
-            buffer.push(record.clone());
+            buffer.push_latest(record.clone());
         }
     }
     if let Ok(mut buffer) = CONTROL.lock() {
@@ -632,18 +677,7 @@ pub(crate) fn report_snapshot() -> impl serde::Serialize + Send {
                 "capacity":CRITICAL_EVENTS,
                 "dropped":buffer.dropped,
                 "clock":"process-local monotonic elapsed_ns; wall_unix_us is cross-process alignment assistance and not an ordering authority",
-                "events":buffer.records.iter().map(|record| json!({
-                    "seq":record.seq,
-                    "elapsed_ns":record.elapsed_ns,
-                    "wall_unix_us":record.wall_unix_us,
-                    "event":record.event,
-                    "height":record.height,
-                    "round":record.round,
-                    "value":hash(record.value),
-                    "body":hash(record.body),
-                    "duration_ns":record.duration_ns,
-                    "fragment":hash(record.fragment),
-                })).collect::<Vec<_>>()
+                "events":buffer.records.iter().map(CriticalRecord::timeline_entry).collect::<Vec<_>>()
             })
         }).unwrap_or_else(|| json!({"enabled":true,"capacity":CRITICAL_EVENTS,"unavailable":"lock unavailable"}))
         } else {
@@ -730,6 +764,36 @@ mod tests {
     }
 
     #[test]
+    fn critical_vote_distinguishes_nil_and_phase_without_payload() {
+        let mut record = CriticalRecord {
+            seq: 1,
+            elapsed_ns: 0,
+            wall_unix_us: 0,
+            event: CriticalEvent::VoteReceived.name(),
+            height: 2,
+            round: Some(0),
+            value: None,
+            body: None,
+            duration_ns: None,
+            fragment: None,
+            vote: Some((VotePhase::Precommit, [1; 32])),
+        };
+        let nil = record.timeline_entry();
+        assert_eq!(nil["signer"], "01".repeat(32));
+        assert_eq!(nil["phase"], "precommit");
+        assert_eq!(nil.get("value"), Some(&Value::Null));
+        record.value = Some([2; 32]);
+        record.vote = Some((VotePhase::Prevote, [1; 32]));
+        let prevote = record.timeline_entry();
+        assert_eq!(prevote["phase"], "prevote");
+        assert_eq!(prevote["value"], "02".repeat(32));
+        assert_eq!(prevote["signer"], nil["signer"]);
+        record.vote = None;
+        record.event = CriticalEvent::CandidateRegistered.name();
+        assert!(record.timeline_entry().get("phase").is_none());
+    }
+
+    #[test]
     fn critical_buffer_is_fixed_capacity_and_counts_drops() {
         let mut buffer = CriticalBuffer::new();
         for elapsed_ns in 0..=CRITICAL_EVENTS as u64 {
@@ -744,6 +808,7 @@ mod tests {
                 body: None,
                 duration_ns: None,
                 fragment: None,
+                vote: None,
             });
         }
         assert_eq!(buffer.records.len(), CRITICAL_EVENTS);
@@ -765,6 +830,7 @@ mod tests {
                 body: None,
                 duration_ns: None,
                 fragment: None,
+                vote: None,
             });
         }
         assert_eq!(buffer.records.len(), CRITICAL_EVENTS);

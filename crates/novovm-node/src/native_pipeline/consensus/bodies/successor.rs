@@ -781,6 +781,7 @@ impl CandidateBodies {
         }
         self.bytes += charge;
         self.successor_attempt = Some(pin);
+        profile::consensus_stage("successor_retained", context.height, 0, None, Some(id));
         self.successor = Some(Lookahead {
             selection,
             id,
@@ -814,6 +815,7 @@ impl CandidateBodies {
                     ))
         });
         active
+            || (height == progress.context().height && progress.certified_candidate_ready())
             || self.bodies.values().any(|body| {
                 body.context.height == height
                     && body.local_round == Some(progress.round())
@@ -1009,7 +1011,13 @@ impl CandidateBodies {
             match pipeline.try_submit_authenticated_background_owned(request) {
                 Ok(AuthenticatedSubmission::Accepted(ticket)) => {
                     if matches!(work.message.as_ref(), Message::Body { .. }) {
-                        profile::application_stage("body_submitted", work.context.height);
+                        profile::consensus_stage(
+                            "body_submitted",
+                            work.context.height,
+                            0,
+                            None,
+                            Some(work.id),
+                        );
                     }
                     self.successor_metrics[1] += 1;
                     work.phase = Phase::Running(ticket);
