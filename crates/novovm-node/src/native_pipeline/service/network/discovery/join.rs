@@ -1392,16 +1392,20 @@ async fn collect(
 ) -> Result<DiscoveryReport> {
     let candidates = prepare_seed_candidates(profile, &identity, seeds)?;
     let lookups = InstalledLookups::new(profile);
+    let source_budget = INSTALLED_SOURCE_BUDGET * 2;
     owner
         .with_operation(
-            IrohControlV1::new(Instant::now() + Duration::from_secs(10), || Ok(()))?,
+            IrohControlV1::new(
+                Instant::now() + source_budget + Duration::from_secs(2),
+                || Ok(()),
+            )?,
             |scope| {
                 Box::pin(lookup_sources(
                     scope,
                     identity,
                     lookups,
                     candidates,
-                    INSTALLED_SOURCE_BUDGET,
+                    source_budget,
                 ))
             },
         )
@@ -1648,14 +1652,18 @@ async fn lookup_sources(
                 failures,
             ));
             // Expiring the head start leaves the preferred future alive.
-            let (result, remaining, finished) =
-                match tokio::time::timeout(source_budget / 2, &mut preferred).await {
-                    Ok(result) => (result, fallback.as_mut(), "signed locator"),
-                    Err(_) => tokio::select! {
-                        result = &mut preferred => (result, fallback.as_mut(), "signed locator"),
-                        result = &mut fallback => (result, preferred.as_mut(), "fixed contact"),
-                    },
-                };
+            let (result, remaining, finished) = match tokio::time::timeout(
+                source_budget.min(INSTALLED_SOURCE_BUDGET) / 2,
+                &mut preferred,
+            )
+            .await
+            {
+                Ok(result) => (result, fallback.as_mut(), "signed locator"),
+                Err(_) => tokio::select! {
+                    result = &mut preferred => (result, fallback.as_mut(), "signed locator"),
+                    result = &mut fallback => (result, preferred.as_mut(), "fixed contact"),
+                },
+            };
             match result {
                 Ok(records) => Ok(records),
                 Err(error) => remaining.await.with_context(|| {

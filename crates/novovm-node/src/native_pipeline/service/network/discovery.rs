@@ -1023,34 +1023,47 @@ async fn query(
     let started = observation.started;
     let mut phase_started_ms = 0;
     let mut connected_ms = None;
-    // Keep the original single eight-second deadline, including every RPC.
-    // The phase survives cancellation so timeout does not erase the actual boundary.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let result = tokio::time::timeout_at(deadline, async {
-        let stream = scope
-            .connect_observed(&candidate.route, |progress| {
-                if matches!(
-                    progress,
-                    IrohConnectProgressV1::QuicReady
-                        | IrohConnectProgressV1::StreamReady
-                        | IrohConnectProgressV1::Retained
-                ) {
-                    quic_ready.store(true, Ordering::Relaxed);
-                }
-                failures.carrier.event(|| {
-                    serde_json::json!({"direction":"outbound", "attempt":attempt,
+    // An installed reader may spend the entire dial budget reaching the
+    // relay. Start its bounded RPC clock only when the stream is available.
+    // Publishers and recovery jobs retain their single shared deadline.
+    let budget = Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + budget;
+    let result = async {
+        let dial = async {
+            scope
+                .connect_observed(&candidate.route, |progress| {
+                    if matches!(
+                        progress,
+                        IrohConnectProgressV1::QuicReady
+                            | IrohConnectProgressV1::StreamReady
+                            | IrohConnectProgressV1::Retained
+                    ) {
+                        quic_ready.store(true, Ordering::Relaxed);
+                    }
+                    failures.carrier.event(|| {
+                        serde_json::json!({"direction":"outbound", "attempt":attempt,
                     "phase":format!("{progress:?}"), "elapsed_ms":started.elapsed().as_millis()})
-                });
-            })
-            .await
-            .map_err(|error| {
-                if error.is::<IrohConnectUnavailableV1>() {
-                    error.context(BootstrapDialUnavailable)
-                } else {
-                    error
-                }
-            })
-            .context("discovery carrier connect")?;
+                    });
+                })
+                .await
+                .map_err(|error| {
+                    if error.is::<IrohConnectUnavailableV1>() {
+                        error.context(BootstrapDialUnavailable)
+                    } else {
+                        error
+                    }
+                })
+                .context("discovery carrier connect")
+        };
+        let stream = match tokio::time::timeout_at(deadline, dial).await? {
+            Ok(stream) => stream,
+            Err(error) => return Ok(Err(error)),
+        };
+        let deadline = if matches!(exchange, Exchange::Reader { .. }) {
+            tokio::time::Instant::now() + budget
+        } else {
+            deadline
+        };
         failures.carrier.event(|| {
             let selected = stream.selected_route_observation();
             serde_json::json!({"direction":"outbound", "attempt":attempt,
@@ -1061,21 +1074,24 @@ async fn query(
         connected_ms = Some(started.elapsed().as_millis());
         let dial = &mut observation;
         let phase_start = &mut phase_started_ms;
-        exchange_on_carrier(
-            stream.into(),
-            identity,
-            candidate.key,
-            pins,
-            exchange,
-            lookups,
+        tokio::time::timeout_at(
             deadline,
-            move |phase| {
-                *phase_start = started.elapsed().as_millis();
-                dial.stage(phase);
-            },
+            exchange_on_carrier(
+                stream.into(),
+                identity,
+                candidate.key,
+                pins,
+                exchange,
+                lookups,
+                deadline,
+                move |phase| {
+                    *phase_start = started.elapsed().as_millis();
+                    dial.stage(phase);
+                },
+            ),
         )
         .await
-    })
+    }
     .await;
     let result = match result {
         Ok(result) => {
