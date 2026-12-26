@@ -557,6 +557,7 @@ impl InstalledNovRecipientState {
             note,
             one_time,
             salt,
+            profile.0.wallet_parameters(public)?.0.input_path_depths[0],
         )
     }
 

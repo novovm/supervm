@@ -89,7 +89,7 @@ pub(crate) fn check_b2_input(
             }
             let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
-                auth.receipt.len() == b2::PROOF_BYTES,
+                b2::valid_receipt_width(auth.receipt.len()),
                 "invalid B2 proof size"
             );
         }

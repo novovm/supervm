@@ -134,8 +134,8 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
     pub(crate) fn with_delegated_b2(mut self) -> Result<Self> {
         ensure!(
-            self.geometry.input_path_depths == [5]
-                && self.geometry.controller_depths == [5, 5]
+            matches!(self.geometry.input_path_depths, [5] | [b2::MAX_PATH_DEPTH])
+                && self.geometry.controller_depths == [self.geometry.input_path_depths[0]; 2]
                 && self.geometry.outputs == 3,
             "full B2 requires the fixed one-input UCA32 profile"
         );
@@ -557,7 +557,7 @@ impl PrivateNovBatchStatePlan {
                 let auth =
                     b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
                 ensure!(
-                    auth.receipt.len() == b2::PROOF_BYTES && taken.len() < budget.access_keys,
+                    b2::valid_receipt_width(auth.receipt.len()) && taken.len() < budget.access_keys,
                     "invalid B2 proof or access budget"
                 );
                 let id = novovm_protocol::uca_spend::spend_key_ref_v1(auth.public_key)?;
@@ -700,6 +700,7 @@ impl PrivateNovBatchStatePlan {
             "payment authorization differs from certified rules"
         );
         if delegated_b2 {
+            verifier.require_b2_depth(geometry.input_path_depths[0])?;
             for (payment, raw) in self.payments.iter().zip(rows.iter()) {
                 let tx = PrivateNovTransactionV1::decode(raw, raw.len())?;
                 ensure!(
@@ -872,6 +873,7 @@ pub(crate) fn read_b2_grant(
     note: &NodeHash,
     one_time: &NodeHash,
     salt: &NodeHash,
+    depth: u16,
 ) -> Result<Vec<Option<NovWalletPathBranch>>> {
     let key = b2::grant_key(intent, note, one_time, salt).map_err(anyhow::Error::msg)?;
     let (value, path) = read_state_value_with_path(reader, root, &key)?;
@@ -884,7 +886,7 @@ pub(crate) fn read_b2_grant(
         read_state_value_with_path(reader, root, &used)?.0.is_none(),
         "B2 key already spent"
     );
-    pad_proof_path(path, 5)
+    pad_proof_path(path, depth)
 }
 
 fn pad_proof_path(

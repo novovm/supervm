@@ -202,7 +202,19 @@ pub fn prepare_offline_payment<'a>(
     let (geometry, fee) = rules.wallet_parameters(&public)?;
     // A short note can fit several suites. Select only the certified geometry
     // before requesting either local signature, never by observed note depth.
-    require_uca32_geometry(geometry)?;
+    if rules.requires_b2_grant() {
+        use novovm_protocol::private_nov_b2::MAX_PATH_DEPTH;
+        ensure!(
+            geometry.input_path_depths == [MAX_PATH_DEPTH]
+                && geometry.controller_depths == [MAX_PATH_DEPTH; 2]
+                && geometry.payer_bytes == 32
+                && geometry.recipient_bytes == 32
+                && geometry.outputs == 3,
+            "B2 path8 requires matching certified payment rules"
+        );
+    } else {
+        require_uca32_geometry(geometry)?;
+    }
     fee.check_private_witness(intent, payment)?;
     let request = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
     Ok(PreparedOfflinePayment {
@@ -354,14 +366,10 @@ pub fn export_with_delegation(
         sessions.prover.require_k13_prover()?;
         sessions.verifier.require_k13()?;
     } else {
-        ensure!(
-            cfg!(all(
-                target_os = "android",
-                feature = "k13-uca32",
-                not(feature = "k13-uca32-six-research")
-            )),
-            "B2 requires Android UCA32"
-        );
+        sessions.prover.require_b2_prover()?;
+        sessions
+            .verifier
+            .require_b2_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)?;
     }
     ensure!(
         novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
@@ -376,7 +384,21 @@ pub fn export_with_delegation(
         nullifier_seed: &seed,
         state_path: path,
     };
-    NovPaymentProofSession::check_k13_wallet_shape(intent, one_time_public_key, payment, &input)?;
+    if grant_salt.is_some() {
+        NovPaymentProofSession::check_b2_wallet_shape(
+            intent,
+            one_time_public_key,
+            payment,
+            &input,
+        )?;
+    } else {
+        NovPaymentProofSession::check_k13_wallet_shape(
+            intent,
+            one_time_public_key,
+            payment,
+            &input,
+        )?;
+    }
     let spent = &payment.consumed[0];
     let key = witness.viewing_key.nullifier_key(
         public.chain_id,
