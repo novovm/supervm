@@ -514,6 +514,20 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         // Latch before any cancellable await. Only a whole authenticated reply
         // clears it, so cancellation cannot leave a reusable half-frame stream.
         self.failed = true;
+        let request = self
+            .send_request(kind, slot, revision, ttl_ms, body)
+            .await?;
+        self.receive_reply(kind, self.sequence, request).await
+    }
+
+    async fn send_request(
+        &mut self,
+        kind: u8,
+        slot: [u8; 32],
+        revision: u64,
+        ttl_ms: u32,
+        body: Vec<u8>,
+    ) -> Result<[u8; 16]> {
         self.sequence += 1;
         self.rpc_phase = "nonce";
         let mut request = [0u8; 16];
@@ -537,10 +551,19 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             REQUEST,
         )
         .await?;
+        Ok(request)
+    }
+
+    async fn receive_reply(
+        &mut self,
+        kind: u8,
+        sequence: u64,
+        request: [u8; 16],
+    ) -> Result<Message> {
         let reply = receive_traced(
             self.stream,
             &mut self.channel,
-            self.sequence,
+            sequence,
             RESPONSE,
             &mut self.rpc_phase,
         )
@@ -845,6 +868,41 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     ) -> Result<Option<RendezvousRecordV1>> {
         self.get_inner(NODE_GET, node_owner_id_v1(publisher)?).await
     }
+
+    /// Pipeline the ordinary NODE_GET frames on this one authenticated stream.
+    /// The peer still serves them in sequence. Never reuse a partially read batch.
+    pub async fn read_node_locators_v1(
+        &mut self,
+        publishers: &[Vec<u8>],
+        mut accept: impl FnMut(&[u8], RendezvousRecordV1) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.node_locators && !self.failed,
+            "invalid discovery session"
+        );
+        ensure!(
+            // The selected domain already used sequence 1. Reserve the last
+            // RPC for the authenticated CLOSE even on a full lookup batch.
+            publishers.len() as u64 <= MAX_REQUESTS.saturating_sub(self.sequence),
+            "discovery session exhausted"
+        );
+        let mut pending = Vec::with_capacity(publishers.len());
+        self.failed = true;
+        for key in publishers {
+            let slot = node_owner_id_v1(key)?;
+            let nonce = self.send_request(NODE_GET, slot, 0, 0, Vec::new()).await?;
+            pending.push((self.sequence, nonce));
+        }
+        for (key, (seq, nonce)) in publishers.iter().zip(pending) {
+            let reply = self.receive_reply(NODE_GET, seq, nonce).await?;
+            if let Some(record) = Self::decode_record(reply)? {
+                accept(key, record)?;
+            }
+        }
+        self.failed = false;
+        Ok(())
+    }
+
     async fn get_inner(&mut self, kind: u8, slot: [u8; 32]) -> Result<Option<RendezvousRecordV1>> {
         self.get_record(kind, slot, Vec::new()).await
     }
@@ -856,6 +914,12 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         body: Vec<u8>,
     ) -> Result<Option<RendezvousRecordV1>> {
         let reply = self.request(kind, slot, 0, 0, body).await?;
+        let record = Self::decode_record(reply)?;
+        self.failed = false;
+        Ok(record)
+    }
+
+    fn decode_record(reply: Message) -> Result<Option<RendezvousRecordV1>> {
         let record = if reply.kind == MISSING {
             ensure!(reply.is_empty(), "nonempty missing reply");
             None
@@ -875,7 +939,6 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                 ciphertext: reply.body,
             })
         };
-        self.failed = false;
         Ok(record)
     }
     pub async fn ack(&mut self, slot: [u8; 32], revision: u64, digest: [u8; 32]) -> Result<bool> {
@@ -1779,6 +1842,23 @@ mod tests {
                             == published
                     );
                     ensure!(client.get_node_locator_v1(&node_pin).await?.is_none());
+                    let before = client.sequence;
+                    let too_many = vec![node_pin.clone(); (MAX_REQUESTS - before + 1) as usize];
+                    ensure!(client
+                        .read_node_locators_v1(&too_many, |_, _| anyhow::bail!("unexpected reply"))
+                        .await
+                        .is_err());
+                    ensure!(!client.failed && client.sequence == before);
+                    let keys = [node_pin.clone(), client_identity.public_key().to_vec()];
+                    let mut hits = Vec::new();
+                    client
+                        .read_node_locators_v1(&keys, |key, record| {
+                            ensure!(record.ciphertext == published);
+                            hits.push(key.to_vec());
+                            Ok(())
+                        })
+                        .await?;
+                    ensure!(hits == [client_identity.public_key().to_vec()]);
                     ensure!(client
                         .get_public_read_locator_v1(client_identity.public_key())
                         .await?

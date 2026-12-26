@@ -913,6 +913,25 @@ pub async fn discover_uca_command_routes(
     owner: &IrohEndpointOwnerV1,
     identity: TransportIdentity,
 ) -> Result<Vec<crate::native_pipeline::service::client::operator::ClientConfig>> {
+    discover_command_routes(
+        profile_path,
+        profile_sha256,
+        owner,
+        identity,
+        &mut DiscoveryReport::default(),
+    )
+    .await
+}
+
+// Keep the signed carrier portion even when the same announcement has no
+// usable native address. The report never leaves this command invocation.
+async fn discover_command_routes(
+    profile_path: &Path,
+    profile_sha256: &str,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+    report: &mut DiscoveryReport,
+) -> Result<Vec<crate::native_pipeline::service::client::operator::ClientConfig>> {
     use crate::native_pipeline::service::{client::operator::ClientConfig, NativePeerConfig};
     use novovm_network::discovery_control::native_chain_query_address;
 
@@ -974,7 +993,7 @@ pub async fn discover_uca_command_routes(
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(base, &profile);
-    let mut report = match collect(owner, identity, &profile, seeds).await {
+    *report = match collect(owner, identity, &profile, seeds).await {
         Ok(report) => report,
         Err(_) if local.is_some() => DiscoveryReport::default(),
         Err(error) => return Err(error),
@@ -1071,13 +1090,20 @@ fn run_installed_uca_command(
     let profile = read_installed_profile(path, Some(profile_sha256))?;
     let base = profile_base(path)?;
     let identity = local_identity(&installed_state_base()?, base, &profile)?;
+    let mut command_report = DiscoveryReport::default();
     let routes = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let owner = bind_carrier(profile.carrier_config()?).await?;
-            let routes =
-                discover_uca_command_routes(path, profile_sha256, &owner, identity.clone()).await;
+            let routes = discover_command_routes(
+                path,
+                profile_sha256,
+                &owner,
+                identity.clone(),
+                &mut command_report,
+            )
+            .await;
             let closed = owner.close().await;
             let routes = routes?;
             closed?;
@@ -1158,6 +1184,7 @@ fn run_installed_uca_command(
             submit,
             application,
             before_send,
+            command_report,
         );
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native UCA command route")))
@@ -1173,6 +1200,7 @@ fn run_installed_uca_carrier_command(
     submit: bool,
     application: bool,
     before_send: Option<BeforeSend>,
+    mut report: DiscoveryReport,
 ) -> Result<serde_json::Value> {
     use super::super::uca_write::{self, Outcome};
     use novovm_protocol::native_query::Answer;
@@ -1218,12 +1246,29 @@ fn run_installed_uca_carrier_command(
             let result = async {
                 let retained =
                     chain_sync::retained_command_locators(&profile, &identity).unwrap_or_default();
-                let mut report = match collect(&owner, identity.clone(), &profile, seeds).await {
-                    Ok(report) => report,
-                    Err(_) if !retained.is_empty() => DiscoveryReport::default(),
-                    Err(error) => return Err(error),
-                };
                 let public_id = novovm_network::discovery_control::public_read_locator_id_v1(pins);
+                let now = wall_ms()?;
+                let reusable = report.records.values().any(|record| {
+                    record.record_id == native_locator_id_v1(pins)
+                        && validator_keys.contains(&record.relay_public_key)
+                        && record.issued_at_ms <= now && now < record.expires_at_ms
+                        && IrohServiceEndpointV1::from_record(record).is_ok()
+                });
+                if !reusable {
+                    match collect(&owner, identity.clone(), &profile, seeds).await {
+                        Ok(next) => {
+                            report.conflicting_locator_keys.extend(next.conflicting_locator_keys);
+                            for key in report.conflicting_locator_keys.keys() {
+                                report.records.remove(key);
+                            }
+                            for record in next.records.into_values() {
+                                report.record_locator("carrier lookup", record, &public_id);
+                            }
+                        }
+                        Err(_) if !retained.is_empty() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 for record in retained {
                     report.record_locator("verified checkpoint", record, &public_id);
                 }
@@ -1233,12 +1278,12 @@ fn run_installed_uca_carrier_command(
                         || Ok(()),
                         |scope| {
                             Box::pin(async move {
-                                let now = wall_ms()?;
                                 let mut terminal = None;
                                 let mut eligible = None;
                                 for key in &validator_keys {
+                                    let now = wall_ms()?;
                                     let Some(record) = records.get(key).filter(|r| {
-                                        r.expires_at_ms > now
+                                        r.issued_at_ms <= now && now < r.expires_at_ms
                                             && r.record_id == native_locator_id_v1(pins)
                                     }) else {
                                         continue;
@@ -1272,6 +1317,7 @@ fn run_installed_uca_carrier_command(
                                 let (record, status) = eligible
                                     .context("no authenticated signed NOVONET UCA command route")?;
                                 if submit {
+                                    ensure!(wall_ms()? < record.expires_at_ms, "expired UCA command locator");
                                     if let Some(commit) = before_send {
                                         if !matches!(&*status, Answer::UcaRegistration(novovm_protocol::native_query::RegistrationStatusV1::NotRecent)) {
                                             return Ok(Outcome::Status(status));

@@ -1017,6 +1017,8 @@ async fn query(
     let quic_ready = AtomicBool::new(false);
     let attempt = observation.attempt;
     let started = observation.started;
+    let mut phase_started_ms = 0;
+    let mut connected_ms = None;
     // Keep the original single eight-second deadline, including every RPC.
     // The phase survives cancellation so timeout does not erase the actual boundary.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -1052,6 +1054,9 @@ async fn query(
             "selected_remote":selected.as_ref().map(|s|&s.1),
             "elapsed_ms":started.elapsed().as_millis()})
         });
+        connected_ms = Some(started.elapsed().as_millis());
+        let dial = &mut observation;
+        let phase_start = &mut phase_started_ms;
         exchange_on_carrier(
             stream.into(),
             identity,
@@ -1060,7 +1065,10 @@ async fn query(
             exchange,
             lookups,
             deadline,
-            |phase| observation.stage(phase),
+            move |phase| {
+                *phase_start = started.elapsed().as_millis();
+                dial.stage(phase);
+            },
         )
         .await
     })
@@ -1078,8 +1086,10 @@ async fn query(
             result
         }
         Err(error) => {
-            let mut error = anyhow::Error::new(error)
-                .context(format!("discovery deadline at {}", observation.phase.get()));
+            let mut error = anyhow::Error::new(error).context(format!(
+                "discovery deadline at {} (connected_ms={connected_ms:?}, phase_started_ms={phase_started_ms})",
+                observation.phase.get()
+            ));
             // A stream/RPC timeout is NOT evidence that dial coordinates failed.
             if observation.phase.get() == "carrier connect" && !quic_ready.load(Ordering::Relaxed) {
                 error = error.context(BootstrapDialUnavailable);
@@ -1349,7 +1359,7 @@ async fn begin_locator_exchange<'a, 'scope>(
     exchange: &Exchange,
     lookups: Vec<Vec<u8>>,
     deadline: Option<tokio::time::Instant>,
-    stage: impl Fn(&'static str),
+    mut stage: impl FnMut(&'static str),
 ) -> Result<(DiscoveryClient<'a, 'scope>, LookupResult)> {
     stage("domain selection");
     let instance = select(stream, &mut channel, pins, None)
@@ -1380,20 +1390,18 @@ async fn begin_locator_exchange<'a, 'scope>(
     }
     if !lookups.is_empty() {
         stage("remote lookup");
-    }
-    for key in lookups {
-        if let Some(record) = client
-            .get_node_locator_v1(&key)
+        client
+            .read_node_locators_v1(&lookups, |key, record| {
+                let decoded =
+                    decode_node_locator_v1(&record.ciphertext, key, pins, wall_ms()?, identity)?;
+                if matches!(exchange, Exchange::Reader { .. }) {
+                    join::chain_sync::recovery::offer(&decoded);
+                }
+                found.records.push(decoded);
+                Ok(())
+            })
             .await
-            .context("discovery remote lookup")?
-        {
-            let decoded =
-                decode_node_locator_v1(&record.ciphertext, &key, pins, wall_ms()?, identity)?;
-            if matches!(exchange, Exchange::Reader { .. }) {
-                join::chain_sync::recovery::offer(&decoded);
-            }
-            found.records.push(decoded);
-        }
+            .context("discovery remote lookup")?;
     }
     if let Exchange::RecoveryReader(targets) = exchange {
         if !targets.is_empty() {
@@ -1438,7 +1446,7 @@ async fn exchange_on_carrier(
     exchange: Exchange,
     lookups: Vec<Vec<u8>>,
     deadline: tokio::time::Instant,
-    stage: impl Fn(&'static str),
+    mut stage: impl FnMut(&'static str) + Send,
 ) -> Result<LookupResult> {
     stage("entry write");
     stream
@@ -1452,7 +1460,10 @@ async fn exchange_on_carrier(
         directory_key.clone(),
         true,
         &mut HandshakeReplayCacheV1::new(8),
-        &mut |_, _| Ok(()),
+        &mut |step, _| {
+            stage(step.as_str());
+            Ok(())
+        },
     )
     .await
     .context("discovery bound authentication")?;
@@ -1464,7 +1475,7 @@ async fn exchange_on_carrier(
         &exchange,
         lookups,
         None,
-        |name| stage(name),
+        &mut stage,
     )
     .await?;
     let published = matches!(
