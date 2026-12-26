@@ -765,6 +765,10 @@ async fn run(
         }
     };
     tokio::pin!(native);
+    // Once Incoming is consumed, dropping accept_inbound aborts TLS or the
+    // first stream. Keep the single consumer alive across unrelated wakes.
+    let accepting = scope.accept_inbound();
+    tokio::pin!(accepting);
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
@@ -862,7 +866,8 @@ async fn run(
                 sessions.retain_mut(|session| session.as_mut().poll(cx).is_pending());
                 if before == sessions.len() { Poll::Pending } else { Poll::Ready(()) }
             }) => {}
-            incoming = scope.accept_inbound(), if sessions.len() < scope.connection_capacity() => {
+            incoming = &mut accepting, if sessions.len() < scope.connection_capacity() => {
+                accepting.set(scope.accept_inbound());
                 let Ok(stream) = incoming else {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
