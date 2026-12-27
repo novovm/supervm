@@ -178,7 +178,7 @@ impl EnrollmentRewardPacket<'_> {
 }
 
 #[cfg(windows)]
-fn store_windows(path: &std::path::Path, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn store_windows(path: &std::path::Path, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     use novovm_exec::windows_custody::protect;
     use std::io::Write;
 
@@ -204,7 +204,7 @@ fn store_windows(path: &std::path::Path, raw: &[u8]) -> Result<Zeroizing<Vec<u8>
 }
 
 #[cfg(windows)]
-fn check_private_path(path: &std::path::Path) -> Result<()> {
+pub(crate) fn check_private_path(path: &std::path::Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     ensure!(
         path.is_absolute() && path.file_name().is_some(),
@@ -224,7 +224,7 @@ fn check_private_path(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn read_protected_packet(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_protected_packet(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
     use novovm_exec::windows_custody::{unprotect, MAX_PROTECTED_BYTES};
     use std::io::Read;
     check_private_path(path)?;

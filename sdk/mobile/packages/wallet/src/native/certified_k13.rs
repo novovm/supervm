@@ -1,5 +1,7 @@
 //! Isolated export only. This module never prepares a network submission.
 use super::*;
+#[cfg(all(windows, feature = "windows-b2"))]
+pub mod windows;
 use anyhow::ensure;
 use novovm_exec::{nov_payment_proof::NovWalletInputPath, pq_signature::MldsaRuntime};
 use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;

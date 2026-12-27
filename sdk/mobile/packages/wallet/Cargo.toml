@@ -16,6 +16,7 @@ path = "src/bin/novovm-genesis-issue.rs"
 required-features = ["native-client", "sha2"]
 
 [features]
+windows-b2 = ["native-client", "sha2", "dep:novovm-relay"]
 genesis-custody = ["native-client", "sha2", "dep:novovm-relay"]
 sha2 = ["dep:sha2"]
 payment-delivery-qualification = ["dep:sha2"]
