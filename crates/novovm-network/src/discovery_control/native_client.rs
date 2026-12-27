@@ -1394,10 +1394,40 @@ impl NativeLocatorDiscoveryV1 {
         address: ProofPositionV2,
         authorized: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
     ) -> Result<PeerSignedRelayRecordV1> {
+        self.race_uca_records(scope, identity, address, authorized, false)
+            .await
+    }
+
+    /// Finish on the first authenticated directory that has enumerated this
+    /// number completely and supplied a live certified device. Check every
+    /// already observed answer for conflicts, without waiting for silent seeds.
+    pub async fn lookup_unique_uca_record(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        address: ProofPositionV2,
+        authorized: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
+    ) -> Result<PeerSignedRelayRecordV1> {
+        self.race_uca_records(scope, identity, address, authorized, true)
+            .await
+    }
+
+    async fn race_uca_records(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        address: ProofPositionV2,
+        authorized: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
+        unique: bool,
+    ) -> Result<PeerSignedRelayRecordV1> {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         self.validate()?;
         uca_locator_slot(address)?;
         let authorized = &authorized;
+        let selection = std::sync::Mutex::new(None::<PeerSignedRelayRecordV1>);
+        let selection = &selection;
+        let failure = std::sync::OnceLock::new();
+        let failure = &failure;
         // Hints never leave this one number lookup. A slow directory can fetch
         // the signed record first, then still enumerate its own keys from zero.
         let hint = std::sync::OnceLock::<Vec<u8>>::new();
@@ -1411,6 +1441,7 @@ impl NativeLocatorDiscoveryV1 {
             .map(|(index, seed)| async move {
                 let started = tokio::time::Instant::now();
                 let trace = |event| lookup_trace(index + 1, event, started.elapsed());
+                let mut certified_here = false;
                 let mut pending = None;
                 let mut after = [0; 32];
                 let mut resumed = false;
@@ -1448,7 +1479,9 @@ impl NativeLocatorDiscoveryV1 {
                                 } else {
                                     trace("uca-no-more-keys");
                                     finish_verified_locator_lookup(client.close()).await?;
-                                    return Ok::<_, anyhow::Error>(None);
+                                    return Ok::<_, anyhow::Error>(if certified_here {
+                                        selection.lock().map_err(|_|anyhow::anyhow!("directory selection lock"))?.clone()
+                                    } else { None });
                                 };
                                 pending = Some(key.clone());
                                 let wire = client.get_uca_locator_v2(address, &key).await?;
@@ -1475,6 +1508,31 @@ impl NativeLocatorDiscoveryV1 {
                                     } else {
                                         trace("uca-signed");
                                         signed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        if unique {
+                                            let check = || -> Result<bool> {
+                                                let mut selected = selection.lock().map_err(|_|anyhow::anyhow!("directory selection lock"))?;
+                                                if let Some(old) = selected.as_ref() {
+                                                    if old.relay_public_key == record.relay_public_key {
+                                                        if crate::product_service_lease::service_lease_advances_v1(old,&record)? {
+                                                            *selected = Some(record.clone());
+                                                        }
+                                                        return Ok(true);
+                                                    }
+                                                }
+                                                if !authorized(&record)? { return Ok(false); }
+                                                ensure!(selected.is_none(),"ambiguous authorized UCA service devices");
+                                                *selected=Some(record.clone());
+                                                Ok(true)
+                                            };
+                                            match check() {
+                                                Ok(valid) => certified_here |= valid,
+                                                Err(error) => {
+                                                    let _=failure.set(error);
+                                                    anyhow::bail!("directory selection failed");
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         if !authorized(&record)? {
                                             continue;
                                         }
@@ -1507,11 +1565,17 @@ impl NativeLocatorDiscoveryV1 {
             });
         let mut readers = readers.collect::<FuturesUnordered<_>>();
         while let Some(outcome) = readers.next().await {
+            if let Some(error) = failure.get() {
+                anyhow::bail!("{error:#}");
+            }
             if let Ok(Ok(Some(record))) = outcome {
                 if record.expires_at_ms > now_ms()? {
                     return Ok(record);
                 }
             }
+        }
+        if unique {
+            anyhow::bail!("no signed directory key authorized at the certified UCA position");
         }
         anyhow::bail!("UCA has no current, authorized application route")
     }
@@ -2322,7 +2386,7 @@ mod tests {
                                 Ok(())
                             })
                         });
-                    for _ in 0..6 {
+                    for _ in 0..7 {
                         let mut stream: CarrierStreamV1<'_> =
                             scope.accept(peer.endpoint_key).await?.into();
                         ensure!(stream.read_frame().await? == NATIVE_DISCOVERY_ENTRY);
@@ -2522,6 +2586,27 @@ mod tests {
                             Ok(key == device.public_key())
                         })
                         .await?;
+                    // The other authenticated seed is configured, but its UDP
+                    // socket deliberately never responds. Its dial budget is 8s.
+                    let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+                    let mut missing = discovery.seeds[0].clone();
+                    missing.contact.direct = vec![silent.local_addr()?];
+                    missing.contact.endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[82; 32])
+                        .verifying_key()
+                        .to_bytes();
+                    missing.transport_key = TransportIdentity::from_bytes(&[83; 32])
+                        .public_key()
+                        .to_vec();
+                    let mut race = discovery.clone();
+                    race.seeds.insert(0, missing);
+                    let selected = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        race.lookup_unique_uca_record(scope, &device, position, |r| {
+                            Ok(r.relay_public_key == device.public_key())
+                        }),
+                    )
+                    .await??;
+                    ensure!(selected == found);
                     let dial = discovery
                         .lookup_service(scope, &device, device.public_key(), false)
                         .await?;

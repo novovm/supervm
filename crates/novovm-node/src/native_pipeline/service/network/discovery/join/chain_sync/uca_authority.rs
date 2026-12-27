@@ -224,8 +224,8 @@ impl InstalledUcaAuthority {
         novovm_protocol::native_query::ApplicationGrantViewV1,
     )> {
         use novovm_network::discovery_control::{NativeLocatorDiscoveryV1, NativeLocatorSeedV1};
-        use novovm_relay::asas_client::ClientConfigV1;
-        let mut authority = Self::open(path, pin)?;
+        use novovm_network::iroh_transport::IrohEndpointOwnerV1;
+        let authority = Self::open(path, pin)?;
         let target = authority.resolve_uca_address(number)?;
         let profile = &authority.profile;
         let base = profile_base(path)?;
@@ -263,28 +263,51 @@ impl InstalledUcaAuthority {
         let carrier = discovery.carrier_config()?;
         let pins = discovery.pins();
         let local = identity.public_key().to_vec();
-        let candidates =
-            ClientConfigV1::signed_directory_records(discovery, identity, target.position, carrier)
-                .await?;
-        let mut selected = None;
-        for (key, record) in candidates {
-            if let Some((address, grant)) = authority.authorized_uca_peer(number, &key)? {
-                ensure!(
-                    address.identity == target.identity
-                        && address.position == target.position
-                        && address.certified_height == target.certified_height
-                        && address.state_root == target.state_root,
-                    "UCA head changed during discovery"
-                );
-                ensure!(
-                    selected.is_none(),
-                    "ambiguous authorized UCA service devices"
-                );
-                selected = Some((key, address, grant, record));
-            }
-        }
-        let (key, address, grant, record) =
-            selected.context("no signed directory key authorized at the certified UCA position")?;
+        let endpoint = IrohEndpointOwnerV1::bind(carrier, || Ok(())).await?;
+        let number_owned = number.to_owned();
+        let result = endpoint
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    Box::pin(async move {
+                        let position = target.position;
+                        let state = std::cell::RefCell::new((authority, None));
+                        let record = discovery
+                            .lookup_unique_uca_record(scope, &identity, position, |record| {
+                                let mut state = state.borrow_mut();
+                                let Some((address, grant)) = state
+                                    .0
+                                    .authorized_uca_peer(&number_owned, &record.relay_public_key)?
+                                else {
+                                    return Ok(false);
+                                };
+                                ensure!(
+                                    address.identity == target.identity
+                                        && address.position == target.position
+                                        && address.certified_height == target.certified_height
+                                        && address.state_root == target.state_root,
+                                    "UCA head changed during discovery"
+                                );
+                                state.1 = Some((address, grant));
+                                Ok(true)
+                            })
+                            .await?;
+                        let (authority, proof) = state.into_inner();
+                        let (address, grant) =
+                            proof.context("missing verified directory device")?;
+                        ensure!(
+                            authority.latest_cached_height()?.get() == address.certified_height,
+                            "UCA head changed during discovery"
+                        );
+                        Ok((address, grant, record))
+                    })
+                },
+            )
+            .await;
+        let closed = endpoint.close_after_directory_read().await;
+        let (address, grant, record) = result?;
+        closed?;
+        let key = record.relay_public_key.clone();
         if retain_route {
             novovm_relay::asas_client::remember_resolved_route(
                 transport, &local, number, pins, &record,

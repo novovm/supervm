@@ -1222,6 +1222,12 @@ impl IrohEndpointOwnerV1 {
         self.close_draining(Duration::ZERO).await
     }
 
+    /// The dedicated reader has verified the complete signed answer. No
+    /// application writer exists. Join actors without awaiting a dead seed.
+    pub async fn close_after_directory_read(&self) -> Result<()> {
+        self.close_draining(Duration::ZERO).await
+    }
+
     /// A read-only selector failed before any application stream was
     /// admitted. No user write can be pending on this dedicated owner.
     /// Join its actors and release the socket without a QUIC drain wait.
