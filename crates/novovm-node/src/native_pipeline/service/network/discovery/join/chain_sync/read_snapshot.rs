@@ -271,6 +271,35 @@ impl ReadSnapshot {
             Query::FinalizedHeader(selector) => self.header(*selector).unwrap_or(unavailable),
             Query::FinalizedBody(selector) => self.body(*selector).unwrap_or(unavailable),
             Query::StateNode(selector) => self.state_node(selector).unwrap_or(unavailable),
+            Query::StatePaths { height, root, keys } => {
+                let matches = |tip: ParentPoint| (*height, *root) == (tip.height, tip.state_root);
+                if !matches(self.tip) && !self.previous_tip.is_some_and(matches) {
+                    return unavailable;
+                }
+                let mut paths =
+                    crate::native_pipeline::state::tree::PathFrontier::new(*root, keys.as_slice());
+                let mut nodes = Vec::new();
+                let mut total = 0;
+                while nodes.len() < novovm_protocol::native_query::MAX_RECEIPTS {
+                    let next = paths.hashes().next();
+                    let Some(hash) = next else { break };
+                    let Ok(Some(bytes)) = self.nodes.read_node(&hash) else {
+                        return unavailable;
+                    };
+                    total += bytes.len();
+                    if total > ARCHIVE_CHUNK_BYTES {
+                        break;
+                    }
+                    if paths.accept(&bytes).is_err() {
+                        return unavailable;
+                    }
+                    nodes.push(StateNodePayload(bytes));
+                }
+                nodes
+                    .try_into()
+                    .map(Answer::StatePaths)
+                    .unwrap_or(unavailable)
+            }
             Query::UcaOriginProof(selector) => published::read_chunk(&self.headers, *selector)
                 .map(Answer::UcaOriginProof)
                 .unwrap_or(unavailable),

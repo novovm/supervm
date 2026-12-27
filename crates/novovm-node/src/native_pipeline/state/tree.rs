@@ -185,6 +185,53 @@ pub(crate) fn lookup_child(hash: &NodeHash, bytes: &[u8], key: &[u8]) -> Result<
     })
 }
 
+/// Deterministic breadth-first order shared by the public reader and verifier.
+/// Only descendants reached through validated branches may enter the next level.
+pub(crate) struct PathFrontier {
+    current: BTreeMap<NodeHash, Vec<(NodeHash, bool)>>,
+    next: BTreeMap<NodeHash, Vec<(NodeHash, bool)>>,
+}
+impl PathFrontier {
+    pub(crate) fn new(root: NodeHash, keys: &[(NodeHash, bool)]) -> Self {
+        Self {
+            current: BTreeMap::from([(root, keys.to_vec())]),
+            next: BTreeMap::new(),
+        }
+    }
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = NodeHash> + '_ {
+        self.current.keys().copied()
+    }
+    pub(crate) fn accept(&mut self, bytes: &[u8]) -> Result<NodeHash> {
+        let (hash, paths) = self.current.pop_first().context("excess path node")?;
+        if let Node::Branch {
+            bit,
+            prefix,
+            left,
+            right,
+        } = decode_state_node(&hash, bytes)?
+        {
+            for (key, sibling) in paths {
+                if common_prefix(&key, &prefix) < bit {
+                    continue;
+                }
+                let (child, other) = if bit_at(&key, bit) {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                self.next.entry(child).or_default().push((key, sibling));
+                if sibling {
+                    self.next.entry(other).or_default();
+                }
+            }
+        }
+        if self.current.is_empty() {
+            std::mem::swap(&mut self.current, &mut self.next);
+        }
+        Ok(hash)
+    }
+}
+
 /// Authorize a raw node read by its canonical path from a published state root.
 pub(crate) fn verify_state_node_ancestry(
     root: NodeHash,
@@ -987,6 +1034,50 @@ mod tests {
             }
             Ok(bytes)
         }
+    }
+
+    #[test]
+    fn state_paths_frontier_matches_independent_witness_and_rejects_reordering() {
+        let mut source = Memory::default();
+        let changes = (1..=32).map(|i| put(i, i as u8)).collect::<Vec<_>>();
+        let initial = stage_state_update(&source, empty_root(), &changes).unwrap();
+        let root = persist(&mut source, initial);
+        let reference = Capturing::new(&source);
+        let mut keys = Vec::new();
+        for (id, sibling) in [
+            (1u32, true),
+            (5, false),
+            (15, true),
+            (32, false),
+            (99, false),
+        ] {
+            let key = id.to_be_bytes();
+            capture_update_path_v1(&reference, root, &key, sibling).unwrap();
+            keys.push((state_key_hash(&key).unwrap(), sibling));
+        }
+        let mut paths = PathFrontier::new(root, &keys);
+        let mut fetched = Memory::default();
+        let mut wire = Vec::new();
+        let mut wide = false;
+        loop {
+            let level = paths.hashes().collect::<Vec<_>>();
+            if level.is_empty() {
+                break;
+            }
+            wide |= level.len() > 1;
+            for hash in level {
+                let bytes = &source.0[&hash];
+                assert_eq!(paths.accept(bytes).unwrap(), hash);
+                fetched.0.insert(hash, bytes.clone());
+                wire.push(bytes);
+            }
+        }
+        assert!(wide);
+        assert_eq!(fetched.0, reference.into_owned().0);
+        assert!(paths.accept(wire[0]).is_err());
+        let mut replay = PathFrontier::new(root, &keys);
+        replay.accept(wire[0]).unwrap();
+        assert!(replay.accept(wire[2]).is_err());
     }
 
     #[test]

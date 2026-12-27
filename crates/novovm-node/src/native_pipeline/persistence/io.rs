@@ -9,6 +9,7 @@
 
 use super::metadata::{MetaKey, MetaOutcome, MetaTransition, MetadataSnapshot};
 use super::store::{PersistProgress, BULK_KEYS};
+pub(crate) const STATE_READ_BOUND: usize = BULK_KEYS;
 use super::{
     CandidateStore, OpenMode, PersistedCandidate, PreparedCandidate, StoreConfig, StoredCandidate,
 };

@@ -41,10 +41,17 @@ pub(super) async fn fetch_first_paths(
     domain: &MessageDomain,
     id: &novovm_protocol::native_query::UcaIdentityIdV1,
     device: &[u8],
+    batch: bool,
 ) -> Result<bool> {
     use crate::native_pipeline::business::uca_application::ApplicationGrantAccessV1;
+    use crate::native_pipeline::state::tree::state_key_hash;
     use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
     let forward = identity_origin_key(domain.chain_id, &domain.genesis, id.as_str())?;
+    if batch {
+        cache
+            .prefetch_paths(session, tip, vec![(state_key_hash(&forward)?, false)])
+            .await?;
+    }
     let Some(bytes) = cache.lookup(session, tip, &forward).await? else {
         return Ok(false);
     };
@@ -54,10 +61,6 @@ pub(super) async fn fetch_first_paths(
         return Ok(false);
     }
     let reverse = origin_identity_key(domain.chain_id, &domain.genesis, origin)?;
-    ensure!(
-        cache.lookup(session, tip, &reverse).await?.as_deref() == Some(id.as_str().as_bytes()),
-        "different enrollment mapping"
-    );
     let selector = ApplicationGrantSelectorV1::novonet_self_device(
         domain.chain_id,
         domain.genesis,
@@ -65,6 +68,17 @@ pub(super) async fn fetch_first_paths(
         device,
     );
     let access = ApplicationGrantAccessV1::new(selector)?;
+    if batch {
+        let mut paths = vec![(state_key_hash(&reverse)?, false)];
+        for entry in access.declarations() {
+            paths.push((state_key_hash(&entry.key)?, entry.may_delete));
+        }
+        cache.prefetch_paths(session, tip, paths).await?;
+    }
+    ensure!(
+        cache.lookup(session, tip, &reverse).await?.as_deref() == Some(id.as_str().as_bytes()),
+        "different enrollment mapping"
+    );
     // ApplicationGrantAccessV1 includes the owner identity declarations.
     for entry in access.declarations() {
         cache

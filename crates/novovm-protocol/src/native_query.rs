@@ -20,6 +20,7 @@ const MAGIC_IDENTITY_V7: &[u8; 8] = b"NVQUERY7";
 const MAGIC_APPLICATION_V8: &[u8; 8] = b"NVQUERY8";
 const MAGIC_PROPOSAL_V9: &[u8; 8] = b"NVQUERY9";
 const MAGIC_ARCHIVE_V10: &[u8; 8] = b"NVQARC10";
+const MAGIC_PATHS: &[u8; 8] = b"NVQPATH1";
 const MAGIC_STATE_V11: &[u8; 8] = b"NVQSTA11";
 const MAGIC_REGISTRATION_V12: &[u8; 8] = b"NVQREG12";
 const MAGIC_APPLICATION_COMMAND_V13: &[u8; 8] = b"NVQCMD13";
@@ -257,6 +258,12 @@ pub enum Query {
     /// Compact form for authorized readers with the original signed NUAP inputs.
     /// Append only; existing archive request tags and payloads stay unchanged.
     FinalizedApplicationReference(ArchiveSelector),
+    /// Certified public Patricia paths, canonical key digests and sibling flags.
+    StatePaths {
+        height: u64,
+        root: Hash,
+        keys: ReceiptBatch<(Hash, bool)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,6 +722,7 @@ pub enum Answer {
     UcaProofWork(UcaProofStatus),
     FinalizedBody(ArchiveChunk),
     FinalizedApplicationReference(ArchiveChunk),
+    StatePaths(ReceiptBatch<StateNodePayload>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UcaOriginMaterialV1 {
@@ -814,7 +822,7 @@ fn is_archive(query: &Query) -> bool {
 }
 fn reply_limit(query: &Query) -> usize {
     match query {
-        Query::Receipts { .. } | Query::UcaProofWork(_) => MAX_BYTES,
+        Query::Receipts { .. } | Query::StatePaths { .. } | Query::UcaProofWork(_) => MAX_BYTES,
         query if is_archive(query) => MAX_BYTES,
         Query::ConsensusProposal { .. } | Query::ConsensusProposalProgress { .. } => {
             MAX_PROPOSAL_REPLY_BYTES
@@ -878,6 +886,11 @@ fn valid_request(request: &Request) -> bool {
     }
     if let Query::UcaProofWork(work) = &request.query {
         return work.is_valid();
+    }
+    if let Query::StatePaths { height, root, keys } = &request.query {
+        return *height > 0
+            && *root != [0; 32]
+            && keys.as_slice().windows(2).all(|w| w[0].0 < w[1].0);
     }
     if let Query::StateNode(selector) = &request.query {
         return selector.is_valid();
@@ -1043,6 +1056,9 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
             chunk.matches_object(selector)
         }
         (Query::UcaProofWork(request), Answer::UcaProofWork(status)) => status.matches(request),
+        (Query::StatePaths { .. }, Answer::StatePaths(nodes)) => {
+            nodes.iter().all(StateNodePayload::is_valid)
+        }
         (Query::StateNode(_), Answer::StateNode(node)) => node.is_valid(),
         _ => false,
     }
@@ -1072,16 +1088,19 @@ pub fn encode(frame: Frame) -> Result<Vec<u8>, &'static str> {
     }
     let response = matches!(frame, Frame::Response(_));
     let batch = is_batch(&frame);
+    let paths = matches!(request(&frame).query, Query::StatePaths { .. });
     let state = matches!(request(&frame).query, Query::StateNode(_));
     let limit = if response {
         reply_limit(&request(&frame).query)
-    } else if batch || state || matches!(request(&frame).query, Query::UcaProofWork(_)) {
+    } else if batch || state || paths || matches!(request(&frame).query, Query::UcaProofWork(_)) {
         MAX_BYTES
     } else {
         MAX_V1_BYTES
     };
     let mut bytes = if response {
         MAGIC_RESPONSE_V6
+    } else if paths {
+        MAGIC_PATHS
     } else if matches!(request(&frame).query, Query::UcaProofWork(_)) {
         MAGIC_UCA_WORK_V16
     } else if is_origin(&frame) {
@@ -1132,6 +1151,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
     let application = bytes.starts_with(MAGIC_APPLICATION_V8);
     let proposal = bytes.starts_with(MAGIC_PROPOSAL_V9);
     let archive = bytes.starts_with(MAGIC_ARCHIVE_V10);
+    let paths = bytes.starts_with(MAGIC_PATHS);
     let state = bytes.starts_with(MAGIC_STATE_V11);
     let registration = bytes.starts_with(MAGIC_REGISTRATION_V12);
     let application_command = bytes.starts_with(MAGIC_APPLICATION_COMMAND_V13);
@@ -1148,6 +1168,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || proposal
         || archive
         || state
+        || paths
         || registration
         || number
         || origin
@@ -1159,7 +1180,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         return Err("native query header/size");
     };
     if bytes.len()
-        > if batch || state || work {
+        > if batch || state || work || paths {
             MAX_BYTES
         } else {
             MAX_V1_BYTES
@@ -1184,6 +1205,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || is_application_command(&frame) != application_command
         || is_proposal(&request(&frame).query) != proposal
         || is_archive(&request(&frame).query) != archive
+        || matches!(request(&frame).query, Query::StatePaths { .. }) != paths
         || matches!(request(&frame).query, Query::StateNode(_)) != state
     {
         return Err("native query trailing bytes/binding");

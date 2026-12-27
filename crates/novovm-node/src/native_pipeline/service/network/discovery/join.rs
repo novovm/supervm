@@ -993,7 +993,7 @@ async fn discover_command_routes(
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(base, &profile);
-    *report = match collect(owner, identity, &profile, seeds).await {
+    *report = match collect_routes(owner, identity, &profile, seeds, true).await {
         Ok(report) => report,
         Err(_) if local.is_some() => DiscoveryReport::default(),
         Err(error) => return Err(error),
@@ -1255,7 +1255,7 @@ fn run_installed_uca_carrier_command(
                         && IrohServiceEndpointV1::from_record(record).is_ok()
                 });
                 if !reusable {
-                    match collect(&owner, identity.clone(), &profile, seeds).await {
+                    match collect_routes(&owner, identity.clone(), &profile, seeds, true).await {
                         Ok(next) => {
                             report.conflicting_locator_keys.extend(next.conflicting_locator_keys);
                             for key in report.conflicting_locator_keys.keys() {
@@ -1390,8 +1390,23 @@ async fn collect(
     profile: &Profile,
     seeds: SeedInputs,
 ) -> Result<DiscoveryReport> {
+    collect_routes(owner, identity, profile, seeds, false).await
+}
+
+async fn collect_routes(
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+    profile: &Profile,
+    seeds: SeedInputs,
+    validator_only: bool,
+) -> Result<DiscoveryReport> {
     let candidates = prepare_seed_candidates(profile, &identity, seeds)?;
-    let lookups = InstalledLookups::new(profile);
+    let mut lookups = InstalledLookups::new(profile);
+    // Command admission accepts validator pins only. Still collect BOTH
+    // signed sources for conflict handling and pre-submit status checks.
+    if validator_only {
+        lookups.approved_relays.clear();
+    }
     let source_budget = INSTALLED_SOURCE_BUDGET * 2;
     owner
         .with_operation(

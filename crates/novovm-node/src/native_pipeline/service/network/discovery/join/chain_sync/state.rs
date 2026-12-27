@@ -11,6 +11,10 @@ const MAX_NEW_NODES_PER_ATTEMPT: usize = 4096;
 pub(super) struct StateCache {
     root: PathBuf,
     downloaded: usize,
+    pub(super) paths_attempted: bool,
+    pub(super) path_batches: usize,
+    pub(super) path_busy: usize,
+    pub(super) single_reads: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -26,6 +30,10 @@ impl StateCache {
         Ok(Self {
             root,
             downloaded: 0,
+            paths_attempted: false,
+            path_batches: 0,
+            path_busy: 0,
+            single_reads: 0,
         })
     }
 
@@ -46,6 +54,52 @@ impl StateCache {
         }
         state_node_children(hash, bytes)?;
         store_checkpoint(&self.path(hash), bytes)
+    }
+
+    /// One authenticated request per key set. Validate the whole prefix
+    /// against the certified root before publishing any immutable node.
+    pub(super) async fn prefetch_paths(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        tip: ParentPoint,
+        keys: Vec<(NodeHash, bool)>,
+    ) -> Result<()> {
+        use crate::native_pipeline::state::tree::PathFrontier;
+        let mut wanted = std::collections::BTreeMap::new();
+        for (key, sibling) in keys {
+            *wanted.entry(key).or_insert(false) |= sibling;
+        }
+        let keys: Vec<_> = wanted.into_iter().collect();
+        let mut frontier = PathFrontier::new(tip.state_root, &keys);
+        let query = Query::StatePaths {
+            height: tip.height,
+            root: tip.state_root,
+            keys: keys.try_into().map_err(anyhow::Error::msg)?,
+        };
+        let deadline = query_deadline();
+        let nodes = loop {
+            match session.query_until(query.clone(), deadline).await? {
+                Answer::StatePaths(nodes) => break nodes,
+                Answer::Error(QueryError::Busy) => {
+                    self.path_busy += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Answer::Error(QueryError::Unavailable) => return Ok(()),
+                _ => anyhow::bail!("unexpected state path answer"),
+            }
+        };
+        let checked = nodes
+            .iter()
+            .map(|node| frontier.accept(&node.0))
+            .collect::<Result<Vec<_>>>()?;
+        self.path_batches += 1;
+        for (hash, bytes) in checked.into_iter().zip(nodes.into_vec()) {
+            if self.read_node(&hash)?.is_none() {
+                self.store_executed_node(&hash, &bytes.0)?;
+                self.downloaded += 1;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn lookup(
@@ -103,6 +157,7 @@ impl StateCache {
         if let Some(bytes) = self.read_node(&hash)? {
             return Ok(bytes);
         }
+        self.single_reads += 1;
         let StateNodePayload(bytes) = fetch_node(
             session,
             StateNodeSelector {

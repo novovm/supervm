@@ -461,6 +461,7 @@ fn answer_view(answer: Answer, proof_positions: bool) -> Value {
             "total_bytes": chunk.total_bytes,
             "chunk_bytes": chunk.data.len(),
         }}),
+        Answer::StatePaths(nodes) => json!({"StatePaths":{"nodes":nodes.len()}}),
         Answer::StateNode(node) => json!({"StateNode": {"bytes": node.0.len()}}),
         Answer::Receipt {
             state,

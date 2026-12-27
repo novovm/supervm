@@ -102,4 +102,35 @@ mod tests {
         selector.ancestry.push(0);
         assert!(encode(Frame::Request(request(selector))).is_err());
     }
+
+    #[test]
+    fn state_paths_bind_root_and_preserve_legacy_discriminator() {
+        let request = |root, keys: Vec<_>| Request {
+            session: [5; 32],
+            sequence: 1,
+            query: Query::StatePaths {
+                height: 12,
+                root,
+                keys: keys.try_into().unwrap(),
+            },
+        };
+        let keys = vec![([1; 32], false), ([2; 32], true)];
+        let req = request([7; 32], keys.clone());
+        let mut wire = encode(Frame::Request(req.clone())).unwrap();
+        assert_eq!(decode(&wire).unwrap(), Frame::Request(req.clone()));
+        wire[..8].copy_from_slice(b"NVQSTA11");
+        assert!(decode(&wire).is_err());
+        assert!(encode(Frame::Request(request([7; 32], vec![keys[0], keys[0]]))).is_err());
+        let response = Response {
+            request: req.clone(),
+            answer: Answer::StatePaths(
+                vec![StateNodePayload(vec![1; 99]); 100].try_into().unwrap(),
+            ),
+        };
+        let bytes = encode(Frame::Response(response.clone())).unwrap();
+        assert_eq!(decode_response(&bytes, &req).unwrap(), Some(response));
+        assert!(decode_response(&bytes, &request([8; 32], keys))
+            .unwrap()
+            .is_none());
+    }
 }

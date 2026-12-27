@@ -278,6 +278,7 @@ pub(super) fn bootstrap_read(query: &Query) -> bool {
         | Query::ReceiptProof(_)
         | Query::FinalizedHeader(_)
         | Query::FinalizedBody(_)
+        | Query::StatePaths { .. }
         | Query::StateNode(_)
         | Query::UcaOrigin { .. }
         | Query::UcaNumber { .. }

@@ -569,6 +569,7 @@ impl Follower {
         let mut observed_path = None;
         let mut route_checked = false;
         loop {
+            let started = Instant::now();
             let (progress, caught_up) = match self.sync(session, &route).await {
                 Ok(progress) => progress,
                 Err(error) => {
@@ -672,7 +673,13 @@ impl Follower {
                     next_probe = Instant::now() + RECOVER_NATIVE;
                 }
             }
-            tokio::time::sleep(POLL).await;
+            // Successful status round time counts toward the poll period.
+            let delay = if matches!(self.enrollment, Some(Enrollment::First(..))) && caught_up {
+                POLL.saturating_sub(started.elapsed())
+            } else {
+                POLL
+            };
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -795,6 +802,9 @@ impl Follower {
                     self.emit(
                         serde_json::json!({"event":"first_enrollment_header","height":tip.height}),
                     )?;
+                    // Try the new read once. An older peer can close a stream on
+                    // an unknown request. A replacement session keeps legacy reads.
+                    let batch = !std::mem::replace(&mut self.cache.paths_attempted, true);
                     let found = uca_registration_evidence::fetch_first_paths(
                         &mut self.cache,
                         session,
@@ -802,8 +812,12 @@ impl Follower {
                         &self.domain,
                         identity,
                         device,
+                        batch,
                     )
                     .await?;
+                    self.emit(serde_json::json!({"event":"first_enrollment_reads",
+                        "height":tip.height,"batches":self.cache.path_batches,
+                        "batch_busy":self.cache.path_busy,"single_nodes":self.cache.single_reads}))?;
                     if found {
                         "first_enrollment_paths"
                     } else {

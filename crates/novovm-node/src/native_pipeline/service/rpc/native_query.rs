@@ -132,7 +132,7 @@ impl RpcLifecycle {
         );
         self.uca_queries.poll(&self.node.pipeline, now);
         self.archive_queries.poll(&self.node, now);
-        self.state_node_queries.poll(now);
+        self.state_node_queries.poll(&self.node, now);
         let Some((peer, request)) = self.node.controller.take_client_query(now) else {
             return Ok(());
         };
@@ -168,6 +168,7 @@ impl RpcLifecycle {
             | Query::FinalizedApplicationReference(_)
             | Query::UcaOriginMaterial { .. }
             | Query::UcaOriginMaterialAuto { .. }
+            | Query::StatePaths { .. }
             | Query::StateNode(_) => self.answer_authenticated_query(query, peer_id, now),
             Query::Receipt { .. } => {
                 // Expose the location of a durable receipt, never the admission or mempool state.
@@ -432,6 +433,7 @@ impl RpcLifecycle {
                     self.archive_queries
                         .answer(&self.node, *selector, ProofKind::FinalizedBody)
                 }
+                Query::StatePaths { .. } => self.state_node_queries.paths(&self.node, query, now),
                 Query::StateNode(selector) => {
                     self.state_node_queries.answer(&self.node, selector, now)
                 }
