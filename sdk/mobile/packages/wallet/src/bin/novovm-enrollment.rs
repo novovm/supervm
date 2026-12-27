@@ -335,7 +335,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 "path_depth":holding.path_depth,
                 "fits_uca32_input":holding.fits_uca32_input()
             });
-            if combined_inventory {
+            if combined_inventory || cfg!(all(windows, feature = "windows-b2")) {
                 let head = &holding.authority;
                 let AccountId::Bytes32(payer) = &head.account else {
                     anyhow::bail!("invalid account width")
@@ -348,6 +348,15 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 )?;
                 inventory["controller_length_depth"] = control.length.len().into();
                 inventory["controller_page_depth"] = control.page.len().into();
+                #[cfg(all(windows, feature = "windows-b2"))]
+                {
+                    // Geometry at this exact certified parent, never a spending permit.
+                    let depth = usize::from(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH);
+                    inventory["fits_b2_path8_geometry"] = (holding.fits_b2_path8_input()
+                        && control.length.len() <= depth
+                        && control.page.len() <= depth)
+                        .into();
+                }
             }
             Ok(inventory)
         }
