@@ -1058,6 +1058,7 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
         (Query::UcaProofWork(request), Answer::UcaProofWork(status)) => status.matches(request),
         (Query::StatePaths { .. }, Answer::StatePaths(nodes)) => {
             nodes.iter().all(StateNodePayload::is_valid)
+                && nodes.iter().map(|node| node.0.len()).sum::<usize>() <= ARCHIVE_CHUNK_BYTES
         }
         (Query::StateNode(_), Answer::StateNode(node)) => node.is_valid(),
         _ => false,

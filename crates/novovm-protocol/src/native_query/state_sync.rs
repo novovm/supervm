@@ -127,6 +127,13 @@ mod tests {
                 vec![StateNodePayload(vec![1; 99]); 100].try_into().unwrap(),
             ),
         };
+        let mut too_large = response.clone();
+        too_large.answer = Answer::StatePaths(
+            vec![StateNodePayload(vec![1; MAX_STATE_NODE_BYTES]); 100]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(encode(Frame::Response(too_large)).is_err());
         let bytes = encode(Frame::Response(response.clone())).unwrap();
         assert_eq!(decode_response(&bytes, &req).unwrap(), Some(response));
         assert!(decode_response(&bytes, &request([8; 32], keys))

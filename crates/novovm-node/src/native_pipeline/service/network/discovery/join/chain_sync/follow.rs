@@ -804,7 +804,8 @@ impl Follower {
                     )?;
                     // Try the new read once. An older peer can close a stream on
                     // an unknown request. A replacement session keeps legacy reads.
-                    let batch = !std::mem::replace(&mut self.cache.paths_attempted, true);
+                    let batch = self.cache.last_paths_peer.as_ref() != Some(&route.peer);
+                    self.cache.last_paths_peer = Some(route.peer.clone());
                     let found = uca_registration_evidence::fetch_first_paths(
                         &mut self.cache,
                         session,

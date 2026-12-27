@@ -8,7 +8,7 @@ use novovm_protocol::native_query::{StateNodePayload, StateNodeSelector};
 /// A bounded read of immutable nodes through the original state I/O owner.
 #[derive(Default)]
 pub(in super::super) struct StateNodeQueries {
-    batch: Option<PathRead>,
+    batches: Vec<PathRead>,
     snapshot: Option<(u64, Hash, Instant)>,
     reading: Option<(Hash, IoTicket<NodeReadReply>)>,
     completed: Option<(Hash, Option<StateNodePayload>, Instant)>,
@@ -16,13 +16,9 @@ pub(in super::super) struct StateNodeQueries {
 
 impl StateNodeQueries {
     pub(super) fn poll(&mut self, node: &ResidentNode, now: Instant) {
-        if let Some(batch) = &mut self.batch {
-            if now >= batch.until {
-                self.batch = None;
-            } else if batch.ready.is_none() && batch.advance(node, now).is_err() {
-                self.batch = None;
-            }
-        }
+        self.batches.retain_mut(|batch| {
+            now < batch.until && (batch.ready.is_some() || batch.advance(node, now).is_ok())
+        });
         if self.completed.as_ref().is_some_and(|entry| entry.2 <= now) {
             self.completed = None;
         }
@@ -149,19 +145,37 @@ impl StateNodeQueries {
         if current && !pinned {
             self.snapshot = Some((*height, *root, now + Duration::from_secs(30)));
         }
-        if let Some(batch) = &mut self.batch {
-            // A second request cannot displace a completed read before collection.
-            if batch.query == *query {
-                if let Some(answer) = batch.ready.take() {
-                    self.batch = None;
-                    return answer;
-                }
-            }
+        self.request_paths(
+            query,
+            *root,
+            keys.as_slice(),
+            crate::native_pipeline::consensus::native::QUERY_SLOTS,
+            now,
+        )
+    }
+    fn request_paths(
+        &mut self,
+        query: &Query,
+        root: Hash,
+        keys: &[(Hash, bool)],
+        capacity: usize,
+        now: Instant,
+    ) -> Answer {
+        // One immutable result can satisfy distinct authenticated requests.
+        // Each response is independently bound to its requesting session.
+        self.batches.retain(|b| now < b.until);
+        if let Some(batch) = self.batches.iter().find(|b| b.query == *query) {
+            return batch
+                .ready
+                .clone()
+                .unwrap_or(Answer::Error(QueryError::Busy));
+        }
+        if self.batches.len() >= capacity {
             return Answer::Error(QueryError::Busy);
         }
-        self.batch = Some(PathRead {
+        self.batches.push(PathRead {
             query: query.clone(),
-            frontier: PathFrontier::new(*root, keys.as_slice()),
+            frontier: PathFrontier::new(root, keys),
             reading: None,
             nodes: Vec::new(),
             bytes: 0,
@@ -169,5 +183,45 @@ impl StateNodeQueries {
             until: now + Duration::from_secs(3),
         });
         Answer::Error(QueryError::Busy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn state_paths_two_readers_do_not_consume_each_others_result() {
+        let now = Instant::now();
+        let mut owner = StateNodeQueries::default();
+        let request = |n| Query::StatePaths {
+            height: 12,
+            root: [1; 32],
+            keys: vec![([n; 32], false)].try_into().unwrap(),
+        };
+        let read = |owner: &mut StateNodeQueries, n, now| {
+            owner.request_paths(&request(n), [1; 32], &[([n; 32], false)], 2, now)
+        };
+        for n in [1, 2, 3] {
+            assert_eq!(read(&mut owner, n, now), Answer::Error(QueryError::Busy));
+        }
+        assert_eq!(owner.batches.len(), 2);
+        for (i, entry) in owner.batches.iter_mut().enumerate() {
+            entry.ready = Some(Answer::StatePaths(
+                vec![StateNodePayload(vec![i as u8; 99])]
+                    .try_into()
+                    .unwrap(),
+            ));
+        }
+        for n in [2, 1, 2, 1] {
+            let Answer::StatePaths(nodes) = read(&mut owner, n, now) else {
+                panic!("reply displaced")
+            };
+            assert_eq!(nodes.as_slice()[0].0, vec![n - 1; 99]);
+        }
+        assert_eq!(
+            read(&mut owner, 3, now + Duration::from_secs(3)),
+            Answer::Error(QueryError::Busy)
+        );
+        assert_eq!(owner.batches.len(), 1);
     }
 }

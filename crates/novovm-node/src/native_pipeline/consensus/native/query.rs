@@ -16,7 +16,7 @@ pub(super) struct QueryDelivery {
     trace: Option<QueryTrace>,
 }
 
-const QUERY_SLOTS: usize = 8;
+pub(crate) const QUERY_SLOTS: usize = 8;
 const QUERY_TTL: Duration = Duration::from_secs(5);
 pub(crate) const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 

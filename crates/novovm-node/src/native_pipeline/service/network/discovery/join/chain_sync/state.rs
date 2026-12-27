@@ -11,7 +11,7 @@ const MAX_NEW_NODES_PER_ATTEMPT: usize = 4096;
 pub(super) struct StateCache {
     root: PathBuf,
     downloaded: usize,
-    pub(super) paths_attempted: bool,
+    pub(super) last_paths_peer: Option<String>,
     pub(super) path_batches: usize,
     pub(super) path_busy: usize,
     pub(super) single_reads: usize,
@@ -30,7 +30,7 @@ impl StateCache {
         Ok(Self {
             root,
             downloaded: 0,
-            paths_attempted: false,
+            last_paths_peer: None,
             path_batches: 0,
             path_busy: 0,
             single_reads: 0,
@@ -77,10 +77,14 @@ impl StateCache {
             keys: keys.try_into().map_err(anyhow::Error::msg)?,
         };
         let deadline = query_deadline();
+        // Old endpoints silently drop the new tag. Bound only the first
+        // capability probe by the carrier answer budget, never the full read.
+        let mut until = deadline.min(Instant::now() + Duration::from_secs(2));
         let nodes = loop {
-            match session.query_until(query.clone(), deadline).await? {
+            match session.query_until(query.clone(), until).await? {
                 Answer::StatePaths(nodes) => break nodes,
                 Answer::Error(QueryError::Busy) => {
+                    until = deadline;
                     self.path_busy += 1;
                     tokio::time::sleep(Duration::from_millis(10)).await
                 }
