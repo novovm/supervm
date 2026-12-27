@@ -293,6 +293,9 @@ impl Follower {
         let mut backoff = Duration::from_secs(1);
         let mut native_round = NativeRound::default();
         let mut native = self.probe_native(&native_round, false).await;
+        // Only for the initial certified read. Fixed locators were authenticated
+        // on open; never promote a stale referral or use this for command writes.
+        let mut first_read = matches!(self.enrollment, Some(Enrollment::First(..)));
         loop {
             if let Some((mut session, route)) = native.take() {
                 let failed_peer = route.peer.clone();
@@ -309,14 +312,24 @@ impl Follower {
                 owner = bind_carrier(carrier).await.ok();
             }
             if let Some(active) = &owner {
-                let seeds = read_seeds(&self.base, &self.profile);
-                if let Ok(report) =
-                    collect(active, self.identity.clone(), &self.profile, seeds).await
-                {
-                    self.observe_locators(report)?;
-                    if let Some(discovered_native) = self.probe_native(&native_round, false).await {
-                        native = Some(discovered_native);
-                        continue;
+                let retained = std::mem::take(&mut first_read) && {
+                    let now = wall_ms()?;
+                    self.locators
+                        .fixed(&self.profile)
+                        .any(|r| r.expires_at_ms > now && ReadRoute::new(r, &self.profile).is_ok())
+                };
+                if !retained {
+                    let seeds = read_seeds(&self.base, &self.profile);
+                    if let Ok(report) =
+                        collect(active, self.identity.clone(), &self.profile, seeds).await
+                    {
+                        self.observe_locators(report)?;
+                        if let Some(discovered_native) =
+                            self.probe_native(&native_round, false).await
+                        {
+                            native = Some(discovered_native);
+                            continue;
+                        }
                     }
                 }
                 if self
@@ -343,6 +356,11 @@ impl Follower {
                         backoff = Duration::from_secs(1);
                         continue;
                     }
+                }
+                // The signed endpoint can have changed in the meantime.
+                // Resume ordinary discovery immediately after its single try.
+                if retained {
+                    continue;
                 }
                 // Invalidate stale pooled routes and nudge the retained owner
                 // to inspect the actual local interfaces after a failed dial.
