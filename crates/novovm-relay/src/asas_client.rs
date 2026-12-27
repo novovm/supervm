@@ -1046,7 +1046,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let mut connector = None;
     let endpoint = {
         let bind = async {
-            let settings = config.fallback_config(discovery)?;
+            // A first contact has no paired invitation. Keep the installed
+            // directory's direct routes alongside its approved relay. The
+            // service fallback below still binds its own relay-only carrier.
+            let direct_directory = paired.is_none()
+                && !config.carrier_relay_only
+                && !(cfg!(windows)
+                    && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
+                        == Some(std::ffi::OsStr::new("1")))
+                && discovery.seeds.iter().any(|s| !s.contact.direct.is_empty());
+            let settings = if direct_directory {
+                discovery.carrier_config()?
+            } else {
+                config.fallback_config(discovery)?
+            };
             #[cfg(windows)]
             let settings = {
                 let mut settings = settings;
