@@ -781,6 +781,24 @@ impl NativeLocatorDiscoveryV1 {
         Ok((stream, channel, instance))
     }
 
+    // Number resolution and pinned service dialing use distinct signed domains.
+    // Reuse one lease and one signature per domain across all directory seeds.
+    fn service_pin_wire(
+        &self,
+        identity: &TransportIdentity,
+        record: &PeerSignedRelayRecordV1,
+    ) -> Result<Vec<u8>> {
+        let pinned = sign_relay_record_v1(
+            identity,
+            native_locator_id_v1(self.pins()),
+            record.endpoints.clone(),
+            record.issued_at_ms,
+            record.expires_at_ms,
+            record.sequence,
+        )?;
+        encode_node_locator_v1(&pinned, self.pins())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
@@ -790,7 +808,7 @@ impl NativeLocatorDiscoveryV1 {
         target: Option<(&[u8], Option<&std::sync::atomic::AtomicBool>)>,
         publication: Option<&PeerSignedRelayRecordV1>,
         observers: Option<&ListenerObservers>,
-        address: Option<ProofPositionV2>,
+        indexed: Option<(ProofPositionV2, &[u8])>,
         on_progress: Option<&(dyn Fn() + Sync)>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
         let seed_index = self
@@ -822,7 +840,7 @@ impl NativeLocatorDiscoveryV1 {
                     record.sequence
                 ),
             );
-            if let Some(address) = address {
+            if let Some((address, pinned)) = indexed {
                 let ttl = record.expires_at_ms.saturating_sub(now_ms()?).min(30_000);
                 ensure!(
                     ttl > 0,
@@ -835,6 +853,12 @@ impl NativeLocatorDiscoveryV1 {
                         ttl.try_into()?,
                         encode_uca_node_locator_v2(record, self.pins(), address)?,
                     )
+                    .await?;
+                // Only mirror a UCA publication after this same directory acknowledged it.
+                let remaining = record.expires_at_ms.saturating_sub(now_ms()?).min(ttl);
+                ensure!(remaining > 0, "service lease expired after UCA publication");
+                client
+                    .put_node_locator_v1(record.sequence, remaining.try_into()?, pinned.to_vec())
                     .await?;
             } else {
                 client
@@ -974,7 +998,7 @@ impl NativeLocatorDiscoveryV1 {
                 {
                     // A referral is only a hint. Verify this exact UCA and key at
                     // the local finalized head before admitting it as a source.
-                    let local_position = address;
+                    let local_position = indexed.map(|(position, _)| position);
                     let mut stage = "sample";
                     let sample = async {
                         let Some((address, key)) = client.sample_observation_provider_v1().await?
@@ -1425,6 +1449,10 @@ impl NativeLocatorDiscoveryV1 {
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
                 use futures_util::{stream::FuturesUnordered, StreamExt};
+                let pinned = address
+                    .map(|_| self.service_pin_wire(identity, &record))
+                    .transpose()?;
+                let indexed = address.zip(pinned.as_deref());
                 let published = NativeMailboxEndpointV7::from_record(&record)?.map(|v| v.address);
                 let ack = || {
                     if let Some(wake) = &wake {
@@ -1449,7 +1477,7 @@ impl NativeLocatorDiscoveryV1 {
                                     None,
                                     Some(record),
                                     observers.as_ref(),
-                                    address,
+                                    indexed,
                                     Some(ack),
                                 ),
                             )
@@ -2112,7 +2140,7 @@ mod tests {
                                 Ok(())
                             })
                         });
-                    for _ in 0..5 {
+                    for _ in 0..6 {
                         let mut stream: CarrierStreamV1<'_> =
                             scope.accept(peer.endpoint_key).await?.into();
                         ensure!(stream.read_frame().await? == NATIVE_DISCOVERY_ENTRY);
@@ -2294,7 +2322,7 @@ mod tests {
                                 None,
                                 Some(&record),
                                 Some(&pool),
-                                Some(position),
+                                Some((position, &publisher.service_pin_wire(&device, &record)?)),
                                 None,
                             )
                             .await?;
@@ -2311,6 +2339,16 @@ mod tests {
                             Ok(key == device.public_key())
                         })
                         .await?;
+                    let dial = discovery
+                        .lookup_service(scope, &device, device.public_key(), false)
+                        .await?;
+                    ensure!(dial.record_id == native_locator_id_v1(pins));
+                    ensure!(
+                        dial.endpoints == found.endpoints
+                            && dial.issued_at_ms == found.issued_at_ms
+                            && dial.expires_at_ms == found.expires_at_ms
+                            && dial.sequence == found.sequence
+                    );
                     ensure!(Some(found) == last);
                     Ok(())
                 })
