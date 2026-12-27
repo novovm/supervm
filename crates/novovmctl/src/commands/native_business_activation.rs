@@ -202,9 +202,18 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         | Command::AssemblePrivatePayment { profile, .. } => Some(profile),
         _ => None,
     };
+    // Review and recover the same immutable certificate, including its payment profile.
+    let existing: Option<BusinessActivationConfig> = match &args.command {
+        Command::ReviewExisting { certificate, .. } => {
+            Some(serde_json::from_slice(&bounded(certificate, 1024 * 1024)?).map_err(invalid)?)
+        }
+        _ => None,
+    };
     let private_profile = private_profile_args
-        .map(|profile| {
-            let parsed = profile.read()?;
+        .map(PrivatePaymentProfileArgs::read)
+        .transpose()?
+        .or_else(|| existing.as_ref()?.private_payment_profile.clone())
+        .map(|parsed| {
             let version = if parsed.delegated_b2 && parsed.input_path_depths == [8] {
                 B2_PATH8_VERSION
             } else {
@@ -306,13 +315,12 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         }
         Command::ReviewExisting {
             subject_sha256: expected,
-            certificate,
+            certificate: _,
             database_copy,
             validator_id,
         } => {
             check_subject(&expected, digest)?;
-            let bundle: BusinessActivationConfig =
-                serde_json::from_slice(&bounded(&certificate, 1024 * 1024)?).map_err(invalid)?;
+            let bundle = existing.ok_or_else(|| invalid("missing activation certificate"))?;
             if bundle.activation != *subject {
                 return Err(invalid(
                     "certificate does not match the reviewed activation subject",

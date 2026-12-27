@@ -96,7 +96,41 @@ fn k13_runtime_suite_is_not_negotiated() {
     assert_eq!(k13_capabilities(&caps), (five, five));
 }
 
+fn supports_path8(caps: &serde_json::Value) -> bool {
+    caps["compute_zk_nov_payment_b2_path8_v1"].as_bool() == Some(true)
+        && caps["compute_zk_nov_payment_b2_frame_v1"].as_bool() == Some(true)
+        && caps["compute_zk_nov_payment_verify_v1"].as_bool() == Some(true)
+        && caps["compute_zk_nov_payment_verify_v1_opcode"].as_u64() == Some(101)
+}
+
+#[test]
+fn path8_requires_the_full_verification_lane() {
+    let caps = serde_json::json!({
+        "compute_zk_nov_payment_b2_path8_v1": true,
+        "compute_zk_nov_payment_b2_frame_v1": true,
+        "compute_zk_nov_payment_verify_v1": true,
+        "compute_zk_nov_payment_verify_v1_opcode": 101
+    });
+    assert!(supports_path8(&caps));
+    for key in caps.as_object().unwrap().keys() {
+        let mut missing = caps.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(!supports_path8(&missing));
+    }
+    let mut wrong = caps;
+    wrong["compute_zk_nov_payment_verify_v1_opcode"] = 102.into();
+    assert!(!supports_path8(&wrong));
+}
+
 impl NovPaymentProofSession {
+    pub fn require_path8_runtime(facade: &AoemExecFacade) -> Result<()> {
+        anyhow::ensure!(
+            supports_path8(&facade.capabilities_json()?),
+            "V17 requires the AOEM B2 path8 verifier at opcode 101"
+        );
+        Ok(())
+    }
+
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
         let capabilities = facade.capabilities_json().unwrap_or_default();
         let (k13_available, k13_prover) = k13_capabilities(&capabilities);
@@ -107,9 +141,9 @@ impl NovPaymentProofSession {
                 == Some(true),
             k13_available,
             k13_prover,
-            b2_path8: capabilities["compute_zk_nov_payment_b2_path8_v1"].as_bool() == Some(true)
-                && capabilities["compute_zk_nov_payment_b2_frame_v1"].as_bool() == Some(true),
+            b2_path8: supports_path8(&capabilities),
             b2_prover: capabilities["compute_zk_nov_payment_prove_v1"].as_bool() == Some(true)
+                && capabilities["compute_zk_nov_payment_prove_v1_opcode"].as_u64() == Some(102)
                 && capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
                     == Some("aoem-nov-b2-uca32-path8-v1"),
             k13_runtime: std::sync::Arc::clone(&facade.dynlib),

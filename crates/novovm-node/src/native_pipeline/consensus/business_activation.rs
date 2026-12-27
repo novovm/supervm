@@ -302,6 +302,9 @@ pub fn review_private_payment_activation(
 ) -> Result<ReviewedBusinessActivation> {
     let payment = profile.payment_rules(&config.genesis.policy)?;
     let next = private_payment_business_rules(&payment, config.genesis.protocol_commitment);
+    if payment.uses_path8() {
+        novovm_exec::nov_payment_proof::NovPaymentProofSession::require_path8_runtime(runtime)?;
+    }
     review_activation_subject(config, runtime, preceding, header, next, Some(profile))
 }
 
@@ -706,6 +709,9 @@ impl BusinessSchedule {
             library,
             &library_sha256,
         )?;
+        if profile.payment_rules(&config.genesis.policy)?.uses_path8() {
+            novovm_exec::nov_payment_proof::NovPaymentProofSession::require_path8_runtime(&facade)?;
+        }
         schedule.b2 = Some(ResidentB2 {
             profile,
             facade: std::sync::Arc::new(facade),
