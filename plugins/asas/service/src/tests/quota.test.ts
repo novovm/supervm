@@ -16,13 +16,13 @@ import { OwnUsage, type TaskInput } from '../protocol';
 const node = (letter: string) => 'novovm-mldsa65:' + letter.repeat(64);
 const b = node('b'), c = node('c'), projectId = 'a'.repeat(64);
 const counts = { input: 20, output: 5, cacheRead: 30, cacheWrite: 10 };
-test('one service can allocate three distinct Acode devices independently', async t => {
-  const devices = [b, c, node('d')].map(nodeId => ({peerId: 'shared', nodeId}));
+test('one service can allocate four distinct Acode devices independently', async t => {
+  const devices = [b, c, node('d'), node('e')].map(nodeId => ({peerId: 'shared', nodeId}));
   const root = await mkdtemp(path.join(tmpdir(), 'asas-three-devices-'));
   t.after(() => rm(root, {recursive: true, force: true}));
   const window = {planTokens: 30};
   const policy = AcodeAllowance.parse({devices, windows: {session: window, week: window}});
-  assert.equal(AcodeAllowance.safeParse({devices: [...devices, {peerId:'shared', nodeId:node('e')}]}).success, false);
+  assert.equal(AcodeAllowance.safeParse({devices: [...devices, {peerId:'other', nodeId:node('e')}]}).success, false);
   assert.equal(AcodeAllowance.safeParse({devices: [devices[0], devices[0]]}).success, false);
   const meter = new QuotaStore(root, policy);
   await meter.load();
@@ -37,7 +37,7 @@ test('one service can allocate three distinct Acode devices independently', asyn
     await meter.observe(taskId, {input: i+1, output:0, cacheRead:0, cacheWrite:0}, true);
     await meter.finish(taskId);
   }
-  assert.deepEqual(devices.map(device => meter.share(device.peerId,device.nodeId)?.week.usedPercent), [10,20,30]);
+  assert.deepEqual(devices.map(device => meter.share(device.peerId,device.nodeId)?.week.usedPercent), [10,20,30,40]);
 });
 const owner = { peerId: 'shared', nodeId: b };
 test('Ultra divides both local weekly budgets into thirds and charges each authorized device independently', async t => {
@@ -264,7 +264,7 @@ test('Acode debits only its signed peer and node, counts cumulative receipts onc
   assert.equal(meter.share('acode',b)?.week.usedPercent, 5);
 });
 
-test('unknown plan capacity permits three authenticated workers, keeps usage separate and preserves slots across restart', async t => {
+test('an existing three-worker ledger admits more authorized workers and keeps usage across restarts', async t => {
   const root = await mkdtemp(path.join(tmpdir(),'asas-share-missing-'));
   t.after(() => rm(root,{recursive:true,force:true}));
   const meter = new QuotaStore(root);
@@ -284,8 +284,19 @@ test('unknown plan capacity permits three authenticated workers, keeps usage sep
   assert.equal(reopened.share('acode',b),undefined);
   await reopened.touch('acode',b);
   await reopened.admit('acode',b,randomUUID());
-  await assert.rejects(reopened.touch('acode',node('e')), /three Acode devices/);
-  await assert.rejects(reopened.admit('acode',node('e'),randomUUID()), /three Acode devices/);
+  const fourth = node('e'), task = randomUUID();
+  await reopened.touch('acode',fourth);
+  await reopened.admit('acode',fourth,task);
+  await reopened.observe(task,{input:4,output:0,cacheRead:0,cacheWrite:0},true);
+  await reopened.finish(task);
+  await reopened.close();
+  const again = new QuotaStore(root);
+  await again.load();
+  await Promise.all([fourth, node('f'), fourth].map(id => again.touch('acode',id)));
+  const ids = [b,c,node('d'),fourth,node('f')];
+  assert.deepEqual(ids.map(id => again.view('acode',id).usedTokens), [1,2,3,4,0]);
+  assert.deepEqual(JSON.parse(await readFile(path.join(root,'usage-v1.json'),'utf8')).workerNodes, ids);
+  await again.close();
 });
 
 test('ASAS assigns and pushes per-device plans without provider metadata, preserving quota history', {timeout:10000}, async t => {

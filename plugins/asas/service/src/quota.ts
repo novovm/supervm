@@ -17,7 +17,7 @@ const windows = z.object({ session: entitlement.optional(), week: entitlement })
 const ultraWeekly = { total: Math.floor(1_900_000_000 / 3), output: Math.floor(11_000_000 / 3) };
 export const AcodeAllowance = z.union([
   device.extend({ windows }),
-  z.object({ plan: tier.optional(), verifiedUltra: z.literal(true).optional(), devices: z.array(device).min(1).max(3).refine(rows =>
+  z.object({ plan: tier.optional(), verifiedUltra: z.literal(true).optional(), devices: z.array(device).min(1).refine(rows =>
     new Set(rows.map(row => row.nodeId)).size === rows.length, 'Duplicate Acode device'), windows }).strict(),
 ]).refine(policy => [policy, ...('devices' in policy ? policy.devices : [])].every(item =>
   !item.verifiedUltra || !item.plan || label[item.plan] === 'Ultra'), 'Only Ultra may be verifiedUltra');
@@ -35,7 +35,7 @@ export const PlanSnapshot = z.object({ source: z.literal('claude-sdk/get_usage')
 export type PlanSnapshot = z.infer<typeof PlanSnapshot>;
 const resetObservation = z.object({ observedAt: count, resetsAt: count }).strict();
 const State = z.object({ version: z.literal(1), cycles: z.array(Cycle), entries: z.array(Entry), plan: PlanSnapshot.nullable(),
-  workerNodes: z.array(NodeId).max(3).optional(),
+  workerNodes: z.array(NodeId).optional(),
   resets: z.object({session: resetObservation.optional(), week: resetObservation.optional()}).optional() }).strict();
 export const QuotaCommand = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('report') }).strict(),
@@ -74,12 +74,7 @@ export class QuotaStore {
   private bindWorker(state: z.infer<typeof State>, nodeId?: string) {
     if (!nodeId) return;
     const configured = this.allowance ? allowanceDevices(this.allowance).map(device => device.nodeId) : [];
-    const nodes = [...new Set([...configured, ...(state.workerNodes ?? [])])].slice(0, 3);
-    if (!nodes.includes(nodeId)) {
-      if (nodes.length >= 3) throw Error('403 ASAS already has three Acode devices');
-      nodes.push(nodeId);
-    }
-    state.workerNodes = nodes;
+    state.workerNodes = [...new Set([...configured, ...(state.workerNodes ?? []), nodeId])];
   }
   private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[], policy: ReturnType<QuotaStore['policy']>) {
     if (key === 'session' && policy?.verifiedUltra) return;
