@@ -16,6 +16,35 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
+// A cold carrier dial is outside the directory's RPC lifetime. Start the
+// second clock once, on the first stream, never on a page or a retry.
+#[derive(Default)]
+struct DirectoryBudget(std::sync::OnceLock<tokio::time::Instant>);
+
+impl DirectoryBudget {
+    fn connected(&self) {
+        let _ = self.0.set(tokio::time::Instant::now());
+    }
+
+    async fn run<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+        let slot = Duration::from_secs(8);
+        let dial_end = tokio::time::Instant::now() + slot;
+        tokio::pin!(work);
+        match tokio::time::timeout_at(dial_end, &mut work).await {
+            Ok(value) => Ok(value),
+            Err(err) => match self.0.get() {
+                Some(connected) if *connected <= dial_end => {
+                    tokio::time::timeout_at(*connected + slot, work).await
+                }
+                _ => Err(err),
+            },
+        }
+    }
+}
+
 // Diagnostics are a closed vocabulary. Do not print transport errors, remote
 // disconnect reasons, locator contents, transport keys or device identifiers.
 fn lookup_trace(seed: usize, event: &str, elapsed: Duration) {
@@ -627,8 +656,9 @@ impl NativeLocatorDiscoveryV1 {
         let [seed] = self.seeds.as_slice() else {
             anyhow::bail!("one pinned witness required")
         };
-        let (mut stream, channel, instance) =
-            self.open_directory(scope, identity, seed, None).await?;
+        let (mut stream, channel, instance) = self
+            .open_directory(scope, identity, seed, None, None)
+            .await?;
         let mut client =
             DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
         let hint = seed
@@ -679,6 +709,7 @@ impl NativeLocatorDiscoveryV1 {
         identity: &TransportIdentity,
         seed: &NativeLocatorSeedV1,
         sequence: Option<u64>,
+        budget: Option<&DirectoryBudget>,
     ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1, [u8; 32])> {
         let index = self
             .seeds
@@ -750,6 +781,12 @@ impl NativeLocatorDiscoveryV1 {
                 failure(dial.lock().map(|step| *step).unwrap_or("dial"), error);
             })?
             .into();
+        if let Some(budget) = budget {
+            budget.connected();
+            if sequence.is_none() {
+                lookup_trace(index, "uca-stream", started.elapsed());
+            }
+        }
         phase("connected");
         stream
             .write_frame(NATIVE_DISCOVERY_ENTRY)
@@ -810,6 +847,7 @@ impl NativeLocatorDiscoveryV1 {
         observers: Option<&ListenerObservers>,
         indexed: Option<(ProofPositionV2, &[u8])>,
         on_progress: Option<&(dyn Fn() + Sync)>,
+        budget: Option<&DirectoryBudget>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
         let seed_index = self
             .seeds
@@ -823,6 +861,7 @@ impl NativeLocatorDiscoveryV1 {
                 identity,
                 seed,
                 publication.map(|record| record.sequence),
+                budget,
             )
             .await
             .inspect_err(|_| {
@@ -1198,6 +1237,7 @@ impl NativeLocatorDiscoveryV1 {
                         None,
                         None,
                         None,
+                        None,
                     ),
                 )
             })
@@ -1264,6 +1304,7 @@ impl NativeLocatorDiscoveryV1 {
                             None,
                             None,
                             Some(&mark),
+                            None,
                         )
                         .await
                     };
@@ -1315,48 +1356,71 @@ impl NativeLocatorDiscoveryV1 {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         self.validate()?;
         uca_locator_slot(address)?;
-        let readers = self.seeds.iter().map(|seed| async {
-            let mut after = [0; 32];
-            loop {
-                let (mut stream, channel, instance) =
-                    self.open_directory(scope, identity, seed, None).await?;
-                let mut client = DiscoveryClient::from_authenticated_node_locators_v1(
-                    &mut stream,
-                    channel,
-                    instance,
-                )?;
-                while client.can_read_uca_locator_v2() {
-                    let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
-                        finish_verified_locator_lookup(client.close()).await?;
-                        return Ok::<_, anyhow::Error>(None);
-                    };
-                    after = node_owner_id_v1(&key)?;
-                    let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
-                        continue;
-                    };
-                    if let Ok(record) = decode_uca_node_locator_v2(
-                        &wire.ciphertext,
-                        &key,
-                        self.pins(),
-                        address,
-                        now_ms()?,
-                        identity,
-                    ) {
-                        if record.sequence == wire.revision
-                            && self.validate_service_routes(&record).is_ok()
-                            && authorized(&record.relay_public_key)?
-                        {
-                            finish_verified_locator_lookup(client.close()).await?;
-                            return Ok(Some(record));
+        let authorized = &authorized;
+        let readers = self
+            .seeds
+            .iter()
+            .enumerate()
+            .map(|(index, seed)| async move {
+                let started = tokio::time::Instant::now();
+                let trace = |event| lookup_trace(index + 1, event, started.elapsed());
+                let budget = DirectoryBudget::default();
+                let read = async {
+                    let mut after = [0; 32];
+                    loop {
+                        let (mut stream, channel, instance) = self
+                            .open_directory(scope, identity, seed, None, Some(&budget))
+                            .await?;
+                        trace("uca-opened");
+                        let mut client = DiscoveryClient::from_authenticated_node_locators_v1(
+                            &mut stream,
+                            channel,
+                            instance,
+                        )?;
+                        while client.can_read_uca_locator_v2() {
+                            let Some(key) = client.next_uca_locator_key_v2(address, after).await?
+                            else {
+                                trace("uca-no-more-keys");
+                                finish_verified_locator_lookup(client.close()).await?;
+                                return Ok::<_, anyhow::Error>(None);
+                            };
+                            after = node_owner_id_v1(&key)?;
+                            trace("uca-key");
+                            let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
+                                trace("uca-missing");
+                                continue;
+                            };
+                            trace("uca-record");
+                            if let Ok(record) = decode_uca_node_locator_v2(
+                                &wire.ciphertext,
+                                &key,
+                                self.pins(),
+                                address,
+                                now_ms()?,
+                                identity,
+                            )
+                            .inspect_err(|err| trace(locator_failure(err)))
+                            {
+                                if record.sequence != wire.revision {
+                                    trace("uca-revision");
+                                } else if self.validate_service_routes(&record).is_err() {
+                                    trace("uca-route");
+                                } else {
+                                    trace("uca-signed");
+                                    if !authorized(&record.relay_public_key)? {
+                                        continue;
+                                    }
+                                    finish_verified_locator_lookup(client.close()).await?;
+                                    return Ok(Some(record));
+                                }
+                            }
                         }
+                        finish_verified_locator_lookup(client.close()).await?;
                     }
-                }
-                finish_verified_locator_lookup(client.close()).await?;
-            }
-        });
-        let mut readers = readers
-            .map(|read| tokio::time::timeout(Duration::from_secs(8), read))
-            .collect::<FuturesUnordered<_>>();
+                };
+                budget.run(read).await.inspect_err(|_| trace("uca-timeout"))
+            });
+        let mut readers = readers.collect::<FuturesUnordered<_>>();
         while let Some(outcome) = readers.next().await {
             if let Ok(Ok(Some(record))) = outcome {
                 if record.expires_at_ms > now_ms()? {
@@ -1468,9 +1532,9 @@ impl NativeLocatorDiscoveryV1 {
                         let record = &record;
                         let observers = &observers;
                         async move {
-                            let outcome = match tokio::time::timeout(
-                                Duration::from_secs(8),
-                                self.exchange(
+                            let budget = DirectoryBudget::default();
+                            let outcome = match budget
+                                .run(self.exchange(
                                     scope,
                                     identity,
                                     seed,
@@ -1479,9 +1543,9 @@ impl NativeLocatorDiscoveryV1 {
                                     observers.as_ref(),
                                     indexed,
                                     Some(ack),
-                                ),
-                            )
-                            .await
+                                    Some(&budget),
+                                ))
+                                .await
                             {
                                 Ok(Ok(_)) => "acknowledged",
                                 Ok(Err(ref error)) => {
@@ -2323,6 +2387,7 @@ mod tests {
                                 Some(&record),
                                 Some(&pool),
                                 Some((position, &publisher.service_pin_wire(&device, &record)?)),
+                                None,
                                 None,
                             )
                             .await?;

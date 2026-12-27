@@ -145,7 +145,11 @@ impl PublishedGrants for SharedAuthority {
                     owner.failed = true;
                     owner.input.write_all(&request).await?;
                     owner.input.flush().await?;
-                    let reply = owner.read(Duration::from_secs(1)).await?;
+                    // The authority announces readiness before warming its last proof.
+                    // The owner's first lookup runs before accepting observers. Give
+                    // it the existing numbered-login budget, without extending probes.
+                    let seconds = if id == 1 { 30 } else { 1 };
+                    let reply = owner.read(Duration::from_secs(seconds)).await?;
                     ensure!(reply["id"].as_u64() == Some(id), "observer reply mismatch");
                     let permitted = reply["locator_permitted"]
                         .as_bool()
