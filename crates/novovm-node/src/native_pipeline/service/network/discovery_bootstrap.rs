@@ -783,17 +783,25 @@ async fn run(
     };
     tokio::pin!(native);
     let mut listener = scope.inbound_listener()?;
-    let mut rotate_at = now + STORE_ROTATE;
+    let mut rotate_at = now + STORE_ROTATE - REFRESH;
+    let mut rotate_by = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
     let mut observed = scope.service_address()?;
     let mut address = publication_address(&observed, advertised);
     loop {
         let now = Instant::now();
-        if now >= rotate_at {
-            store = new_store(now, &resources)?;
+        // Prefer a gap between sessions. A busy peer cannot hold a generation
+        // open beyond the original rotation deadline.
+        if now >= rotate_at && (sessions.is_empty() || now >= rotate_by) {
+            let rotated = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("bootstrap store poisoned"))?
+                .rotate_public_directory(rand::random(), now + STORE_TTL)?;
+            store = Arc::new(Mutex::new(rotated));
             store_tx.send_replace(store.clone());
-            rotate_at = now + STORE_ROTATE;
+            rotate_at = now + STORE_ROTATE - REFRESH;
+            rotate_by = now + STORE_ROTATE;
             next = now;
         }
         if now >= next {
@@ -865,7 +873,7 @@ async fn run(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep_until(next.min(rotate_at).into()) => {}
+            _ = tokio::time::sleep_until(next.min(if now < rotate_at { rotate_at } else { rotate_by }).into()) => {}
             _ = &mut native => unreachable!(),
             changed = scope.service_address_changed(&observed) => {
                 observed = changed?;
@@ -892,12 +900,12 @@ async fn run(
                     // Keep setup in this session across timer/address wakes. A
                     // store rotation may have occurred while TLS was pending.
                     let Ok(stream) = setup.await else { return };
-                    let store = current_store.borrow().clone();
                     let mut stream: CarrierStreamV1<'_> = stream.into();
                     if matches!(
                         tokio::time::timeout(Duration::from_secs(3), stream.read_frame()).await,
                         Ok(Ok(entry)) if entry == DISCOVERY_ENTRY
                     ) {
+                        let store = current_store.borrow().clone();
                         let _ = serve_with_uca(stream, identity, pins, store, authority.as_deref()).await;
                     }
                 }));

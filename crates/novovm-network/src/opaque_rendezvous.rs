@@ -221,6 +221,43 @@ impl RendezvousStoreV1 {
         self.instance
     }
 
+    /// Rotate a public bootstrap directory under its owner lock. Move the
+    /// still-live signed routes and their memory permits, never a private
+    /// capability, retired revision or freshly extended deadline.
+    pub fn rotate_public_directory(
+        &mut self,
+        instance: [u8; 32],
+        expires_at: Instant,
+    ) -> Result<Self, RendezvousErrorV1> {
+        if instance == self.instance || expires_at < self.expires_at {
+            return Err(RendezvousErrorV1::InvalidInstance);
+        }
+        let mut next = Self::with_resources(instance, expires_at, self.uca.resources.clone())?;
+        let now = Instant::now();
+        if now < self.expires_at {
+            self.observe(now)?;
+            for mut entry in std::mem::take(&mut self.entries)
+                .into_iter()
+                .filter(|e| e.ciphertext.is_some())
+            {
+                let owner = entry.owner;
+                entry.slot_hash = if entry.slot_hash == self.node_slot_hash(owner)? {
+                    next.node_slot_hash(owner)?
+                } else if entry.slot_hash == self.public_read_slot_hash(owner)? {
+                    next.public_read_slot_hash(owner)?
+                } else {
+                    continue;
+                };
+                next.entries.push(entry);
+            }
+            self.uca.entries.retain(|_, entry| entry.live.is_some());
+            std::mem::swap(&mut self.uca, &mut next.uca);
+        }
+        // A session holding the old Arc cannot acknowledge a lost update.
+        self.terminal = Some(RendezvousErrorV1::Expired);
+        Ok(next)
+    }
+
     /// First write binds an authenticated owner for the entire instance.
     /// Higher revisions may replace a live/retired record in the same slot.
     /// Repeating a live revision with identical bytes returns its ORIGINAL
@@ -861,6 +898,59 @@ fn receipt(entry: &Entry, now: Instant) -> RendezvousReceiptV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_preserves_live_public_routes_without_renewing_or_copying_private_slots() {
+        let mut old = RendezvousStoreV1::with_service_resources(
+            [1; 32],
+            Instant::now() + Duration::from_secs(60),
+            ServiceConcurrencyV1::from_host(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(12);
+        let address = ProofPositionV2 {
+            block_height: 2,
+            transaction_index: 0,
+            proof_index: ProofPositionV2::IDENTITY,
+        };
+        let key = vec![5; MLDSA65_PUBLIC_KEY_BYTES];
+        let owner = publisher_id(&key).unwrap();
+        old.put_uca_locator_v2(&key, address, 3, ttl, vec![11], now)
+            .unwrap();
+        old.put_node_locator_v1(owner, 3, ttl, vec![12], now)
+            .unwrap();
+        old.put(owner, [8; 32], 1, ttl, vec![13], now).unwrap();
+        let mut new = old
+            .rotate_public_directory([2; 32], now + Duration::from_secs(90))
+            .unwrap();
+        let read = Instant::now();
+        assert!(old
+            .put_node_locator_v1(owner, 4, ttl, vec![14], read)
+            .is_err());
+        assert!(new.get([8; 32], read).unwrap().is_none());
+        assert_eq!(
+            new.next_uca_locator_key_v2(address, [0; 32], read)
+                .unwrap()
+                .unwrap(),
+            key
+        );
+        assert_eq!(
+            new.node_locator_v1(owner, read)
+                .unwrap()
+                .unwrap()
+                .ciphertext,
+            vec![12]
+        );
+        assert!(new
+            .put_uca_locator_v2(&key, address, 2, ttl, vec![15], read)
+            .is_err());
+        assert!(new.node_locator_v1(owner, now + ttl).unwrap().is_none());
+        assert!(new
+            .uca_locator_v2(&key, address, now + ttl)
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn uca_directory_uses_shared_memory_and_retains_each_device_revision() {
