@@ -524,11 +524,13 @@ fn main() -> Result<()> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(Box::pin(InstalledUcaAuthority::resolve_uca_peer(
+                    .block_on(Box::pin(InstalledUcaAuthority::resolve_uca_peer_for_dial(
                         config,
                         pin,
                         number,
                         Path::new(&args[4]),
+                        std::env::var_os("ACODE_RETAIN_DIAL_ROUTE").as_deref()
+                            == Some(std::ffi::OsStr::new("1")),
                     )))?
             } else {
                 let key = read_mldsa_public_key(Path::new(&args[4]))?;

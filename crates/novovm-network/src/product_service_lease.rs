@@ -260,6 +260,26 @@ pub(crate) fn verify_native_record_metadata_v1(
     Ok(())
 }
 
+/// Compare two independently authenticated leases for one full device key.
+/// The caller owns purpose, grant, endpoint and time checks. Out-of-order
+/// arrival is normal across directories, conflicting histories are not.
+pub fn service_lease_advances_v1(
+    current: &PeerSignedRelayRecordV1,
+    candidate: &PeerSignedRelayRecordV1,
+) -> Result<bool> {
+    ensure!(
+        current.relay_public_key == candidate.relay_public_key,
+        "service lease key differs"
+    );
+    if candidate.sequence > current.sequence {
+        newer(current, candidate)?;
+        Ok(true)
+    } else {
+        newer(candidate, current)?;
+        Ok(false)
+    }
+}
+
 fn newer(previous: &PeerSignedRelayRecordV1, next: &PeerSignedRelayRecordV1) -> Result<()> {
     ensure!(
         next.sequence >= previous.sequence && next.issued_at_ms >= previous.issued_at_ms,

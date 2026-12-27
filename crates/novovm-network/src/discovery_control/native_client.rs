@@ -64,6 +64,32 @@ fn locator_failure(error: &anyhow::Error) -> &'static str {
     }
 }
 
+// Watch both carriers throughout publication, including slow dials and
+// observer sampling. Extending the same mapping must not cancel an RPC.
+async fn publication_changed<T, A>(
+    renewal: impl std::future::Future<Output = ()>,
+    carrier: impl std::future::Future<Output = Result<A>>,
+    native: &mut tokio::sync::watch::Receiver<Option<(T, u64)>>,
+    advertised: Option<&T>,
+) -> Result<bool>
+where
+    T: PartialEq,
+{
+    tokio::pin!(renewal, carrier);
+    loop {
+        tokio::select! {
+            changed = &mut carrier => { changed?; return Ok(true); }
+            changed = native.changed() => {
+                changed?;
+                if native.borrow_and_update().as_ref().map(|n| &n.0) != advertised {
+                    return Ok(true);
+                }
+            }
+            _ = &mut renewal => return Ok(false),
+        }
+    }
+}
+
 fn notify_mapping(
     last: &std::sync::Mutex<Option<(SocketAddr, u64)>>,
     next: Option<SocketAddr>,
@@ -73,7 +99,7 @@ fn notify_mapping(
     let (Ok(mut previous), Ok(now)) = (last.lock(), now_ms()) else {
         return;
     };
-    if expires <= now {
+    if expires <= now || previous.is_some_and(|(a, until)| Some(a) == next && until >= expires) {
         return;
     }
     let changed =
@@ -1353,6 +1379,21 @@ impl NativeLocatorDiscoveryV1 {
         address: ProofPositionV2,
         authorized: impl Fn(&[u8]) -> Result<bool>,
     ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_uca_record(scope, identity, address, |record| {
+            authorized(&record.relay_public_key)
+        })
+        .await
+    }
+
+    /// Same verified directory traversal, retaining the original signed route
+    /// for consumers that must check the entire set before choosing a device.
+    pub async fn lookup_uca_record(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        address: ProofPositionV2,
+        authorized: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
+    ) -> Result<PeerSignedRelayRecordV1> {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         self.validate()?;
         uca_locator_slot(address)?;
@@ -1434,7 +1475,7 @@ impl NativeLocatorDiscoveryV1 {
                                     } else {
                                         trace("uca-signed");
                                         signed.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        if !authorized(&record.relay_public_key)? {
+                                        if !authorized(&record)? {
                                             continue;
                                         }
                                         finish_verified_locator_lookup(client.close()).await?;
@@ -1520,6 +1561,11 @@ impl NativeLocatorDiscoveryV1 {
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        // At most one exchange per approved seed. A slow directory retains its
+        // own RPC deadline without holding up renewal on responsive peers.
+        let mut writes = FuturesUnordered::new();
+        let mut busy = vec![false; self.seeds.len()];
         'publish: while !stop.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(pool) = &observers {
                 pool.refresh_grants().await;
@@ -1556,96 +1602,102 @@ impl NativeLocatorDiscoveryV1 {
                 };
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
-                use futures_util::{stream::FuturesUnordered, StreamExt};
                 let pinned = address
                     .map(|_| self.service_pin_wire(identity, &record))
-                    .transpose()?;
-                let indexed = address.zip(pinned.as_deref());
+                    .transpose()?
+                    .map(Arc::new);
                 let published = NativeMailboxEndpointV7::from_record(&record)?.map(|v| v.address);
-                let ack = || {
-                    if let Some(wake) = &wake {
-                        notify_mapping(&last, published, expires, wake);
+                let record = Arc::new(record);
+                for (index, seed) in self.seeds.iter().enumerate() {
+                    if busy[index] {
+                        continue;
                     }
-                };
-                let ack = &ack;
-                let mut writes = self
-                    .seeds
-                    .iter()
-                    .enumerate()
-                    .map(|(index, seed)| {
-                        let record = &record;
-                        let observers = &observers;
-                        async move {
-                            let budget = DirectoryBudget::default();
-                            let outcome = match budget
-                                .run(self.exchange(
-                                    scope,
-                                    identity,
-                                    seed,
-                                    None,
-                                    Some(record),
-                                    observers.as_ref(),
-                                    indexed,
-                                    Some(ack),
-                                    Some(&budget),
-                                ))
-                                .await
-                            {
-                                Ok(Ok(_)) => "acknowledged",
-                                Ok(Err(ref error)) => {
-                                    let cause = match error.to_string().as_str() {
-                                        "native locator exceeds original discovery budget" => {
-                                            "wire-budget"
-                                        }
-                                        "canonical application locator routes required" => {
-                                            "route-format"
-                                        }
-                                        "bounded application locator lease required" => "lease",
-                                        "discovery receipt differs" => "receipt",
-                                        _ => observer_cause(error),
-                                    };
-                                    crate::native_application::timing::record(
-                                        "locator",
-                                        format_args!(
-                                            "publish seed={} sequence={sequence} cause={cause}",
-                                            index + 1
-                                        ),
-                                    );
-                                    "failed"
-                                }
-                                Err(_) => "timed_out",
-                            };
-                            crate::native_application::timing::record(
-                                "locator",
-                                format_args!(
-                                    "publish seed={} sequence={sequence} {outcome}",
-                                    index + 1
-                                ),
-                            );
-                        }
-                    })
-                    .collect::<FuturesUnordered<_>>();
-                // A new UDP mapping invalidates the old publication even when
-                // a seed is still sampling observers. Lease-only renewals must
-                // not starve an in-flight write.
-                while !writes.is_empty() {
-                    tokio::select! {
-                        _ = writes.next() => {}
-                        changed = native.changed() => {
-                            changed?;
-                            let next = native.borrow_and_update().clone();
-                            if next.as_ref().map(|n| &n.0) != advertised.as_ref().map(|n| &n.0) {
-                                continue 'publish;
+                    busy[index] = true;
+                    let (record, pinned) = (record.clone(), pinned.clone());
+                    let (observers, wake, last) = (&observers, &wake, &last);
+                    writes.push(async move {
+                        let indexed = address.zip(pinned.as_ref().map(|p| p.as_slice()));
+                        let ack = || {
+                            if let Some(wake) = wake {
+                                notify_mapping(last, published, expires, wake);
                             }
-                        }
-                    }
+                        };
+                        let budget = DirectoryBudget::default();
+                        let outcome = match budget
+                            .run(self.exchange(
+                                scope,
+                                identity,
+                                seed,
+                                None,
+                                Some(&record),
+                                observers.as_ref(),
+                                indexed,
+                                Some(&ack),
+                                Some(&budget),
+                            ))
+                            .await
+                        {
+                            Ok(Ok(_)) => "acknowledged",
+                            Ok(Err(ref error)) => {
+                                let cause = match error.to_string().as_str() {
+                                    "native locator exceeds original discovery budget" => {
+                                        "wire-budget"
+                                    }
+                                    "canonical application locator routes required" => {
+                                        "route-format"
+                                    }
+                                    "bounded application locator lease required" => "lease",
+                                    "discovery receipt differs" => "receipt",
+                                    _ => observer_cause(error),
+                                };
+                                crate::native_application::timing::record(
+                                    "locator",
+                                    format_args!(
+                                        "publish seed={} sequence={sequence} cause={cause}",
+                                        index + 1
+                                    ),
+                                );
+                                "failed"
+                            }
+                            Err(_) => "timed_out",
+                        };
+                        crate::native_application::timing::record(
+                            "locator",
+                            format_args!(
+                                "publish seed={} sequence={sequence} {outcome}",
+                                index + 1
+                            ),
+                        );
+                        index
+                    });
                 }
             }
-            tokio::select! {
-                changed = scope.service_address_changed(&current) => { changed?; },
-                changed = native.changed() => { changed?; },
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            let renewal = async {
+                if let Some(index) = writes.next().await {
+                    busy[index] = false;
+                }
+                let delay = tokio::time::sleep(Duration::from_secs(5));
+                tokio::pin!(delay);
+                loop {
+                    tokio::select! {
+                        _ = &mut delay => break,
+                        Some(index) = writes.next(), if !writes.is_empty() => busy[index] = false,
+                    }
+                }
+            };
+            if !publication_changed(
+                renewal,
+                scope.service_address_changed(&current),
+                &mut native,
+                advertised.as_ref().map(|n| &n.0),
+            )
+            .await?
+            {
+                continue 'publish;
             }
+            // Obsolete routes must not hold a seed or notify a new mapping.
+            writes.clear();
+            busy.fill(false);
         }
         Ok(())
     }
@@ -1858,6 +1910,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_change_interrupts_pending_writes_but_not_lease_refresh() -> Result<()> {
+        use futures_util::FutureExt;
+        use std::future::pending;
+        let (tx, mut rx) = tokio::sync::watch::channel(Some((1, 100)));
+        tx.send(Some((1, 200)))?;
+        assert!(
+            publication_changed(pending(), pending::<Result<()>>(), &mut rx, Some(&1))
+                .now_or_never()
+                .is_none()
+        );
+        assert!(!rx.has_changed()?);
+        assert!(publication_changed(pending(), async { Ok(()) }, &mut rx, Some(&1)).await?);
+        tx.send(Some((2, 300)))?;
+        assert!(publication_changed(pending(), pending::<Result<()>>(), &mut rx, Some(&1)).await?);
+        assert!(!publication_changed(async {}, pending::<Result<()>>(), &mut rx, Some(&2)).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn listener_observers_notify_only_acknowledged_mapping_edges() -> Result<()> {
         let last = std::sync::Mutex::new(None);
         let wake = tokio::sync::Notify::new();
@@ -1881,6 +1952,9 @@ mod tests {
                 expected
             );
         }
+        notify_mapping(&last, second, until + 500, &wake);
+        notify_mapping(&last, second, until, &wake);
+        assert_eq!(last.lock().unwrap().unwrap().1, until + 500);
         Ok(())
     }
 

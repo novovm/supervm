@@ -180,25 +180,57 @@ impl ClientConfigV1 {
         position: novovm_protocol::uca_number::ProofPositionV2,
         carrier: novovm_network::iroh_transport::IrohConfigV1,
     ) -> Result<Vec<Vec<u8>>> {
+        Ok(
+            Self::signed_directory_records(discovery, identity, position, carrier)
+                .await?
+                .into_keys()
+                .collect(),
+        )
+    }
+
+    pub async fn signed_directory_records(
+        discovery: NativeLocatorDiscoveryV1,
+        identity: novovm_network::product_overlay::TransportIdentity,
+        position: novovm_protocol::uca_number::ProofPositionV2,
+        carrier: novovm_network::iroh_transport::IrohConfigV1,
+    ) -> Result<
+        std::collections::BTreeMap<
+            Vec<u8>,
+            novovm_network::product_directory::PeerSignedRelayRecordV1,
+        >,
+    > {
         discovery.validate()?;
         let endpoint = IrohEndpointOwnerV1::bind(carrier, || Ok(())).await?;
-        let candidate =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let candidate = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+            Vec<u8>,
+            novovm_network::product_directory::PeerSignedRelayRecordV1,
+        >::new()));
         let output = candidate.clone();
+        let conflict = std::sync::Arc::new(std::sync::OnceLock::new());
+        let rejection = conflict.clone();
         let result = endpoint
             .with_continuous_service_v4(
                 || Ok(()),
                 move |scope| {
                     Box::pin(async move {
-                        // Collect only the signed public key. Never dial the returned
-                        // record here. The installed authority separately verifies it.
+                        // Enumerate all seeds before the authority checks for
+                        // ambiguous grants. Do not dial or trust the first reply.
                         let _ = discovery
-                            .lookup_uca_device(scope, &identity, position, |key| {
+                            .lookup_uca_record(scope, &identity, position, |record| {
                                 let mut keys = output
                                     .lock()
                                     .map_err(|_| anyhow::anyhow!("directory lock"))?;
-                                if keys.len() < IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2) {
-                                    keys.insert(key.to_vec());
+                                let key = &record.relay_public_key;
+                                if let Some(old) = keys.get_mut(key) {
+                                    match novovm_network::product_service_lease::service_lease_advances_v1(old, record) {
+                                        Ok(true) => *old = record.clone(),
+                                        Ok(false) => {},
+                                        Err(error) => { let _ = rejection.set(error); }
+                                    }
+                                } else if keys.len()
+                                    <= IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2)
+                                {
+                                    keys.insert(key.clone(), record.clone());
                                 }
                                 Ok(false)
                             })
@@ -211,10 +243,17 @@ impl ClientConfigV1 {
         let closed = endpoint.close().await;
         result?;
         closed?;
-        let keys = candidate
+        if let Some(error) = conflict.get() {
+            anyhow::bail!("conflicting signed directory routes: {error}");
+        }
+        let mut keys = candidate
             .lock()
             .map_err(|_| anyhow::anyhow!("directory lock"))?;
-        Ok(keys.iter().cloned().collect())
+        ensure!(
+            keys.len() <= IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2),
+            "too many signed service candidates"
+        );
+        Ok(std::mem::take(&mut *keys))
     }
 
     fn identity(&self) -> Result<novovm_network::product_overlay::TransportIdentity> {
@@ -534,6 +573,90 @@ fn direct_hint_path(config: &ClientConfigV1, device: &[u8]) -> Option<PathBuf> {
             .identity_path
             .with_file_name(format!("asas-direct-{id:x}.addr")),
     )
+}
+
+// Short-lived, one-use handoff between the number resolver and transport.
+// No grant, pairing or login is created by this hint.
+fn resolved_path(
+    transport: &Path,
+    device: &[u8],
+    server: &[u8],
+    pins: (u64, [u8; 32], [u8; 32]),
+) -> PathBuf {
+    let hash = Sha256::new()
+        .chain_update(b"asas-uca-route-v2")
+        .chain_update(pins.0.to_le_bytes())
+        .chain_update(pins.1)
+        .chain_update(pins.2)
+        .chain_update(device)
+        .chain_update(server)
+        .finalize();
+    transport.with_file_name(format!("asas-{hash:x}.uca-route"))
+}
+
+pub fn remember_resolved_route(
+    transport: &Path,
+    device: &[u8],
+    number: &str,
+    pins: (u64, [u8; 32], [u8; 32]),
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+) -> Result<()> {
+    use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+    let position = ProofPositionV2::identity(parse_identity_number(number)?);
+    let wire =
+        novovm_network::discovery_control::encode_uca_node_locator_v2(record, pins, position)?;
+    let mut bytes = number.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.extend_from_slice(&wire);
+    save_hint(
+        resolved_path(transport, device, &record.relay_public_key, pins),
+        &bytes,
+    );
+    Ok(())
+}
+
+fn take_resolved_route(
+    config: &ClientConfigV1,
+    discovery: &NativeLocatorDiscoveryV1,
+    identity: &novovm_network::product_overlay::TransportIdentity,
+) -> Option<novovm_network::product_directory::PeerSignedRelayRecordV1> {
+    use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+    use std::io::Read;
+    let path = resolved_path(
+        &config.identity_path,
+        identity.public_key(),
+        &config.server_key,
+        discovery.pins(),
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_WIRE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    std::fs::remove_file(path).ok()?;
+    if bytes.len() > MAX_WIRE_BYTES {
+        return None;
+    }
+    let split = bytes.iter().position(|b| *b == 0)?;
+    let number = std::str::from_utf8(&bytes[..split]).ok()?;
+    let position = ProofPositionV2::identity(parse_identity_number(number).ok()?);
+    let record = novovm_network::discovery_control::decode_uca_node_locator_v2(
+        &bytes[split + 1..],
+        &config.server_key,
+        discovery.pins(),
+        position,
+        wall_ms().ok()?,
+        identity,
+    )
+    .ok()?;
+    discovery.validate_service_routes(&record).ok()?;
+    locator_covers_probe(
+        wall_ms().ok()?,
+        record.expires_at_ms,
+        config.carrier_fallback,
+    )
+    .then_some(record)
 }
 
 fn direct_hint(path: &Path) -> Option<SocketAddr> {
@@ -993,6 +1116,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             }
         }
     }
+    let resolved = if config.uca.is_some() && paired.is_none() && cached.is_none() {
+        take_resolved_route(config, discovery, &identity)
+    } else {
+        None
+    };
     let prior = hint.as_ref().and_then(|path| {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -1135,6 +1263,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let record = if let Some((record, bytes)) = prior {
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
+                        record
+                    } else if let Some(record) = resolved.filter(|r| wall_ms().is_ok_and(|now|locator_covers_probe(now,r.expires_at_ms,config.carrier_fallback))) {
+                        eprintln!("route-ms signed-uca={}", started.elapsed().as_millis());
                         record
                     } else {
                         let lookup = async {
@@ -3523,6 +3654,97 @@ mod tests {
         .is_err());
         assert!(serde_json::from_value::<ClientConfigV1>(json!({"entry":"A-server.js"})).is_err());
     }
+    #[test]
+    fn resolved_route_is_one_use_scoped_and_reverified() -> Result<()> {
+        use crate::transport_identity::component_fixture::component_identity;
+        use novovm_network::discovery_control::uca_node_locator_id_v2;
+        use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+        let device = component_identity([35; 32]);
+        let server = component_identity([36; 32]);
+        let dir = std::env::temp_dir().join(format!("uca-route-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let config: ClientConfigV1 = serde_json::from_value(json!({
+            "version":1,"identity_path":dir.join("device"),"chain_id":7,
+            "library":dir.join("unused"),"library_sha256":"a".repeat(64),
+            "server_key":server.public_key(),"bind_address":"0.0.0.0:0","carrier_fallback":true
+        }))?;
+        let mut discovery = NativeLocatorDiscoveryV1 {
+            chain_id: 7,
+            genesis: [1; 32],
+            protocol: [2; 32],
+            nameserver: "127.0.0.1".parse()?,
+            secondary_nameserver: None,
+            https_nameservers: vec![],
+            relays: vec![],
+            seeds: vec![],
+        };
+        let pos = ProofPositionV2::identity(parse_identity_number("301200")?);
+        let now = wall_ms()?;
+        let endpoint = novovm_network::product_service_lease::NativeMailboxEndpointV7 {
+            address: "8.8.8.8:12000".parse()?,
+            max_connections: 4,
+            max_bytes_per_minute: 67108864,
+        };
+        let pins = discovery.pins();
+        let signed = novovm_network::product_directory::sign_relay_record_v1(
+            &server,
+            &uca_node_locator_id_v2(pins, pos)?,
+            vec![endpoint.endpoint()?],
+            now,
+            now + 30000,
+            now,
+        )?;
+        use novovm_network::product_service_lease::service_lease_advances_v1;
+        let renew = |issued, sequence| -> Result<_> {
+            Ok(novovm_network::product_directory::sign_relay_record_v1(
+                &server,
+                &uca_node_locator_id_v2(pins, pos)?,
+                vec![endpoint.endpoint()?],
+                issued,
+                issued + 30000,
+                sequence,
+            )?)
+        };
+        let fresh = renew(now + 1, now + 1)?;
+        assert!(service_lease_advances_v1(&signed, &fresh)?);
+        assert!(!service_lease_advances_v1(&fresh, &signed)?);
+        assert!(!service_lease_advances_v1(&signed, &signed)?);
+        assert!(service_lease_advances_v1(&signed, &renew(now + 1, now)?).is_err());
+        assert!(service_lease_advances_v1(&fresh, &renew(now, now + 2)?).is_err());
+        let save = || {
+            remember_resolved_route(
+                &config.identity_path,
+                device.public_key(),
+                "301200",
+                pins,
+                &signed,
+            )
+        };
+        save()?;
+        discovery.chain_id += 1;
+        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        discovery.chain_id -= 1;
+        assert!(take_resolved_route(&config, &discovery, &server).is_none());
+        assert_eq!(
+            take_resolved_route(&config, &discovery, &device).as_ref(),
+            Some(&signed)
+        );
+        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        save()?;
+        let path = resolved_path(
+            &config.identity_path,
+            device.public_key(),
+            server.public_key(),
+            pins,
+        );
+        let mut bytes = std::fs::read(&path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes)?;
+        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn backup_requires_local_permission_current_locator_and_explicit_remote_capability(
     ) -> Result<()> {

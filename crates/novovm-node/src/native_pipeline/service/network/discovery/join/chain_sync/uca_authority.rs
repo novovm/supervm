@@ -208,6 +208,21 @@ impl InstalledUcaAuthority {
         ResolvedUcaAddressV2,
         novovm_protocol::native_query::ApplicationGrantViewV1,
     )> {
+        Self::resolve_uca_peer_for_dial(path, pin, number, transport, false).await
+    }
+
+    /// Opt in only for the immediate dial on the same local device.
+    pub async fn resolve_uca_peer_for_dial(
+        path: &Path,
+        pin: &str,
+        number: &str,
+        transport: &Path,
+        retain_route: bool,
+    ) -> Result<(
+        Vec<u8>,
+        ResolvedUcaAddressV2,
+        novovm_protocol::native_query::ApplicationGrantViewV1,
+    )> {
         use novovm_network::discovery_control::{NativeLocatorDiscoveryV1, NativeLocatorSeedV1};
         use novovm_relay::asas_client::ClientConfigV1;
         let mut authority = Self::open(path, pin)?;
@@ -246,15 +261,13 @@ impl InstalledUcaAuthority {
                 .collect(),
         };
         let carrier = discovery.carrier_config()?;
-        let candidates = ClientConfigV1::signed_directory_candidates(
-            discovery,
-            identity,
-            target.position,
-            carrier,
-        )
-        .await?;
+        let pins = discovery.pins();
+        let local = identity.public_key().to_vec();
+        let candidates =
+            ClientConfigV1::signed_directory_records(discovery, identity, target.position, carrier)
+                .await?;
         let mut selected = None;
-        for key in candidates {
+        for (key, record) in candidates {
             if let Some((address, grant)) = authority.authorized_uca_peer(number, &key)? {
                 ensure!(
                     address.identity == target.identity
@@ -267,10 +280,17 @@ impl InstalledUcaAuthority {
                     selected.is_none(),
                     "ambiguous authorized UCA service devices"
                 );
-                selected = Some((key, address, grant));
+                selected = Some((key, address, grant, record));
             }
         }
-        selected.context("no signed directory key authorized at the certified UCA position")
+        let (key, address, grant, record) =
+            selected.context("no signed directory key authorized at the certified UCA position")?;
+        if retain_route {
+            novovm_relay::asas_client::remember_resolved_route(
+                transport, &local, number, pins, &record,
+            )?;
+        }
+        Ok((key, address, grant))
     }
 
     fn statement(
