@@ -43,6 +43,8 @@ pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
 /// V10 certificate or infer a version by incrementing arbitrary caller input.
 const ECONOMIC_PAYMENT_VERSION: u32 = uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION + 1;
 
+pub const B2_PATH8_VERSION: u32 = uca_registration::DEFERRED_ENROLLMENT_VERSION + 1;
+
 pub fn private_payment_version(protocol: [u8; 32]) -> u32 {
     if protocol
         == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
@@ -151,6 +153,18 @@ impl PrivateNovPaymentActivationProfileV1 {
             outputs: 3,
             controller_depths: [5, 5],
         })
+    }
+
+    fn require_path8(&self, genesis: &Self) -> Result<()> {
+        let mut expected = genesis.clone();
+        let depth = novovm_protocol::private_nov_b2::MAX_PATH_DEPTH;
+        expected.input_path_depths = vec![depth];
+        expected.controller_depths = [depth; 2];
+        ensure!(
+            self == &expected,
+            "B2 upgrade may only change authenticated depth"
+        );
+        Ok(())
     }
 
     pub fn payment_rules(&self, policy: &DirectNovFeePolicy) -> Result<PrivateNovPaymentRules<'_>> {
@@ -297,7 +311,11 @@ pub(crate) fn private_payment_business_rules(
 ) -> BusinessRules {
     BusinessRules {
         program: payment_program_id(),
-        semantic_version: private_payment_version(protocol),
+        semantic_version: if payment.uses_path8() {
+            B2_PATH8_VERSION
+        } else {
+            private_payment_version(protocol)
+        },
         effects: payment.effect_contract(),
         receipts: payment_receipt_codec(),
     }
@@ -350,7 +368,21 @@ fn review_activation_subject(
         config,
         point.state_root,
     )?);
-    if private_payment_profile.is_some() {
+    if next.semantic_version == B2_PATH8_VERSION {
+        ensure!(
+            is_b2_domain(anchor.execution_context())
+                && rules(anchor.execution_context()) == deferred_rules(&genesis.policy)?,
+            "path8 requires a finalized V16 registration parent"
+        );
+        private_payment_profile
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing path8 profile"))?
+            .require_path8(&PrivateNovPaymentActivationProfileV1::genesis_b2(genesis)?)?;
+        ensure!(
+            config.business_activation.is_some(),
+            "missing certified V16 history"
+        );
+    } else if private_payment_profile.is_some() {
         check_payment_parent(anchor.execution_context(), &genesis.policy)?;
     }
     let previous = rules(anchor.execution_context());
@@ -392,14 +424,26 @@ fn review_activation_subject(
             && history.activation == activation
             && history.private_payment_profile == private_payment_profile)
             .then_some(next);
-        let schedule = BusinessSchedule::verify_history(
-            history,
-            &original_domain,
-            genesis_rules,
-            &genesis.policy,
-            &validators,
-            private_rules,
-        )?;
+        let schedule = if next.semantic_version == B2_PATH8_VERSION {
+            ensure!(
+                history.private_payment_profile.is_none(),
+                "payment boundary already installed"
+            );
+            let template = crate::native_pipeline::service::native_business_template(
+                config,
+                point.state_root,
+            )?;
+            BusinessSchedule::genesis_b2(config, &template, &validators)?.0
+        } else {
+            BusinessSchedule::verify_history(
+                history,
+                &original_domain,
+                genesis_rules,
+                &genesis.policy,
+                &validators,
+                private_rules,
+            )?
+        };
         ensure!(
             schedule.matches(anchor.execution_context(), context, *preceding),
             "certified parent does not follow the installed activation history"
@@ -437,7 +481,10 @@ pub(crate) fn certified_deferred_capability(previous: bool, ctx: &BatchContext) 
         || (previous
             && is_b2_domain(ctx)
             && ctx.height > 3
-            && ctx.semantic_version == ECONOMIC_PAYMENT_VERSION
+            && matches!(
+                ctx.semantic_version,
+                ECONOMIC_PAYMENT_VERSION | B2_PATH8_VERSION
+            )
             && ctx.business_program == payment_program_id()
             && ctx.receipt_codec == payment_receipt_codec())
 }
@@ -562,7 +609,21 @@ impl BusinessSchedule {
         init.validate_manifest(&config.genesis)?;
         check_payment_parent(genesis, &config.genesis.policy)?;
         let mut boundaries = Vec::new();
-        if let Some(cert) = &config.business_activation {
+        let mut profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis)?;
+        let next = private_payment_business_rules(
+            &profile.payment_rules(&config.genesis.policy)?,
+            genesis.protocol_commitment,
+        );
+        if let Some(latest) = &config.business_activation {
+            let upgrade = latest.private_payment_profile.as_ref();
+            let cert = if upgrade.is_some() {
+                latest
+                    .predecessor
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing V16 certificate"))?
+            } else {
+                latest
+            };
             let a = cert.activation;
             ensure!(
                 is_original_b2(genesis)
@@ -581,12 +642,31 @@ impl BusinessSchedule {
                 &cert.approvals,
                 validators,
             )?);
+            if let Some(candidate) = upgrade {
+                candidate.require_path8(&profile)?;
+                let b = latest.activation;
+                ensure!(
+                    b.context.height > a.context.height
+                        && b.context.chain_id == a.context.chain_id
+                        && b.context.genesis_config_commitment
+                            == a.context.genesis_config_commitment
+                        && b.context.protocol_commitment == a.context.protocol_commitment
+                        && b.previous == a.next
+                        && b.next
+                            == private_payment_business_rules(
+                                &candidate.payment_rules(&config.genesis.policy)?,
+                                genesis.protocol_commitment
+                            ),
+                    "invalid V16 to B2 path8 boundary"
+                );
+                boundaries.push(VerifiedBusinessActivation::verify(
+                    b,
+                    &latest.approvals,
+                    validators,
+                )?);
+                profile = candidate.clone();
+            }
         }
-        let profile = PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis)?;
-        let next = private_payment_business_rules(
-            &profile.payment_rules(&config.genesis.policy)?,
-            genesis.protocol_commitment,
-        );
         Ok((
             Self {
                 b2: None,
@@ -601,6 +681,12 @@ impl BusinessSchedule {
 
     pub(crate) fn genesis_payment_at(&self, height: u64) -> Option<BusinessRules> {
         // H1 remains founder enrollment and H2 the first ordinary enrollment.
+        if let Some(b) = self
+            .active_boundary(height)
+            .filter(|b| b.next.semantic_version == B2_PATH8_VERSION)
+        {
+            return Some(b.next);
+        }
         self.genesis_payment.filter(|_| height > 2)
     }
 
@@ -684,13 +770,20 @@ impl BusinessSchedule {
                 uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
                     | uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
                     | uca_registration::DEFERRED_ENROLLMENT_VERSION
+                    | B2_PATH8_VERSION
             )
         })
     }
 
     pub(crate) fn apply(&self, template: &mut BatchContext, height: u64) {
         if let Some(boundary) = self.active_boundary(height) {
-            let next = boundary.next;
+            let next = if boundary.next.semantic_version == B2_PATH8_VERSION
+                && height > boundary.context.height
+            {
+                boundary.previous
+            } else {
+                boundary.next
+            };
             template.business_program = next.program;
             template.semantic_version = next.semantic_version;
             template.effect_contract = next.effects;
@@ -832,6 +925,12 @@ impl BusinessSchedule {
                 || parent.state_version != activation.parent_state_version)
         {
             return false;
+        }
+        if activation.next.semantic_version == B2_PATH8_VERSION {
+            return candidate.height == height
+                && parent.height.checked_add(1) == Some(height)
+                && (rules(candidate) == activation.next
+                    || (height > boundary && rules(candidate) == activation.previous));
         }
         candidate.height == height
             && (rules(candidate) == activation.next
@@ -1008,6 +1107,65 @@ mod tests {
                 ..parent
             }
         ));
+        let mut schedule = schedule;
+        let ctx = Context {
+            height: 8,
+            ..boundary
+        };
+        let tip = ParentPoint {
+            height: 7,
+            ..parent
+        };
+        let upgraded = BatchContext {
+            height: 8,
+            semantic_version: B2_PATH8_VERSION,
+            ..payment_head
+        };
+        let upgrade = BusinessActivation {
+            context: ctx,
+            previous: a.next,
+            next: rules(&upgraded),
+            ..a
+        };
+        assert!(!schedule.matches(&upgraded, ctx, tip));
+        let vote = ActivationApproval {
+            signer: validator.id(),
+            signature: key.sign(&upgrade.signing_bytes()?).to_bytes(),
+        };
+        schedule
+            .boundaries
+            .push(VerifiedBusinessActivation::verify(upgrade, &[vote], &set)?);
+        assert!(schedule.matches(&upgraded, ctx, tip));
+        assert!(!schedule.matches(
+            &upgraded,
+            ctx,
+            ParentPoint {
+                state_root: [9; 32],
+                ..tip
+            }
+        ));
+        assert!(!schedule.matches(&BatchContext { height: 8, ..next }, ctx, tip));
+        assert_eq!(schedule.genesis_payment_at(7), Some(payment));
+        assert_eq!(schedule.genesis_payment_at(8), Some(upgrade.next));
+        assert!(certified_deferred_capability(active, &upgraded));
+        let mut registration = BatchContext {
+            height: 9,
+            ..upgraded
+        };
+        schedule.apply(&mut registration, 9);
+        let after = Context { height: 9, ..ctx };
+        let newer = ParentPoint { height: 8, ..tip };
+        assert_eq!(rules(&registration), a.next);
+        assert!(schedule.matches(&registration, after, newer));
+        assert!(schedule.matches(
+            &BatchContext {
+                height: 9,
+                ..upgraded
+            },
+            after,
+            newer
+        ));
+        assert!(!schedule.matches(&BatchContext { height: 9, ..pay }, after, newer));
         Ok(())
     }
 

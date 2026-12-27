@@ -7,7 +7,7 @@ use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
             private_payment_version, review_activation_for, review_private_payment_activation,
-            BusinessActivationConfig, PrivateNovPaymentActivationProfileV1,
+            BusinessActivationConfig, PrivateNovPaymentActivationProfileV1, B2_PATH8_VERSION,
             MAX_ACTIVATION_HEADER_BYTES, PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
         statement::ParentPoint,
@@ -204,7 +204,12 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     };
     let private_profile = private_profile_args
         .map(|profile| {
-            let version = private_payment_version(config.genesis.protocol_commitment);
+            let parsed = profile.read()?;
+            let version = if parsed.delegated_b2 && parsed.input_path_depths == [8] {
+                B2_PATH8_VERSION
+            } else {
+                private_payment_version(config.genesis.protocol_commitment)
+            };
             if args
                 .target_semantic_version
                 .unwrap_or(PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
@@ -214,7 +219,7 @@ fn execute(args: Args) -> Result<Value, CtlError> {
                     "private NOV payment requires --target-semantic-version {version}"
                 )));
             }
-            profile.read()
+            Ok(parsed)
         })
         .transpose()?;
     let reviewed = match &private_profile {

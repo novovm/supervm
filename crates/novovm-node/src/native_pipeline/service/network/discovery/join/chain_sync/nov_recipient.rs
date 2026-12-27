@@ -629,7 +629,12 @@ impl InstalledNovRecipientState {
                 .verify_business_activation(activation, &self.tip, tip_rules);
         }
         ensure!(
-            boundary <= self.tip.height && tip_rules == next,
+            boundary <= self.tip.height
+                && (tip_rules == next
+                    || (next.semantic_version
+                        == crate::native_pipeline::consensus::business_activation::B2_PATH8_VERSION
+                        && self.tip.height > boundary
+                        && tip_rules == subject.previous)),
             "private NOV payment rules are not active at the wallet anchor"
         );
         if self.approved_payment_activation == Some(subject) {

@@ -22,8 +22,11 @@ pub(crate) fn enabled(body: &BatchContext) -> bool {
         && uca_registration::supports_numbered_registration(body))
         || uca_registration::supports_origin_registration(body)
         || (is_payment_profile(body)
-            && body.semantic_version
-                == super::business_activation::private_payment_version(body.protocol_commitment))
+            && (body.semantic_version == super::business_activation::B2_PATH8_VERSION
+                || body.semantic_version
+                    == super::business_activation::private_payment_version(
+                        body.protocol_commitment,
+                    )))
 }
 
 fn local_utc_ms() -> Option<u64> {

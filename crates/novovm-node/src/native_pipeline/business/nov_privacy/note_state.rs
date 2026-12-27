@@ -155,6 +155,10 @@ impl<'a> PrivateNovPaymentRules<'a> {
         self.delegated_b2
     }
 
+    pub(crate) fn uses_path8(&self) -> bool {
+        self.delegated_b2 && self.geometry.input_path_depths == [b2::MAX_PATH_DEPTH]
+    }
+
     pub fn effect_contract(&self) -> NodeHash {
         self.effect_contract
     }
