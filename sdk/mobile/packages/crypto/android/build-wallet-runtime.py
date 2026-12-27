@@ -27,6 +27,8 @@ def parameter_files(repo, directory):
         if hashlib.sha256(table.read_bytes()).hexdigest() != digest:
             raise ValueError(f"Incorrect public parameter table: {name}")
         tables.append((table, digest))
+    if not any(table.name == "pasta-ipa-k16.params" for table, _ in tables):
+        raise ValueError("Missing Halo2 B2 path8 K16 public parameter pin")
     if not any(table.name == "pasta-ipa-k19.params" for table, _ in tables):
         raise ValueError("The selected AOEM source has no V10 payment parameter pin")
     return tables
@@ -60,7 +62,7 @@ def build(args):
              else Path.home() / ".cache" / "novovm") / "crypto-wallet-android-arm64"
     env.update(CARGO_TARGET_DIR=str(cache), CARGO_BUILD_BUILD_DIR=str(cache))
     command = ["cargo", "build", "--target-dir", str(cache), "--locked", "--release", "--target", "aarch64-linux-android",
-               "--no-default-features", "--features", "native-uca-vulkan,mldsa,k13-uca32", "--lib",
+               "--no-default-features", "--features", "native-uca-vulkan,mldsa,nov-b2-wallet", "--lib",
                "--manifest-path", "crates/ffi/aoem-ffi/Cargo.toml",
                "--message-format=json-render-diagnostics"]
     output = subprocess.check_output(command, cwd=args.aoem, env=env, encoding="utf-8")
