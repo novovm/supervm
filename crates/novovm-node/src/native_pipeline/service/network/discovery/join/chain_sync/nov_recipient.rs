@@ -479,6 +479,26 @@ impl InstalledNovRecipientState {
         read_private_nov_input_paths(&self.nodes, public, consumed)
     }
 
+    /// Resolve the approved V17 rules before constructing public inputs.
+    /// The normal signing path rechecks the parent and certificate.
+    pub fn verified_path8_rules<'a>(
+        &mut self,
+        genesis: &crate::native_pipeline::consensus::business_activation::GenesisB2,
+        certificate: &'a crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+    ) -> Result<PrivateNovPaymentRules<'a>> {
+        self.refresh()?;
+        state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
+        ensure!(
+            self.chain_id == genesis.chain
+                && self.genesis == genesis.domain
+                && self.protocol_commitment == genesis.protocol,
+            "wallet domain differs from V17 manifest"
+        );
+        let rules = genesis.validate_path8(certificate)?;
+        self.verify_private_payment_activation(&rules, certificate)?;
+        Ok(rules)
+    }
+
     /// Return the complete certified parent for routing this exact spend.
     /// Never fill missing parent fields from a peer's status response.
     pub fn verified_payment_parent(

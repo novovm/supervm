@@ -104,6 +104,28 @@ impl GenesisB2 {
             policy: g.policy.clone(),
         })
     }
+    pub(crate) fn validate_path8<'a>(
+        &self,
+        cert: &'a BusinessActivationConfig,
+    ) -> Result<PrivateNovPaymentRules<'a>> {
+        let profile = cert
+            .private_payment_profile
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing V17 payment profile"))?;
+        profile.require_path8(&self.profile)?;
+        let rules = profile.payment_rules(&self.policy)?;
+        let a = cert.activation;
+        ensure!(
+            a.context.chain_id == self.chain
+                && a.context.genesis_config_commitment == self.domain
+                && a.context.protocol_commitment == self.protocol
+                && a.previous == deferred_rules(&self.policy)?
+                && a.next == private_payment_business_rules(&rules, self.protocol),
+            "wrong V17 payment authority"
+        );
+        Ok(rules)
+    }
+
     pub fn payment_rules(&self) -> Result<PrivateNovPaymentRules<'_>> {
         self.profile.payment_rules(&self.policy)
     }

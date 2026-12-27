@@ -92,10 +92,19 @@ pub struct RecoveredHolding {
 impl RecoveredHolding {
     /// Geometry only. This does not check fees or authorize a payment.
     pub fn fits_uca32_input(&self) -> bool {
+        self.fits_depth(novovm_protocol::private_nov_k13::MAX_PATH_DEPTH)
+    }
+
+    /// Geometry only. The installed state still verifies V17 before signing.
+    pub fn fits_b2_path8_input(&self) -> bool {
+        self.fits_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)
+    }
+
+    fn fits_depth(&self, depth: u16) -> bool {
         matches!(&self.note.opening().owner, AccountId::Bytes32(_))
             && self.note.opening().owner == self.authority.account
             && self.note.opening().amount > 0
-            && self.path_depth <= usize::from(novovm_protocol::private_nov_k13::MAX_PATH_DEPTH)
+            && self.path_depth <= usize::from(depth)
             && self.note.recovery_ciphertext.len() == crate::private_recovery::RECOVERY_BYTES
     }
 }
@@ -236,6 +245,29 @@ pub fn recover_k13_inputs(
     source: &[u8],
     slots: &[LocalOutputSlot<'_>],
 ) -> Result<Vec<RecoveredHolding>> {
+    recover_inputs(resolver, source, slots, RecoveredHolding::fits_uca32_input)
+}
+
+/// Read already received notes against the same authenticated head, never as an authorization.
+pub fn recover_b2_path8_inputs(
+    resolver: &mut InstalledNovRecipientState,
+    source: &[u8],
+    slots: &[LocalOutputSlot<'_>],
+) -> Result<Vec<RecoveredHolding>> {
+    recover_inputs(
+        resolver,
+        source,
+        slots,
+        RecoveredHolding::fits_b2_path8_input,
+    )
+}
+
+fn recover_inputs(
+    resolver: &mut InstalledNovRecipientState,
+    source: &[u8],
+    slots: &[LocalOutputSlot<'_>],
+    fits: fn(&RecoveredHolding) -> bool,
+) -> Result<Vec<RecoveredHolding>> {
     validate_slots(slots.iter().map(|slot| slot.index))?;
     ensure!(
         slots
@@ -253,7 +285,7 @@ pub fn recover_k13_inputs(
     for slot in slots {
         let item = recover_packet_slot(resolver, slot.account, slot.viewing, &tx, slot.index)?;
         ensure!(
-            item.fits_uca32_input(),
+            fits(&item),
             "recovered output outside current UCA proof geometry"
         );
         // Packet decoding already rejects repeated commitments. Check identifiers
