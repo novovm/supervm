@@ -1828,6 +1828,29 @@ impl NativeLocatorDiscoveryV1 {
             crate::bound_session::peer_time::PendingPeerTimeV8,
         )>,
     )> {
+        self.resolve_paired_service_with_directory_v1(scope, deadline, key, pin, identity, false)
+            .await
+    }
+
+    // A relay-only application stream must remain relay-only. A caller that
+    // permits direct directory access may recover via its signed bootstrap
+    // contacts without exposing any application traffic on that endpoint.
+    pub async fn resolve_paired_service_with_directory_v1<'s>(
+        &self,
+        scope: &'s IrohScopeV1,
+        deadline: std::time::Instant,
+        key: [u8; 32],
+        pin: &[u8],
+        identity: &TransportIdentity,
+        allow_direct_directory: bool,
+    ) -> Result<(
+        PeerSignedRelayRecordV1,
+        Option<(
+            crate::carrier_stream::CarrierStreamV1<'s>,
+            crate::iroh_transport::IrohPathObserverV1,
+            crate::bound_session::peer_time::PendingPeerTimeV8,
+        )>,
+    )> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(!remaining.is_zero(), "paired service deadline");
         let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
@@ -1846,11 +1869,50 @@ impl NativeLocatorDiscoveryV1 {
         scope.check_authority()?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(!remaining.is_zero(), "paired service deadline");
-        let record =
-            tokio::time::timeout(remaining, self.lookup_service(scope, identity, pin, true))
-                .await
-                .context("paired service recovery deadline")??;
+        let record = tokio::time::timeout(
+            remaining,
+            self.lookup_after_pairing_loss(scope, deadline, identity, pin, allow_direct_directory),
+        )
+        .await
+        .context("paired service recovery deadline")??;
         Ok((record, None))
+    }
+
+    async fn lookup_after_pairing_loss(
+        &self,
+        scope: &IrohScopeV1,
+        deadline: std::time::Instant,
+        identity: &TransportIdentity,
+        pin: &[u8],
+        allow_direct_directory: bool,
+    ) -> Result<PeerSignedRelayRecordV1> {
+        if !allow_direct_directory
+            || !self
+                .seeds
+                .iter()
+                .any(|seed| !seed.contact.direct.is_empty())
+        {
+            return self.lookup_service(scope, identity, pin, true).await;
+        }
+        let control = scope.directory_control(deadline)?;
+        let discovery = self.clone();
+        let device = identity.clone();
+        let key = pin.to_vec();
+        let record = crate::iroh_transport::with_iroh_scope_v1(
+            self.carrier_config()?,
+            control,
+            move |directory| {
+                Box::pin(async move {
+                    discovery
+                        .lookup_service(directory, &device, &key, true)
+                        .await
+                })
+            },
+        )
+        .await?;
+        scope.check_authority()?;
+        ensure!(record.expires_at_ms > now_ms()?, "expired recovery locator");
+        Ok(record)
     }
 
     /// Contact the paired public key via the current approved relay set. V2
@@ -2455,9 +2517,13 @@ mod tests {
                                 Ok(())
                             })
                         });
-                    for _ in 0..7 {
-                        let mut stream: CarrierStreamV1<'_> =
-                            scope.accept(peer.endpoint_key).await?.into();
+                    for index in 0..8 {
+                        let mut stream: CarrierStreamV1<'_> = if index == 7 {
+                            // Recovery owns a fresh ephemeral directory endpoint.
+                            scope.accept_inbound().await?.into()
+                        } else {
+                            scope.accept(peer.endpoint_key).await?.into()
+                        };
                         ensure!(stream.read_frame().await? == NATIVE_DISCOVERY_ENTRY);
                         let (mut channel, _) =
                             crate::bound_session::authenticate_structured_service_client_observed(
@@ -2686,6 +2752,16 @@ mod tests {
                             && dial.expires_at_ms == found.expires_at_ms
                             && dial.sequence == found.sequence
                     );
+                    let fallback = discovery
+                        .lookup_after_pairing_loss(
+                            scope,
+                            deadline,
+                            &device,
+                            device.public_key(),
+                            true,
+                        )
+                        .await?;
+                    ensure!(fallback == dial);
                     ensure!(Some(found) == last);
                     Ok(())
                 })

@@ -1200,16 +1200,17 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     });
     #[cfg(windows)]
     let mut connector = None;
+    let allow_direct_directory = !config.carrier_relay_only
+        && !(cfg!(windows)
+            && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
+                == Some(std::ffi::OsStr::new("1")));
     let endpoint = {
         let bind = async {
             // A first contact has no paired invitation. Keep the installed
             // directory's direct routes alongside its approved relay. The
             // service fallback below still binds its own relay-only carrier.
             let direct_directory = paired.is_none()
-                && !config.carrier_relay_only
-                && !(cfg!(windows)
-                    && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
-                        == Some(std::ffi::OsStr::new("1")))
+                && allow_direct_directory
                 && discovery.seeds.iter().any(|s| !s.contact.direct.is_empty());
             let settings = if direct_directory {
                 discovery.carrier_config()?
@@ -1299,8 +1300,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     } else {
                         let lookup = async {
                             if let Some(key) = contact {
-                                let result = discovery.resolve_paired_service_v1(
-                                    scope, Instant::now() + DEADLINE, key, &config.server_key, &identity
+                                let result = discovery.resolve_paired_service_with_directory_v1(
+                                    scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
+                                    allow_direct_directory,
                                 ).await?;
                                 eprintln!("route-ms paired-selection={}", started.elapsed().as_millis());
                                 return Ok(result);

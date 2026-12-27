@@ -1570,6 +1570,12 @@ impl IrohScopeV1 {
         self.service_concurrency.clone()
     }
 
+    pub(crate) fn directory_control(&self, deadline: Instant) -> Result<IrohControlV1> {
+        self.check_authority()?;
+        let parent = self.control.clone();
+        IrohControlV1::new(deadline, move || parent.check())
+    }
+
     pub(crate) fn check_authority(&self) -> Result<()> {
         self.control.check()
     }
