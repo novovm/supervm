@@ -1784,6 +1784,75 @@ impl NativeLocatorDiscoveryV1 {
         Ok(binding.iroh.address.endpoint_key)
     }
 
+    /// Reverify a number-scoped pairing at issuance. Only the endpoint key
+    /// survives the lease. A caller must fetch a fresh signed invitation
+    /// before using the service, even if the device has not changed IP.
+    pub fn paired_uca_transport_key_v2(
+        &self,
+        wire: &[u8],
+        position: ProofPositionV2,
+        pin: &[u8],
+        verifier: &dyn crate::product_overlay::TransportVerifier,
+    ) -> Result<[u8; 32]> {
+        let issued = u64::from_be_bytes(
+            wire.get(8..16)
+                .context("short UCA pairing proof")?
+                .try_into()?,
+        );
+        ensure!(issued <= now_ms()?, "future UCA pairing proof");
+        let original =
+            decode_uca_node_locator_v2(wire, pin, self.pins(), position, issued, verifier)?;
+        self.validate_service_routes(&original)?;
+        Ok(NativeCarrierMailboxEndpointV8::from_record(&original)?
+            .context("no paired UCA transport")?
+            .iroh
+            .address
+            .endpoint_key)
+    }
+
+    /// A healthy pairing never opens a directory. If its pre-login transport
+    /// is gone, resolve the same pinned service under the original deadline.
+    /// Invalid offers, changed keys and authorization errors stay terminal.
+    pub async fn resolve_paired_service_v1<'s>(
+        &self,
+        scope: &'s IrohScopeV1,
+        deadline: std::time::Instant,
+        key: [u8; 32],
+        pin: &[u8],
+        identity: &TransportIdentity,
+    ) -> Result<(
+        PeerSignedRelayRecordV1,
+        Option<(
+            crate::carrier_stream::CarrierStreamV1<'s>,
+            crate::iroh_transport::IrohPathObserverV1,
+            crate::bound_session::peer_time::PendingPeerTimeV8,
+        )>,
+    )> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "paired service deadline");
+        let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
+        match tokio::time::timeout(remaining.min(Duration::from_secs(8)), offer).await {
+            Ok(Ok((record, lane, observer, pending))) => {
+                return Ok((record, Some((lane, observer, pending))));
+            }
+            Ok(Err(error))
+                if !error.is::<crate::iroh_transport::IrohConnectUnavailableV1>()
+                    && !is_service_transport_failure(&error) =>
+            {
+                return Err(error)
+            }
+            _ => {}
+        }
+        scope.check_authority()?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "paired service deadline");
+        let record =
+            tokio::time::timeout(remaining, self.lookup_service(scope, identity, pin, true))
+                .await
+                .context("paired service recovery deadline")??;
+        Ok((record, None))
+    }
+
     /// Contact the paired public key via the current approved relay set. V2
     /// returns a fresh signed offer. No cached address or directory is queried.
     pub async fn request_paired_invitation_v1<'s>(

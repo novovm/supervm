@@ -615,10 +615,29 @@ pub fn remember_resolved_route(
     Ok(())
 }
 
+fn uca_pairing_key(
+    bytes: &[u8],
+    config: &ClientConfigV1,
+    discovery: &NativeLocatorDiscoveryV1,
+    identity: &novovm_network::product_overlay::TransportIdentity,
+) -> Option<[u8; 32]> {
+    use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+    if !config.carrier_fallback || bytes.len() > MAX_WIRE_BYTES {
+        return None;
+    }
+    let split = bytes.iter().position(|b| *b == 0)?;
+    let number = std::str::from_utf8(&bytes[..split]).ok()?;
+    let position = ProofPositionV2::identity(parse_identity_number(number).ok()?);
+    discovery
+        .paired_uca_transport_key_v2(&bytes[split + 1..], position, &config.server_key, identity)
+        .ok()
+}
+
 fn take_resolved_route(
     config: &ClientConfigV1,
     discovery: &NativeLocatorDiscoveryV1,
     identity: &novovm_network::product_overlay::TransportIdentity,
+    paired: &mut Option<[u8; 32]>,
 ) -> Option<novovm_network::product_directory::PeerSignedRelayRecordV1> {
     use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
     use std::io::Read;
@@ -637,6 +656,14 @@ fn take_resolved_route(
     std::fs::remove_file(path).ok()?;
     if bytes.len() > MAX_WIRE_BYTES {
         return None;
+    }
+    // The first authorization can outlast the short locator lease. Save
+    // only a verifiable pairing in the same device-scoped proof slot as V1.
+    if let Some(path) = direct_hint_path(config, identity.public_key()) {
+        if let Some(key) = uca_pairing_key(&bytes, config, discovery, identity) {
+            save_hint(path.with_extension("pairing"), &bytes);
+            *paired = Some(key);
+        }
     }
     let split = bytes.iter().position(|b| *b == 0)?;
     let number = std::str::from_utf8(&bytes[..split]).ok()?;
@@ -1112,12 +1139,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     .read_to_end(&mut bytes)?;
                 paired = discovery
                     .paired_transport_key_v1(&bytes, &config.server_key, &identity)
-                    .ok();
+                    .ok()
+                    .or_else(|| uca_pairing_key(&bytes, config, discovery, &identity));
             }
         }
     }
     let resolved = if config.uca.is_some() && paired.is_none() && cached.is_none() {
-        take_resolved_route(config, discovery, &identity)
+        take_resolved_route(config, discovery, &identity, &mut paired)
     } else {
         None
     };
@@ -1257,24 +1285,25 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     // A direct winner needs no lookup. Keep the signed pairing
                     // for its standby instead of dropping to UDP-only stdio.
                     let prior = prior.filter(|_| !matches!(&ready, Some(Ok(_))));
-                    let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none());
-                    let invited = contact.is_some();
+                    let resolved = resolved.filter(|r| wall_ms().is_ok_and(|now|locator_covers_probe(now,r.expires_at_ms,config.carrier_fallback)));
+                    let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none() && resolved.is_none());
+                    let mut invited = false;
                     let mut selected = None;
                     let record = if let Some((record, bytes)) = prior {
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
-                    } else if let Some(record) = resolved.filter(|r| wall_ms().is_ok_and(|now|locator_covers_probe(now,r.expires_at_ms,config.carrier_fallback))) {
+                    } else if let Some(record) = resolved {
                         eprintln!("route-ms signed-uca={}", started.elapsed().as_millis());
                         record
                     } else {
                         let lookup = async {
                             if let Some(key) = contact {
-                                let (fresh, lane, observer, pending) = tokio::time::timeout(DEADLINE,
-                                    discovery.request_paired_invitation_v1(scope, Instant::now() + DEADLINE, key, &config.server_key, &identity)
-                                ).await.context("paired offer deadline")??;
-                                eprintln!("route-ms live-invitation={}", started.elapsed().as_millis());
-                                return Ok((fresh, Some((lane, observer, pending))));
+                                let result = discovery.resolve_paired_service_v1(
+                                    scope, Instant::now() + DEADLINE, key, &config.server_key, &identity
+                                ).await?;
+                                eprintln!("route-ms paired-selection={}", started.elapsed().as_millis());
+                                return Ok(result);
                             }
                             eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
                             // A cold relay-only session has no direct alternative.
@@ -1315,6 +1344,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             lookup.await
                         }.context(ClientFailureStage::Discovery)?;
                         selected = stream;
+                        invited = selected.is_some();
                         if !invited {
                             if let Some(path) = hint {
                                 save_locator(path, &record, discovery.pins());
@@ -3722,14 +3752,14 @@ mod tests {
         };
         save()?;
         discovery.chain_id += 1;
-        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        assert!(take_resolved_route(&config, &discovery, &device, &mut None).is_none());
         discovery.chain_id -= 1;
-        assert!(take_resolved_route(&config, &discovery, &server).is_none());
+        assert!(take_resolved_route(&config, &discovery, &server, &mut None).is_none());
         assert_eq!(
-            take_resolved_route(&config, &discovery, &device).as_ref(),
+            take_resolved_route(&config, &discovery, &device, &mut None).as_ref(),
             Some(&signed)
         );
-        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        assert!(take_resolved_route(&config, &discovery, &device, &mut None).is_none());
         save()?;
         let path = resolved_path(
             &config.identity_path,
@@ -3740,7 +3770,59 @@ mod tests {
         let mut bytes = std::fs::read(&path)?;
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(path, bytes)?;
-        assert!(take_resolved_route(&config, &discovery, &device).is_none());
+        assert!(take_resolved_route(&config, &discovery, &device, &mut None).is_none());
+        // A first authorization may finish after the signed IP has expired.
+        // The next launch can still contact the pinned service via its key.
+        let mut config = config;
+        config.uca = Some(serde_json::from_value(json!({
+            "uca_number":"101220","identity":format!("uca:{}", "1".repeat(64)), "genesis":vec![1;32]
+        }))?);
+        discovery.relays = vec!["https://relay.example.org/".into()];
+        let endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+            .verifying_key()
+            .to_bytes();
+        let carrier = novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8 {
+            iroh: novovm_network::product_service_lease::IrohServiceEndpointV1 {
+                instance: [1; 32],
+                address: novovm_network::iroh_transport::IrohAddressV1 {
+                    endpoint_key,
+                    direct: vec![],
+                    relays: discovery.relays.clone(),
+                },
+            },
+        };
+        let old = novovm_network::product_directory::sign_relay_record_v1(
+            &server,
+            &uca_node_locator_id_v2(pins, pos)?,
+            vec![carrier.endpoint()?],
+            now - 20000,
+            now - 10000,
+            now - 20000,
+        )?;
+        remember_resolved_route(
+            &config.identity_path,
+            device.public_key(),
+            "301200",
+            pins,
+            &old,
+        )?;
+        let mut paired = None;
+        assert!(take_resolved_route(&config, &discovery, &device, &mut paired).is_none());
+        assert_eq!(paired, Some(endpoint_key));
+        let proof = direct_hint_path(&config, device.public_key())
+            .unwrap()
+            .with_extension("pairing");
+        let mut saved = std::fs::read(&proof)?;
+        assert_eq!(
+            uca_pairing_key(&saved, &config, &discovery, &device),
+            Some(endpoint_key)
+        );
+        discovery.chain_id += 1;
+        assert!(uca_pairing_key(&saved, &config, &discovery, &device).is_none());
+        discovery.chain_id -= 1;
+        *saved.last_mut().unwrap() ^= 1;
+        assert!(uca_pairing_key(&saved, &config, &discovery, &device).is_none());
+        std::fs::remove_file(proof)?;
         std::fs::remove_dir(dir)?;
         Ok(())
     }
