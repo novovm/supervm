@@ -53,6 +53,7 @@ pub mod product_directory;
 pub mod product_identity;
 pub mod product_nat;
 pub mod product_overlay;
+pub mod uca_devices;
 pub mod product_relay;
 pub mod product_relay_launch;
 #[cfg(feature = "iroh-transport")]

@@ -216,6 +216,7 @@ async fn exercise(
     assert!(begin(&mut gate, &peer, &b, Some("101221")).await.is_err());
     assert!(begin(&mut gate, &peer, &b, Some("1010220")).await.is_err());
     let proof = begin(&mut gate, &peer, &b, number).await?;
+    assert!(gate.current_device(&peer).is_none());
     let old = serde_json::to_value(&proof)?;
     let compact = json!({"signature64":STANDARD.encode(&proof.signature)});
     assert!(serde_json::to_vec(&compact)?.len() < serde_json::to_vec(&old)?.len());
@@ -223,6 +224,10 @@ async fn exercise(
         .request(&peer, "login_complete", &compact)
         .await?
         .is_some());
+    let (verified_number, verified_key) = gate.current_device(&peer).context("missing device")?;
+    assert_eq!(Some(verified_number), number);
+    assert_eq!(verified_key, b.public_key());
+    assert!(gate.current_device(&new_peer).is_none());
     assert!(gate
         .request(&peer, "login_complete", &compact)
         .await
@@ -314,6 +319,7 @@ async fn exercise(
         .await?;
     view.lock().unwrap().identity_status = IdentityStatusV1::Suspended;
     assert!(gate.request(&peer, "result", &Value::Null).await.is_err());
+    assert!(gate.current_device(&peer).is_none());
     {
         let mut state = view.lock().unwrap();
         state.identity_status = IdentityStatusV1::Active;

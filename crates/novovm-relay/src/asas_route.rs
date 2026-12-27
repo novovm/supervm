@@ -55,7 +55,9 @@ struct Work {
     request: Request,
     reply: oneshot::Sender<Result<Vec<u8>>>,
 }
+use novovm_network::uca_devices::NumberedDevices;
 struct Handler {
+    devices: Arc<NumberedDevices>,
     uca_login: bool,
     wake: Arc<tokio::sync::Notify>,
     peers: BTreeMap<String, String>,
@@ -64,7 +66,12 @@ struct Handler {
 }
 impl NativeApplicationHandlerV1 for Handler {
     fn permits_application_carrier(&self, id: &str) -> bool {
-        self.uca_login && self.available.load(Ordering::Acquire) && self.peers.contains_key(id)
+        self.uca_login
+            && self.available.load(Ordering::Acquire)
+            && (self.peers.contains_key(id) || self.devices.registered(id).is_some()
+              // V8, application stream only. Pending slots allow a login challenge,
+              // never mailbox, worker access or a persistent principal.
+              || self.devices.has_pending())
     }
     fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(self.wake.clone())
@@ -73,7 +80,8 @@ impl NativeApplicationHandlerV1 for Handler {
         self.available.store(false, Ordering::Release);
     }
     fn request(&self, peer: AuthenticatedApplicationPeerV1, input: Vec<u8>) -> ApplicationFutureV1 {
-        let principal = self.peers.get(peer.id()).cloned();
+        let pinned = self.peers.get(peer.id()).cloned();
+        let devices = self.devices.clone();
         let queue = self.queue.clone();
         let available = self.available.clone();
         Box::pin(async move {
@@ -81,7 +89,7 @@ impl NativeApplicationHandlerV1 for Handler {
                 available.load(Ordering::Acquire) && peer.is_current(),
                 "ASAS unavailable or session retired"
             );
-            let principal = principal.context("ASAS node has no application grant")?;
+
             ensure!(
                 input.len() < MAX_FRAME_BYTES,
                 "ASAS application request budget"
@@ -102,6 +110,31 @@ impl NativeApplicationHandlerV1 for Handler {
                 .contains(&request.operation.as_str()),
                 "ASAS unsupported network operation"
             );
+            let number = if pinned.is_some() {
+                None
+            } else if let Some(n) = devices.registered(peer.id()) {
+                Some(n)
+            } else {
+                ensure!(
+                    devices.has_pending()
+                        && matches!(request.operation.as_str(), "login_begin" | "login_complete"),
+                    "ASAS node has no application grant"
+                );
+                None
+            };
+            if pinned.is_none() && request.operation == "login_begin" {
+                let n = request.input["uca_number"]
+                    .as_str()
+                    .context("missing number")?;
+                ensure!(
+                    devices.accepts_candidate(n, peer.id())
+                        && number.as_deref().is_none_or(|old| old == n),
+                    "ASAS number not permitted"
+                );
+            }
+            // Empty principal is restricted to the two login messages. Only the
+            // verified gate can promote it, never a request-supplied principal.
+            let principal = pinned.unwrap_or_default();
             if request.operation == "events" {
                 let object = request
                     .input
@@ -138,6 +171,8 @@ pub type ObservationAuthority = (
 type LoginObservation = Box<dyn FnMut(&str, Option<std::net::SocketAddr>) + Send>;
 
 pub struct RouteDriverV1 {
+    devices: Arc<NumberedDevices>,
+    numbers: BTreeMap<String, String>,
     binding: novovm_network::novorudp::stun::Mapping,
     wake: Arc<tokio::sync::Notify>,
     observe_login: Option<LoginObservation>,
@@ -152,17 +187,23 @@ impl RouteDriverV1 {
         worker: Worker,
         peers: BTreeMap<String, String>,
     ) -> (Self, NativeApplicationRouteV1) {
-        Self::with_admission(worker, peers, false)
+        Self::with_admission(worker, peers, false, Arc::default())
     }
     fn with_admission(
         worker: Worker,
         peers: BTreeMap<String, String>,
         uca_login: bool,
+        devices: Arc<NumberedDevices>,
     ) -> (Self, NativeApplicationRouteV1) {
         let (queue, receive) = mpsc::channel(MAX_JOBS);
         let available = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
+        let numbers = peers
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix("uca:")?.to_owned(), v.clone())))
+            .collect();
         let handler = Arc::new(Handler {
+            devices: devices.clone(),
             uca_login,
             wake: wake.clone(),
             peers,
@@ -171,6 +212,8 @@ impl RouteDriverV1 {
         });
         (
             Self {
+                devices,
+                numbers,
                 worker,
                 wake,
                 queue: receive,
@@ -200,6 +243,17 @@ impl RouteDriverV1 {
                 config.network_peers.clone(),
             ));
         };
+        let dir = config
+            .service_config
+            .with_extension("uca-devices")
+            .join(format!("{:x}", Sha256::digest(identity.public_key())));
+        let devices = NumberedDevices::open(
+            &dir,
+            config
+                .network_peers
+                .keys()
+                .filter_map(|key| key.strip_prefix("uca:")),
+        )?;
         // Worker::start checks the entry digest before its first await.
         // Both child handles kill on drop if the other initialization fails.
         let (worker, gate) = tokio::try_join!(
@@ -207,7 +261,12 @@ impl RouteDriverV1 {
             Worker::start(config),
             auth::LoginGate::start(authority, identity),
         )?;
-        let (mut driver, route) = Self::with_admission(worker, config.network_peers.clone(), true);
+        let (mut driver, route) = Self::with_admission(
+            worker,
+            config.network_peers.clone(),
+            true,
+            Arc::new(devices),
+        );
         driver.login = Some(gate);
         Ok((driver, route))
     }
@@ -249,7 +308,7 @@ impl RouteDriverV1 {
             BTreeMap::<[u8; 16], (String, AuthenticatedApplicationPeerV1, bool)>::new();
         loop {
             subscriptions.retain(|_, (_, peer, _)| peer.is_current());
-            let work = tokio::select! {
+            let mut work = tokio::select! {
                 _ = self.wake.notified() => {
                     for (_, peer, opted_in) in subscriptions.values() {
                         if *opted_in && peer.is_current() { peer.notify_change(LOCATOR_CHANGE); }
@@ -272,6 +331,14 @@ impl RouteDriverV1 {
             };
             if work.reply.is_closed() || !work.peer.is_current() {
                 continue;
+            }
+            let numbered = work.principal.is_empty();
+            if numbered {
+                if let Some(n) = self.devices.registered(work.peer.id()) {
+                    if let Some(p) = self.numbers.get(&n) {
+                        work.principal = p.clone();
+                    }
+                }
             }
             let operation = work.request.operation;
             let mut input = work.request.input;
@@ -373,6 +440,20 @@ impl RouteDriverV1 {
                     } else {
                         gate.request(&work.peer, operation, &input).await?
                     };
+                    if numbered && operation != "login_begin" {
+                        let (n, key) = gate
+                            .current_device(&work.peer)
+                            .context("numbered login required")?;
+                        let principal = self.numbers.get(n).context("no numbered grant")?;
+                        if operation == "login_complete" {
+                            self.devices.bind_verified(n, &work.peer, key)?;
+                        }
+                        ensure!(
+                            self.devices.registered(work.peer.id()).as_deref() == Some(n),
+                            "device not registered"
+                        );
+                        work.principal = principal.clone();
+                    }
                     if let Some(mut response) = authorized {
                         ensure!(work.peer.is_current(), "login session retired");
                         if compact {
@@ -429,6 +510,10 @@ impl RouteDriverV1 {
                     );
                 }
                 let subscribe = operation == "capabilities" && input["subscribeChanges"] == 1;
+                ensure!(
+                    !work.principal.is_empty() && (!numbered || self.login.is_some()),
+                    "missing verified principal"
+                );
                 stage = "worker";
                 let mut value = self
                     .worker

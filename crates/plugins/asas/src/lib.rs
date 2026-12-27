@@ -66,12 +66,18 @@ impl Config {
         ensure!(
             self.network_peers.len() <= 64
                 && self.network_peers.iter().all(|(node, principal)| {
-                    node.strip_prefix("novovm-mldsa65:").is_some_and(|hash| {
+                    (node.strip_prefix("uca:").is_some_and(|n| {
+                        self.uca_authority.is_some()
+                            && self.owner_uca_number.is_some()
+                            && !n.is_empty()
+                            && n.len() <= 32
+                            && n.bytes().all(|b| b.is_ascii_digit())
+                    }) || node.strip_prefix("novovm-mldsa65:").is_some_and(|hash| {
                         hash.len() == 64
                             && hash
                                 .bytes()
                                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                    }) && !principal.is_empty()
+                    })) && !principal.is_empty()
                         && principal.len() <= 200
                 }),
             "ASAS explicit authenticated node/principal bindings required"

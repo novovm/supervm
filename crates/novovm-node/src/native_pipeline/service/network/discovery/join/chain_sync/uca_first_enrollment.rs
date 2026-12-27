@@ -441,9 +441,12 @@ impl InstalledUcaAuthority {
         let Ok(grant) = self.read_current_device_grant(selector.clone()) else {
             return Ok(None);
         };
-        Ok((grant.height == address.certified_height
-            && grant.state_root == address.state_root
-            && grant.permits_device_at_observed_height(&selector, grant.revision))
+        Ok((novovm_network::uca_devices::matches_certified_grant(
+            &selector,
+            &grant,
+            address.certified_height,
+            address.state_root,
+        ))
         .then_some((address, grant)))
     }
 

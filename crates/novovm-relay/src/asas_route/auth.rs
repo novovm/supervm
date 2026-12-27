@@ -396,6 +396,18 @@ impl LoginGate {
         }
         response
     }
+    pub(super) fn current_device(
+        &self,
+        peer: &AuthenticatedApplicationPeerV1,
+    ) -> Option<(&str, &[u8])> {
+        let session = self
+            .sessions
+            .get(&(peer.id().to_owned(), peer.session_id()))?;
+        if !session.peer.is_current() || !peer.authenticates_mldsa65_key(&session.public_key) {
+            return None;
+        }
+        Some((session.number.as_deref()?, &session.public_key))
+    }
     pub(super) fn status(&self, peer: &AuthenticatedApplicationPeerV1) -> Value {
         match self
             .sessions
