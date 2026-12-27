@@ -38,8 +38,31 @@ const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 enum Enrollment {
     Headers,
+    First(novovm_protocol::native_query::UcaIdentityIdV1, Vec<u8>, u64),
     Origin(novovm_protocol::native_query::UcaIdentityIdV1),
     Paths(u64, PathBuf),
+}
+
+/// Read only the current self-device enrollment paths. The caller still
+/// verifies the retained signed request and grant against the certified state.
+pub fn follow_installed_first_enrollment(
+    path: &Path,
+    pin: &str,
+    identity: novovm_protocol::native_query::UcaIdentityIdV1,
+    device: Vec<u8>,
+    minimum: u64,
+) -> Result<()> {
+    ensure!(
+        minimum > 0 && device.len() == novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES,
+        "invalid enrollment device"
+    );
+    follow_on_stack(
+        path,
+        Some(pin),
+        None,
+        None,
+        Some(Enrollment::First(identity, device, minimum)),
+    )
 }
 
 pub fn follow_installed_registration(
@@ -765,6 +788,28 @@ impl Follower {
                     "verified_origin"
                 }
                 Enrollment::Headers => "verified_headers",
+                Enrollment::First(_, _, minimum) if tip.height < *minimum => {
+                    return Ok((None, true))
+                }
+                Enrollment::First(identity, device, _) => {
+                    self.emit(
+                        serde_json::json!({"event":"first_enrollment_header","height":tip.height}),
+                    )?;
+                    let found = uca_registration_evidence::fetch_first_paths(
+                        &mut self.cache,
+                        session,
+                        tip,
+                        &self.domain,
+                        identity,
+                        device,
+                    )
+                    .await?;
+                    if found {
+                        "first_enrollment_paths"
+                    } else {
+                        "first_enrollment_missing"
+                    }
+                }
                 Enrollment::Paths(height, _) if tip.height < *height => return Ok((None, true)),
                 Enrollment::Paths(height, request) => {
                     if tip.height > *height {

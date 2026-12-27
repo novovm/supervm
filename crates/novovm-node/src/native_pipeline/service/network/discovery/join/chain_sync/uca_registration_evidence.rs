@@ -32,6 +32,48 @@ const IDENTITY_BUDGET: CaptureBudget = CaptureBudget {
 
 // Prefetch only. The normal signed request and dual inclusion verifiers
 // remain the sole authorities for registration and number publication.
+/// The device and identity are lookup hints only. Never infer registration
+/// from these reads. A different inclusion root needs the historical reader.
+pub(super) async fn fetch_first_paths(
+    cache: &mut StateCache,
+    session: &mut QuerySession<'_>,
+    tip: ParentPoint,
+    domain: &MessageDomain,
+    id: &novovm_protocol::native_query::UcaIdentityIdV1,
+    device: &[u8],
+) -> Result<bool> {
+    use crate::native_pipeline::business::uca_application::ApplicationGrantAccessV1;
+    use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
+    let forward = identity_origin_key(domain.chain_id, &domain.genesis, id.as_str())?;
+    let Some(bytes) = cache.lookup(session, tip, &forward).await? else {
+        return Ok(false);
+    };
+    let origin = UcaOriginV1::from_bytes(&bytes)?;
+    ensure!(origin.height <= tip.height, "future enrollment origin");
+    if origin.height != tip.height {
+        return Ok(false);
+    }
+    let reverse = origin_identity_key(domain.chain_id, &domain.genesis, origin)?;
+    ensure!(
+        cache.lookup(session, tip, &reverse).await?.as_deref() == Some(id.as_str().as_bytes()),
+        "different enrollment mapping"
+    );
+    let selector = ApplicationGrantSelectorV1::novonet_self_device(
+        domain.chain_id,
+        domain.genesis,
+        id.clone(),
+        device,
+    );
+    let access = ApplicationGrantAccessV1::new(selector)?;
+    // ApplicationGrantAccessV1 includes the owner identity declarations.
+    for entry in access.declarations() {
+        cache
+            .lookup_witness(session, tip, &entry.key, entry.may_delete)
+            .await?;
+    }
+    Ok(true)
+}
+
 pub(super) async fn fetch_paths(
     cache: &mut StateCache,
     session: &mut QuerySession<'_>,

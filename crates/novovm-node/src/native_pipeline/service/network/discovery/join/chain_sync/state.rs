@@ -54,6 +54,16 @@ impl StateCache {
         tip: ParentPoint,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        self.lookup_witness(session, tip, key, false).await
+    }
+
+    pub(super) async fn lookup_witness(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        tip: ParentPoint,
+        key: &[u8],
+        may_delete: bool,
+    ) -> Result<Option<Vec<u8>>> {
         use crate::native_pipeline::state::tree::{lookup_child, read_state_value};
         let mut hash = tip.state_root;
         let mut ancestry = Vec::new();
@@ -62,31 +72,50 @@ impl StateCache {
                 ancestry.len() <= 256 * STATE_BRANCH_BYTES,
                 "registration path too deep"
             );
-            let bytes = match self.read_node(&hash)? {
-                Some(bytes) => bytes,
-                None => {
-                    let StateNodePayload(bytes) = fetch_node(
-                        session,
-                        StateNodeSelector {
-                            height: tip.height,
-                            root: tip.state_root,
-                            hash,
-                            ancestry: ancestry.clone(),
-                        },
-                    )
-                    .await?;
-                    self.store_executed_node(&hash, &bytes)?;
-                    self.downloaded += 1;
-                    bytes
-                }
-            };
+            let bytes = self.path_node(session, tip, hash, &ancestry).await?;
             let Some(child) = lookup_child(&hash, &bytes, key)? else {
                 break;
             };
+            // OwnedStateInput::capture needs the sibling on each traversed
+            // edge of a deletable grant page, never its whole subtree.
+            let children = if may_delete {
+                state_node_children(&hash, &bytes)?
+            } else {
+                None
+            };
             ancestry.extend(bytes);
+            if let Some([left, right]) = children {
+                let sibling = if child == left { right } else { left };
+                self.path_node(session, tip, sibling, &ancestry).await?;
+            }
             hash = child;
         }
         read_state_value(self, tip.state_root, key)
+    }
+
+    async fn path_node(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        tip: ParentPoint,
+        hash: NodeHash,
+        ancestry: &[u8],
+    ) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.read_node(&hash)? {
+            return Ok(bytes);
+        }
+        let StateNodePayload(bytes) = fetch_node(
+            session,
+            StateNodeSelector {
+                height: tip.height,
+                root: tip.state_root,
+                hash,
+                ancestry: ancestry.to_vec(),
+            },
+        )
+        .await?;
+        self.store_executed_node(&hash, &bytes)?;
+        self.downloaded += 1;
+        Ok(bytes)
     }
 
     pub(super) async fn sync(
