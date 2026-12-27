@@ -1357,6 +1357,12 @@ impl NativeLocatorDiscoveryV1 {
         self.validate()?;
         uca_locator_slot(address)?;
         let authorized = &authorized;
+        // Hints never leave this one number lookup. A slow directory can fetch
+        // the signed record first, then still enumerate its own keys from zero.
+        let hint = std::sync::OnceLock::<Vec<u8>>::new();
+        let hint = &hint;
+        let signed = std::sync::atomic::AtomicBool::new(false);
+        let signed = &signed;
         let readers = self
             .seeds
             .iter()
@@ -1364,61 +1370,99 @@ impl NativeLocatorDiscoveryV1 {
             .map(|(index, seed)| async move {
                 let started = tokio::time::Instant::now();
                 let trace = |event| lookup_trace(index + 1, event, started.elapsed());
-                let budget = DirectoryBudget::default();
-                let read = async {
-                    let mut after = [0; 32];
-                    loop {
-                        let (mut stream, channel, instance) = self
-                            .open_directory(scope, identity, seed, None, Some(&budget))
-                            .await?;
-                        trace("uca-opened");
-                        let mut client = DiscoveryClient::from_authenticated_node_locators_v1(
-                            &mut stream,
-                            channel,
-                            instance,
-                        )?;
-                        while client.can_read_uca_locator_v2() {
-                            let Some(key) = client.next_uca_locator_key_v2(address, after).await?
-                            else {
-                                trace("uca-no-more-keys");
-                                finish_verified_locator_lookup(client.close()).await?;
-                                return Ok::<_, anyhow::Error>(None);
+                let mut pending = None;
+                let mut after = [0; 32];
+                let mut resumed = false;
+                loop {
+                    let budget = DirectoryBudget::default();
+                    let read = async {
+                        loop {
+                            let (mut stream, channel, instance) = self
+                                .open_directory(scope, identity, seed, None, Some(&budget))
+                                .await?;
+                            trace("uca-opened");
+                            let mut client = DiscoveryClient::from_authenticated_node_locators_v1(
+                                &mut stream,
+                                channel,
+                                instance,
+                            )?;
+                            let mut suggested = if after == [0; 32] {
+                                hint.get().cloned()
+                            } else {
+                                None
                             };
-                            after = node_owner_id_v1(&key)?;
-                            trace("uca-key");
-                            let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
-                                trace("uca-missing");
-                                continue;
-                            };
-                            trace("uca-record");
-                            if let Ok(record) = decode_uca_node_locator_v2(
-                                &wire.ciphertext,
-                                &key,
-                                self.pins(),
-                                address,
-                                now_ms()?,
-                                identity,
-                            )
-                            .inspect_err(|err| trace(locator_failure(err)))
-                            {
-                                if record.sequence != wire.revision {
-                                    trace("uca-revision");
-                                } else if self.validate_service_routes(&record).is_err() {
-                                    trace("uca-route");
+                            while client.can_read_uca_locator_v2() {
+                                let key = if let Some(key) =
+                                    pending.take().or_else(|| suggested.take())
+                                {
+                                    trace("uca-key-hint");
+                                    key
+                                } else if let Some(key) =
+                                    client.next_uca_locator_key_v2(address, after).await?
+                                {
+                                    after = node_owner_id_v1(&key)?;
+                                    let _ = hint.set(key.clone());
+                                    trace("uca-key");
+                                    key
                                 } else {
-                                    trace("uca-signed");
-                                    if !authorized(&record.relay_public_key)? {
-                                        continue;
-                                    }
+                                    trace("uca-no-more-keys");
                                     finish_verified_locator_lookup(client.close()).await?;
-                                    return Ok(Some(record));
+                                    return Ok::<_, anyhow::Error>(None);
+                                };
+                                pending = Some(key.clone());
+                                let wire = client.get_uca_locator_v2(address, &key).await?;
+                                pending = None;
+                                let Some(wire) = wire else {
+                                    trace("uca-missing");
+                                    continue;
+                                };
+                                trace("uca-record");
+                                if let Ok(record) = decode_uca_node_locator_v2(
+                                    &wire.ciphertext,
+                                    &key,
+                                    self.pins(),
+                                    address,
+                                    now_ms()?,
+                                    identity,
+                                )
+                                .inspect_err(|err| trace(locator_failure(err)))
+                                {
+                                    if record.sequence != wire.revision {
+                                        trace("uca-revision");
+                                    } else if self.validate_service_routes(&record).is_err() {
+                                        trace("uca-route");
+                                    } else {
+                                        trace("uca-signed");
+                                        signed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        if !authorized(&record.relay_public_key)? {
+                                            continue;
+                                        }
+                                        finish_verified_locator_lookup(client.close()).await?;
+                                        return Ok(Some(record));
+                                    }
                                 }
                             }
+                            finish_verified_locator_lookup(client.close()).await?;
                         }
-                        finish_verified_locator_lookup(client.close()).await?;
+                    };
+                    let result = budget.run(read).await.inspect_err(|_| trace("uca-timeout"));
+                    let interrupted = match &result {
+                        Err(_) => true,
+                        Ok(Err(e)) => is_service_transport_failure(e),
+                        _ => false,
+                    };
+                    // One read-only continuation on a fresh authenticated stream.
+                    // Never retry an invalid reply or reset a lease or page cursor.
+                    if resumed
+                        || !interrupted
+                        || signed.load(std::sync::atomic::Ordering::Relaxed)
+                        || (pending.is_none() && hint.get().is_none())
+                    {
+                        return result;
                     }
-                };
-                budget.run(read).await.inspect_err(|_| trace("uca-timeout"))
+                    trace("uca-resume-read");
+                    resumed = true;
+                }
             });
         let mut readers = readers.collect::<FuturesUnordered<_>>();
         while let Some(outcome) = readers.next().await {
