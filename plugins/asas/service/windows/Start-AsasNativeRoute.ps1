@@ -131,10 +131,35 @@ if ($InspectOnly) {
     return
 }
 
+# The Node broker holds this file open for its whole lifetime. A competing
+# broker uses exclusive create, so it cannot replace a stale file in place.
+function Restore-BrokerLock([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return $true }
+    if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected lock link' }
+    try { $stream = [IO.File]::Open($Path,'Open','Read','None') }
+    catch [IO.IOException] { return $false }
+    try {
+        if ($stream.Length -gt 64) { throw 'Invalid lock length' }
+        $reader = [IO.StreamReader]::new($stream)
+        if ($reader.ReadToEnd() -cnotmatch '\A\{"pid":([1-9][0-9]*)\}\z') { throw 'Invalid lock owner' }
+        $ownerId = [int]$Matches[1]
+        try {
+            $owner = [Diagnostics.Process]::GetProcessById($ownerId)
+            $owner.Dispose()
+            return $false
+        } catch [ArgumentException] { } # Only a missing PID permits recovery.
+    } finally { $stream.Dispose() }
+    [IO.File]::Move($Path, "$Path.orphan-$ownerId-$([guid]::NewGuid())")
+    return $true
+}
+
+$brokerLock = Join-Path $Root 'tasks/owner.lock'
+$restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
 $child = $null
 $bound = $null
 try {
+    $guard = [IO.File]::Open((Join-Path $Root '.route-supervisor'),'OpenOrCreate','ReadWrite','None')
     Register-ObjectEvent ([Net.NetworkInformation.NetworkChange]) NetworkAddressChanged -SourceIdentifier asas.ip
     foreach ($kind in 'Changed','Created','Renamed','Deleted') {
         Register-ObjectEvent $files $kind -SourceIdentifier "asas.$kind"
@@ -177,6 +202,12 @@ try {
             $elapsed = [Diagnostics.Stopwatch]::StartNew()
         } else { $retrySeconds = 2 }
         if (!$child -and $next) {
+            if (!(Restore-BrokerLock $brokerLock)) {
+                Start-Sleep -Seconds $restartDelay
+                $restartDelay = [Math]::Min(60, 2 * $restartDelay)
+                continue
+            }
+            $uptime = [Diagnostics.Stopwatch]::StartNew()
             $spec = @{version=1; listen=$next; advertised=$next} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($policy,$spec)
             & $exe --set-self-owned-native $config $policy | Out-Null
@@ -195,7 +226,13 @@ try {
                 $code = $child.ExitCode
                 "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) exit=$code" |
                     Add-Content (Join-Path $logs 'native-address.log')
-                exit $code
+                Unregister-Event asas.exit
+                $child.Dispose()
+                $child = $null
+                if ($uptime.Elapsed.TotalSeconds -ge 60) { $restartDelay = 1 }
+                Start-Sleep -Seconds $restartDelay
+                $restartDelay = [Math]::Min(60, 2 * $restartDelay)
+                break
             }
             if ($retry) {
                 $remaining = [int][Math]::Ceiling($retrySeconds - $elapsed.Elapsed.TotalSeconds)
@@ -226,5 +263,6 @@ try {
 } finally {
     Get-EventSubscriber | Where-Object SourceIdentifier -like 'asas.*' | Unregister-Event
     $files.Dispose()
+    if ($guard) { $guard.Dispose() }
     if ($child) { $child.Dispose() }
 }
