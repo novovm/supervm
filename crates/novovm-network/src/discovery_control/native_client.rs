@@ -21,6 +21,7 @@ async fn paired_selection_or_directory<T>(
     offer: impl std::future::Future<Output = Result<Option<T>>>,
     directory: impl std::future::Future<Output = Result<T>>,
     delay: Duration,
+    redundant: impl FnOnce(&T) -> Result<bool>,
 ) -> Result<T> {
     tokio::pin!(offer, directory);
     tokio::select! {
@@ -38,6 +39,10 @@ async fn paired_selection_or_directory<T>(
             None => directory.await,
         },
         result = &mut directory => match result {
+            // A directory result for the very same carrier cannot improve
+            // a live selection. Keep its verified fallback until the original
+            // offer budget ends. Never mask an invalid invitation.
+            Ok(value) if redundant(&value)? => Ok(offer.await?.unwrap_or(value)),
             Ok(value) => Ok(value),
             Err(error) => offer.await?.ok_or(error),
         }
@@ -1923,7 +1928,18 @@ impl NativeLocatorDiscoveryV1 {
             } else {
                 budget
             };
-        let selected = paired_selection_or_directory(paired, directory, delay).await?;
+        let selected = paired_selection_or_directory(paired, directory, delay, |(record, _)| {
+            if NativeMailboxEndpointV7::from_record(record)?.is_some() {
+                return Ok(false);
+            }
+            Ok(
+                NativeCarrierMailboxEndpointV8::from_record(record)?.is_some_and(|route| {
+                    let addr = route.iroh.address;
+                    addr.endpoint_key == key && addr.direct.is_empty() && addr.relays == self.relays
+                }),
+            )
+        })
+        .await?;
         scope.check_authority()?;
         ensure!(
             std::time::Instant::now() < deadline && selected.0.expires_at_ms > now_ms()?,
@@ -2133,15 +2149,18 @@ mod tests {
     async fn paired_selection_skips_unneeded_lookup_and_preserves_rejection() {
         let unused = || async { panic!("directory should not start") };
         assert_eq!(
-            paired_selection_or_directory(async { Ok(Some(1)) }, unused(), Duration::ZERO)
-                .await
-                .unwrap(),
+            paired_selection_or_directory(async { Ok(Some(1)) }, unused(), Duration::ZERO, |_| Ok(
+                false
+            ))
+            .await
+            .unwrap(),
             1
         );
         assert!(paired_selection_or_directory::<u8>(
             async { anyhow::bail!("invalid signature") },
             unused(),
-            Duration::ZERO
+            Duration::ZERO,
+            |_| Ok(false)
         )
         .await
         .is_err());
@@ -2151,7 +2170,12 @@ mod tests {
     async fn paired_selection_overlaps_stall_and_keeps_live_offer() -> Result<()> {
         let selected = tokio::time::timeout(
             Duration::from_secs(1),
-            paired_selection_or_directory(std::future::pending(), async { Ok(2) }, Duration::ZERO),
+            paired_selection_or_directory(
+                std::future::pending(),
+                async { Ok(2) },
+                Duration::ZERO,
+                |_| Ok(false),
+            ),
         )
         .await??;
         assert_eq!(selected, 2);
@@ -2163,11 +2187,39 @@ mod tests {
                     tx.send(3).unwrap();
                     anyhow::bail!("directory unavailable")
                 },
-                Duration::ZERO
+                Duration::ZERO,
+                |_| Ok(false)
             )
             .await?,
             3
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_carrier_retains_selection_without_masking_rejection() -> Result<()> {
+        for (outcome, expected) in [
+            (Ok(Some(7)), Some(7)),
+            (Ok(None), Some(3)),
+            (Err(anyhow::anyhow!("rejected")), None),
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let selected = paired_selection_or_directory(
+                async { rx.await? },
+                async {
+                    tx.send(outcome).unwrap();
+                    Ok(3)
+                },
+                Duration::ZERO,
+                |_| Ok(true),
+            )
+            .await;
+            match selected {
+                Ok(n) => assert_eq!(Some(n), expected),
+                Err(e) if e.to_string() == "rejected" => assert_eq!(expected, None),
+                _ => panic!("unexpected selection"),
+            }
+        }
         Ok(())
     }
 
