@@ -331,6 +331,32 @@ pub async fn dial_cached<T>(
     Err(anyhow::Error::new(NativePathUnavailable))
 }
 
+/// Overlap a signed native probe with physical carrier setup. Neither future
+/// may issue an application login. A ready stream is retained, not redialled,
+/// while the bounded native handshake resolves any challenged denial.
+pub enum TransportChoice<N, C> {
+    Native(N),
+    Carrier(C),
+}
+
+pub async fn select_paths<N, C>(
+    native: impl std::future::Future<Output = Result<Option<N>>>,
+    carrier: impl std::future::Future<Output = Result<C>>,
+) -> Result<TransportChoice<N, C>> {
+    tokio::pin!(native, carrier);
+    tokio::select! {
+        biased;
+        direct = &mut native => match direct? {
+            Some(path) => Ok(TransportChoice::Native(path)),
+            None => carrier.await.map(TransportChoice::Carrier),
+        },
+        stream = &mut carrier => match native.await? {
+            Some(path) => Ok(TransportChoice::Native(path)),
+            None => stream.map(TransportChoice::Carrier),
+        },
+    }
+}
+
 /// Race transport work only. No login, subscription or user request is
 /// started by this selector. A late denial is never converted to fallback.
 pub enum Selected<T, U> {
@@ -817,6 +843,46 @@ mod tests {
         s.reset();
         assert_eq!(s.wake_delay(None, 0), PULSE_INTERVAL / 4);
     }
+    #[tokio::test]
+    async fn physical_dial_overlaps_probe_and_is_consumed_once() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let paths = select_paths(
+            async {
+                rx.await?;
+                Ok(None::<()>)
+            },
+            async {
+                tx.send(()).unwrap();
+                Ok(42)
+            },
+        );
+        let selected = tokio::time::timeout(Duration::from_secs(1), paths)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(selected, TransportChoice::Carrier(42)));
+    }
+
+    #[tokio::test]
+    async fn carrier_cannot_mask_denial_or_delay_a_native_winner() {
+        let denied = select_paths::<(), ()>(
+            async {
+                tokio::task::yield_now().await;
+                anyhow::bail!("denied")
+            },
+            async { Ok(()) },
+        )
+        .await;
+        assert!(matches!(denied, Err(e) if e.to_string() == "denied"));
+        let selected = select_paths(
+            async { Ok(Some(7)) },
+            std::future::poll_fn(|_| -> std::task::Poll<Result<()>> { panic!("unexpected dial") }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(selected, TransportChoice::Native(7)));
+    }
+
     #[tokio::test]
     async fn invitation_cannot_override_a_challenged_rejection() {
         use std::sync::atomic::{AtomicBool, Ordering};

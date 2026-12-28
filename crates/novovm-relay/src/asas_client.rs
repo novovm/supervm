@@ -1369,37 +1369,47 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let native = if invited { None } else { novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)? };
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
                     let has_backup = carrier_fallback_route(&config, &record).is_ok();
-                    if let Some(addr) = native.as_ref().map(|route| route.address).filter(|addr| {
+                    let direct = native.as_ref().map(|route| route.address).filter(|addr| {
                         !has_backup || (Some(*addr) != cached && Some(*addr) != config.server_address)
-                    }) {
-                        eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
-                        if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr, has_backup).await? {
-                            ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                            eprintln!("ASAS B transport selected: native-udp");
-                            if let Some(uca) = &config.uca {
-                                client.login(&config, uca, &identity).await?;
-                                restore_hint();
-                                remember_direct(&config, identity.public_key(), addr);
-                            }
-                            // Login or IPC failure must never replay on a carrier.
-                            return client.serve_stdio().await;
-                        }
-                    }
-                    let address = carrier_fallback_route(&config, &record)?;
-                    let relay_config = if scope.is_relay_only() {
+                    });
+                    let relay_config = if !has_backup || scope.is_relay_only() {
                         None
                     } else {
                         Some(discovery.carrier_config()?.with_relay_only()?)
                     };
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
-                        ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        let (stream, path, pending) = match selected {
-                            Some((stream, path, pending)) => (stream, path, Some(pending)),
-                            None => {
-                                let lane = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
-                                let path = lane.path_observer();
-                                (lane.into(), path, None)
+                        let probe = async {
+                            let Some(addr) = direct else { return Ok(None) };
+                            eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
+                            Ok(ClientOwnerV1::try_discovered_native(&config, &identity, addr, has_backup)
+                                .await?.map(|client| (client, addr)))
+                        };
+                        let dial = async {
+                            let address = carrier_fallback_route(&config, &record)?;
+                            ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
+                            eprintln!("route-ms carrier-dial={}", started.elapsed().as_millis());
+                            Ok(match selected {
+                                Some((stream, path, pending)) => (stream, path, Some(pending)),
+                                None => {
+                                    let lane = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                                    let path = lane.path_observer();
+                                    (lane.into(), path, None)
+                                }
+                            })
+                        };
+                        let transport = paired::select_paths(probe, dial).await?;
+                        ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
+                        let (stream, path, pending) = match transport {
+                            paired::TransportChoice::Carrier(stream) => stream,
+                            paired::TransportChoice::Native((mut client, addr)) => {
+                                eprintln!("ASAS B transport selected: native-udp");
+                                if let Some(uca) = &config.uca {
+                                    client.login(&config, uca, &identity).await?;
+                                    restore_hint();
+                                    remember_direct(&config, identity.public_key(), addr);
+                                }
+                                return client.serve_stdio().await;
                             }
                         };
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
