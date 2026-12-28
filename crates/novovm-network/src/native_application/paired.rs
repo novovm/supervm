@@ -476,6 +476,97 @@ pub async fn refresh_control<T, V>(
     }
 }
 
+async fn fresh_private_pair(
+    observed: crate::novorudp::stun::Mapping,
+    at: Instant,
+    address: SocketAddr,
+    refresh_tx: &tokio::sync::mpsc::Sender<PrivateRefresh>,
+) -> Option<(SocketAddr, Instant)> {
+    let delay = (PRIVATE_TTL / 3).saturating_sub(at.elapsed());
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let start = Instant::now();
+    let own = observed.refresh_local_candidate().await?;
+    if own.ip() == address.ip() || !own.is_ipv4() || own.port() < 1024 {
+        return None;
+    }
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    refresh_tx.try_send((own, start, reply)).ok()?;
+    Some((answer.await.ok()??, start))
+}
+
+/// The mapping can already be several seconds old when the carrier finishes
+/// login. Start the single refresh while the original socket handles a slow
+/// UDP handshake. This never dials, authorizes, or polls a second reader.
+pub struct PrivateProbe {
+    observed: crate::novorudp::stun::Mapping,
+    address: SocketAddr,
+    at: Instant,
+    expires: u64,
+}
+
+impl PrivateProbe {
+    pub fn from_flight(
+        flight: &RecoveryFlight,
+        address: SocketAddr,
+        sequence: u64,
+        expires: Option<u64>,
+        hint: Option<(SocketAddr, u64, Instant)>,
+    ) -> Option<Self> {
+        let (peer, seq, at) = hint?;
+        if !flight.private_path || address != peer || sequence != seq || at.elapsed() >= PRIVATE_TTL
+        {
+            return None;
+        }
+        Some(Self {
+            observed: flight.handoff.as_ref()?.mapping(),
+            address,
+            at,
+            expires: expires?,
+        })
+    }
+
+    pub async fn run<T>(
+        self,
+        refresh_tx: &tokio::sync::mpsc::Sender<PrivateRefresh>,
+        handshake: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<(T, Option<u64>)> {
+        let refresh = fresh_private_pair(self.observed, self.at, self.address, refresh_tx);
+        overlap_private_refresh(self.address, self.expires, handshake, refresh).await
+    }
+}
+
+async fn overlap_private_refresh<T>(
+    address: SocketAddr,
+    expires: u64,
+    handshake: impl std::future::Future<Output = Result<T>>,
+    refresh: impl std::future::Future<Output = Option<(SocketAddr, Instant)>>,
+) -> Result<(T, Option<u64>)> {
+    tokio::pin!(handshake);
+    let observed = tokio::select! {
+        biased;
+        result = &mut handshake => return Ok((result?, None)),
+        value = refresh => value,
+    };
+    let clock = crate::product_rendezvous_daemon::now_ms();
+    // Complete any challenged exchange even when the route changed. Never
+    // mask a denial, resurrect an expired tuple, or renew a different one.
+    let transport = handshake.await?;
+    let now = clock?;
+    let Some((next, measured)) = observed.filter(|_| now < expires) else {
+        return Ok((transport, None));
+    };
+    let until = renewed_private_expiry(
+        address,
+        Some(next),
+        measured.elapsed(),
+        crate::product_rendezvous_daemon::now_ms()?,
+    )
+    .context("changed private binding")?;
+    Ok((transport, Some(until)))
+}
+
 /// One lease for a transport candidate. The owner supplies just the service
 /// authorization future. STUN shares the handshaking socket's reader, and a
 /// matching, fresh observation may renew only the original private mapping.
@@ -525,18 +616,7 @@ impl CandidateLease {
         } = self;
         let renew = async {
             let (observed, at) = measurement?;
-            let delay = (PRIVATE_TTL / 3).saturating_sub(at.elapsed());
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            let start = Instant::now();
-            let own = observed.refresh_local_candidate().await?;
-            if own.ip() == address.ip() || !own.is_ipv4() || own.port() < 1024 {
-                return None;
-            }
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            refresh_tx.try_send((own, start, reply)).ok()?;
-            Some((answer.await.ok()??, start))
+            fresh_private_pair(observed, at, address, refresh_tx).await
         };
         tokio::pin!(authorization, renew);
         let deadline = Instant::now() + DEADLINE;
@@ -801,6 +881,51 @@ mod tests {
             15_001,
             Duration::ZERO
         ));
+    }
+
+    #[tokio::test]
+    async fn private_probe_never_waits_for_a_refresh_or_masks_denial() -> Result<()> {
+        let addr = "192.0.2.14:4600".parse()?;
+        let fast = overlap_private_refresh(addr, u64::MAX, async { Ok(7) }, async {
+            panic!("completed handshake must not wait for STUN")
+        });
+        assert_eq!(fast.await?, (7, None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let denied = overlap_private_refresh(
+            addr,
+            u64::MAX,
+            async {
+                rx.await?;
+                Err::<(), _>(anyhow::anyhow!("rejected"))
+            },
+            async {
+                tx.send(()).unwrap();
+                Some((addr, Instant::now()))
+            },
+        );
+        assert_eq!(denied.await.unwrap_err().to_string(), "rejected");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_probe_renews_only_a_matching_live_pair() -> Result<()> {
+        let addr = "192.0.2.14:4600".parse()?;
+        let moved = "192.0.2.14:4601".parse()?;
+        let run = async |expires, next| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            overlap_private_refresh(addr, expires, async { Ok(rx.await?) }, async {
+                tx.send(7).unwrap();
+                Some((next, Instant::now()))
+            })
+            .await
+        };
+        let now = crate::product_rendezvous_daemon::now_ms()?;
+        let (transport, expiry) = run(now + 5000, addr).await?;
+        assert_eq!(transport, 7);
+        assert!(expiry.is_some_and(|until| until > now + 5000));
+        assert_eq!(run(0, addr).await?, (7, None));
+        assert!(run(u64::MAX, moved).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

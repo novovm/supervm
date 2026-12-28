@@ -461,6 +461,14 @@ pub async fn refresh_paired_path(
 /// Opaque remainder of a single binding race. No further requests are scheduled.
 pub struct Handoff(pub(crate) SocketAddr, pub(crate) Bindings);
 
+impl Handoff {
+    /// Share only the measurement handle. The endpoint that accepts this
+    /// handoff retains the socket, outstanding transactions and sole reader.
+    pub(crate) fn mapping(&self) -> Mapping {
+        self.1.handle.clone()
+    }
+}
+
 /// Sole reader before the socket passes to NativeEndpoint. No additional
 /// port, listener, polling timer or registration. Drop cancels the race.
 pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr> {

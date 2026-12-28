@@ -2466,6 +2466,13 @@ impl<'a> ClientOwnerV1<'a> {
                         flight.private_path = route.paired_lane
                             && private_hint.is_some_and(|(peer, _, _)| peer == addr);
                         let result = {
+                            let early_refresh = paired::PrivateProbe::from_flight(
+                                &flight,
+                                addr,
+                                route.sequence,
+                                route.expires,
+                                private_hint,
+                            );
                             let mut no_retry = None;
                             let attempt = ClientOwnerV1::probe_native_transport(
                                 cfg,
@@ -2477,7 +2484,21 @@ impl<'a> ClientOwnerV1<'a> {
                                 &mut no_retry,
                             );
                             tokio::pin!(attempt);
-                            if !route.paired_lane
+                            if let Some(lease) = early_refresh {
+                                match lease.run(&refresh_tx, &mut attempt).await {
+                                    Ok((client, renewed)) => {
+                                        if let Some(until) = renewed {
+                                            route.expires = Some(until);
+                                            // The same socket already received its fresh
+                                            // observation. Don't start a second exchange.
+                                            private_hint = None;
+                                            eprintln!("ASAS probe refreshed");
+                                        }
+                                        Ok(client)
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            } else if !route.paired_lane
                                 && (pending.is_some() || Instant::now() >= refresh_at)
                             {
                                 let read = pending.get_or_insert_with(lookup);
