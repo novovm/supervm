@@ -194,7 +194,7 @@ fn apply_certified_private_payment(
     } = certified;
     let evidence = private_payment_evidence(store_domain.chain_id, &header);
     let verification = PrivatePaymentVerification {
-        rules: rules.bind_execution(*header.execution_context())?,
+        rules: rules.bind_certified_replay(*header.execution_context())?,
         facade: Arc::new(facade),
         library_sha256: profile.library_sha256.to_ascii_lowercase(),
     };
@@ -268,7 +268,8 @@ fn certified_private_payment_header(
     )?;
     ensure!(
         is_payment_profile(header.execution_context())
-            && header.execution_context().effect_contract == rules.effect_contract(),
+            && committed_business_rules(header.execution_context())
+                == private_payment_business_rules(rules, domain.protocol),
         "certified block does not use these private NOV payment rules"
     );
 
@@ -347,6 +348,7 @@ mod uca32_pins;
 pub struct InstalledNovRecipientState {
     headers: PathBuf,
     nodes: SnapshotNodes,
+    branch_index: crate::native_pipeline::state::tree::capacity::BranchIndex,
     verifier: FinalityVerifier,
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
@@ -357,6 +359,9 @@ pub struct InstalledNovRecipientState {
     anchor: ParentPoint,
     tip: ParentPoint,
     tip_execution: Option<BatchContext>,
+    // Rebuilt from the verified prefix on every open. A later registration
+    // header alone does not describe which payment rule is in force.
+    upgraded_payment_seen: bool,
     approved_payment_activation: Option<BusinessActivation>,
 }
 
@@ -402,6 +407,7 @@ impl InstalledNovRecipientState {
         let mut session = Self {
             headers,
             nodes,
+            branch_index: Default::default(),
             verifier,
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
@@ -412,6 +418,7 @@ impl InstalledNovRecipientState {
             anchor,
             tip: anchor,
             tip_execution: None,
+            upgraded_payment_seen: false,
             approved_payment_activation: None,
         };
         // Check the complete local chain on startup, including gaps. Later
@@ -437,7 +444,11 @@ impl InstalledNovRecipientState {
         if let Some(minimum) = self.minimum {
             minimum.check(tip)?;
         }
-        self.tip_execution = Some(*header.execution_context());
+        let context = header.execution_context();
+        self.upgraded_payment_seen |= is_payment_profile(context)
+            && context.semantic_version
+                == crate::native_pipeline::consensus::business_activation::B2_CAPACITY_VERSION;
+        self.tip_execution = Some(*context);
         self.tip = tip;
         Ok(())
     }
@@ -479,12 +490,38 @@ impl InstalledNovRecipientState {
         read_private_nov_input_paths(&self.nodes, public, consumed)
     }
 
-    /// Resolve the approved V17 rules before constructing public inputs.
-    /// The normal signing path rechecks the parent and certificate.
+    /// Open an independent session on the exact runtime already authenticated
+    /// by this installed profile. The caller must still check prover capability
+    /// and bind the certified parent before creating a proof.
+    pub fn b2_proof_session(&self) -> Result<NovPaymentProofSession> {
+        NovPaymentProofSession::require_adaptive_runtime(&self.runtime)?;
+        NovPaymentProofSession::new(&self.runtime)
+    }
+
+    /// Authenticate the suite, then select the common capacity from the
+    /// exact certified parent before inspecting any individual note or key.
+    pub fn verified_b2_rules<'a>(
+        &mut self,
+        genesis: &crate::native_pipeline::consensus::business_activation::GenesisB2,
+        certificate: &'a crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+    ) -> Result<PrivateNovPaymentRules<'a>> {
+        self.verified_upgrade_rules(genesis, certificate, true)
+    }
+
+    /// Legacy fixed-profile reads cannot authorize an adaptive certificate.
     pub fn verified_path8_rules<'a>(
         &mut self,
         genesis: &crate::native_pipeline::consensus::business_activation::GenesisB2,
         certificate: &'a crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+    ) -> Result<PrivateNovPaymentRules<'a>> {
+        self.verified_upgrade_rules(genesis, certificate, false)
+    }
+
+    fn verified_upgrade_rules<'a>(
+        &mut self,
+        genesis: &crate::native_pipeline::consensus::business_activation::GenesisB2,
+        certificate: &'a crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+        adaptive: bool,
     ) -> Result<PrivateNovPaymentRules<'a>> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
@@ -494,9 +531,25 @@ impl InstalledNovRecipientState {
                 && self.protocol_commitment == genesis.protocol,
             "wallet domain differs from V17 manifest"
         );
-        let rules = genesis.validate_path8(certificate)?;
+        let rules = genesis.validate_payment_upgrade(certificate, adaptive)?;
+        ensure!(
+            adaptive || self.tip.height >= certificate.activation.context.height,
+            "legacy fixed B2 profiles are restricted to finalized history"
+        );
         self.verify_private_payment_activation(&rules, certificate)?;
-        Ok(rules)
+        if adaptive {
+            NovPaymentProofSession::require_adaptive_runtime(&self.runtime)?;
+        }
+        self.payment_rules_at(&rules, self.tip.state_root, PacketBudget::default())
+    }
+
+    fn payment_rules_at<'a>(
+        &mut self,
+        rules: &PrivateNovPaymentRules<'a>,
+        root: [u8; 32],
+        budget: PacketBudget,
+    ) -> Result<PrivateNovPaymentRules<'a>> {
+        rules.for_parent(&mut self.branch_index, &self.nodes, root, budget.max_bytes)
     }
 
     /// Return the complete certified parent for routing this exact spend.
@@ -606,7 +659,16 @@ impl InstalledNovRecipientState {
     ) -> Result<()> {
         self.refresh_private_spend_anchor(public)?;
         rules.wallet_parameters(public)?;
+        self.require_current_payment_profile(rules)?;
         self.verify_private_payment_activation(rules, activation)
+    }
+
+    fn require_current_payment_profile(&self, rules: &PrivateNovPaymentRules<'_>) -> Result<()> {
+        ensure!(
+            !rules.uses_path8() && (!self.upgraded_payment_seen || rules.adaptive_b2()),
+            "a superseded private payment profile cannot authorize a new spend"
+        );
+        rules.require_capacity_root(self.tip.state_root)
     }
 
     fn verify_private_payment_activation(
@@ -652,7 +714,7 @@ impl InstalledNovRecipientState {
             boundary <= self.tip.height
                 && (tip_rules == next
                     || (next.semantic_version
-                        == crate::native_pipeline::consensus::business_activation::B2_PATH8_VERSION
+                        == crate::native_pipeline::consensus::business_activation::B2_CAPACITY_VERSION
                         && self.tip.height > boundary
                         && tip_rules == subject.previous)),
             "private NOV payment rules are not active at the wallet anchor"
@@ -707,6 +769,7 @@ impl InstalledNovRecipientState {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         self.verify_private_payment_activation(rules, activation)?;
+        self.require_current_payment_profile(rules)?;
         let parent_execution = self
             .tip_execution
             .context("certified proposal parent is missing")?;

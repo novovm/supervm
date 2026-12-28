@@ -9,7 +9,7 @@ use crate::native_pipeline::business::native_business::{
     Plan as NovTransferPlan,
 };
 use crate::native_pipeline::ingress::batch::AdmissionRows;
-use crate::native_pipeline::persistence::io::NodeReadReply;
+use crate::native_pipeline::persistence::io::{CapacityLane, NodeReadReply};
 use crate::native_pipeline::profile::application_stage;
 use crate::native_pipeline::state::frontier::CaptureStep;
 use crate::native_pipeline::state::frontier::StateReadSeed;
@@ -89,6 +89,14 @@ enum Stage {
         capture: Box<NovTransferCapture>,
         ticket: IoTicket<NodeReadReply>,
     },
+    B2Capacity {
+        input: Box<NovCapturedInput>,
+        ticket: Option<IoTicket<u16>>,
+    },
+    CheckB2Width {
+        input: Box<NovCapturedInput>,
+        depth: u16,
+    },
     Execute(Box<NovCapturedInput>),
     Executing(ComputeTicket<ComputedCandidate>),
     Persist {
@@ -113,8 +121,11 @@ impl Stage {
             | Self::Authenticating(_)
             | Self::Bind(_)
             | Self::Prepare(_)
+            | Self::CheckB2Width { .. }
             | Self::Preparing(_) => FailureStage::Prepare,
-            Self::Capture(_) | Self::Reading { .. } => FailureStage::Capture,
+            Self::Capture(_) | Self::Reading { .. } | Self::B2Capacity { .. } => {
+                FailureStage::Capture
+            }
             Self::Execute(_) | Self::Executing(_) => FailureStage::Execute,
             Self::Persist { .. } | Self::Persisting { .. } => FailureStage::Persist,
         }
@@ -219,12 +230,13 @@ fn advance(
         Option<&super::super::consensus::statement::finalized_header::VerifiedHeader>,
     ),
     config: &PipelineConfig,
-    io: &IoService,
+    storage: (&IoService, &CapacityLane),
     compute: &ComputeOwner,
     identity: &Arc<()>,
     locality: (&SeedSlot, &Arc<Mutex<Usage>>),
 ) -> Result<Advancement> {
     let (id, capture_observation, certified_replay) = progress;
+    let (io, capacity) = storage;
     let (cache, usage) = locality;
     use super::compute::Submission as ComputeSubmission;
     let _span = matches!(stage, Stage::Capture(_)).then(|| {
@@ -313,7 +325,19 @@ fn advance(
                     if let NovCapturedInput::Application(application) = &input {
                         application_stage("nuap_capture_done", application.plan().context().height);
                     }
-                    Ok(pending(Stage::Execute(Box::new(input)), true))
+                    let input = Box::new(input);
+                    let next = match input.as_ref() {
+                        NovCapturedInput::PrivatePayment(_, prepared)
+                            if prepared.verification.rules.needs_b2_capacity() =>
+                        {
+                            Stage::B2Capacity {
+                                input,
+                                ticket: None,
+                            }
+                        }
+                        _ => Stage::Execute(input),
+                    };
+                    Ok(pending(next, true))
                 }
                 CaptureStep::NeedRead => {
                     let hashes = capture
@@ -345,7 +369,7 @@ fn advance(
                     Stage::Capture(capture),
                     (id, capture_observation, certified_replay),
                     config,
-                    io,
+                    storage,
                     compute,
                     identity,
                     (cache, usage),
@@ -353,6 +377,39 @@ fn advance(
             } else {
                 Ok(pending(Stage::Reading { capture, ticket }, false))
             }
+        }
+        Stage::B2Capacity {
+            mut input,
+            mut ticket,
+        } => {
+            // The captured plan stays with the ticket across backpressure.
+            // Never resolve this from a moving head or a candidate's seed.
+            let root = input.plan().context().parent_state_root;
+            let Some(read) = &mut ticket else {
+                let ticket = io.try_b2_capacity(capacity, root)?;
+                let accepted = ticket.is_some();
+                if accepted {
+                    capture_observation.storage_requests += 1;
+                }
+                return Ok(pending(Stage::B2Capacity { input, ticket }, accepted));
+            };
+            let Some(depth) = read.try_take()? else {
+                return Ok(pending(Stage::B2Capacity { input, ticket }, false));
+            };
+            let NovCapturedInput::PrivatePayment(_, prepared) = input.as_mut() else {
+                anyhow::bail!("unexpected B2 capacity reply for non-payment input");
+            };
+            prepared.verification.rules.bind_b2_capacity(root, depth)?;
+            Ok(pending(Stage::CheckB2Width { input, depth }, true))
+        }
+        Stage::CheckB2Width { input, depth } => {
+            // Only the row shape is an input rejection. Reading and binding
+            // the parent above and verifying proofs below keep their own errors.
+            let NovCapturedInput::PrivatePayment(_, prepared) = input.as_ref() else {
+                anyhow::bail!("unexpected B2 width check for non-payment input");
+            };
+            prepared.payments.check_b2_receipt_widths(depth)?;
+            Ok(pending(Stage::Execute(input), true))
         }
         Stage::Execute(input) => Ok(match compute.try_execute(*input)? {
             ComputeSubmission::Accepted(ticket) => pending(Stage::Executing(ticket), true),
@@ -467,6 +524,7 @@ pub(super) fn run(
     control: &thread::Thread,
 ) {
     let mut jobs = VecDeque::<Job>::new();
+    let capacity = CapacityLane::default();
     let mut connected = true;
     while connected || !jobs.is_empty() {
         if jobs.is_empty() && connected {
@@ -506,7 +564,7 @@ pub(super) fn run(
                 stage,
                 (&mut candidate_id, &mut capture, certified_replay.as_deref()),
                 config,
-                io,
+                (io, &capacity),
                 compute,
                 identity,
                 (cache, &_permit.usage),

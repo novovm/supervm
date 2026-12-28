@@ -235,6 +235,7 @@ pub struct PersistedCandidate {
 
 pub struct CandidateStore {
     pub(super) storage: RefCell<StorageSession>,
+    archive_branches: RefCell<crate::native_pipeline::state::tree::capacity::BranchIndex>,
     domain: StorageDomain,
     prefix: Vec<u8>,
     budget: PacketBudget,
@@ -391,6 +392,7 @@ impl CandidateStore {
         }
         Ok(Self {
             storage: RefCell::new(storage),
+            archive_branches: Default::default(),
             domain: config.domain,
             prefix,
             budget: config.packet_budget,
@@ -513,8 +515,14 @@ impl CandidateStore {
         );
         let (payments, plan) =
             PrivateNovBatchStatePlan::new(context, transactions, self.budget.plan())?;
+        let rules = rules.for_parent(
+            &mut self.archive_branches.borrow_mut(),
+            self,
+            context.parent_state_root,
+            self.budget.max_bytes,
+        )?;
         let input = plan.capture(self, capture_budget)?;
-        let executed = payments.verify_and_stage(input, verifier, rules)?;
+        let executed = payments.verify_and_stage(input, verifier, &rules)?;
         let archive = StagedPrivatePaymentArchive::from_executed(&executed, self.budget)?;
         self.persist(archive.packet())
     }

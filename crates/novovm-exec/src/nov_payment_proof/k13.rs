@@ -6,6 +6,7 @@ use novovm_protocol::{
         PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPaymentWitnessV1,
         PrivateNovPublicInputsV1, PrivateNovTransactionV1,
     },
+    private_nov_b2 as b2,
     private_nov_k13::{self, Authorization, MAX_PATH_DEPTH, PROOF_BYTES, SPEND_CONTEXT},
     uca_spend::{
         AssetSpendAuthorityV3, AssetSpendIntentV3, MLDSA65_PUBLIC_KEY_BYTES,
@@ -35,11 +36,33 @@ pub struct NovK13WalletApproval<'a> {
 }
 
 pub struct B2DelegationPaths<'a> {
+    /// Public circuit capacity derived from the authenticated parent, never
+    /// the actual branch count of a wallet path.
+    pub depth: u16,
     pub recovery: Option<[u8; 32]>,
     pub length: &'a [Option<NovWalletPathBranch>],
     pub page: &'a [Option<NovWalletPathBranch>],
     pub salt: &'a [u8; 32],
     pub grant: &'a [Option<NovWalletPathBranch>],
+}
+
+impl B2DelegationPaths<'_> {
+    /// Validate all three remaining paths before the one-time key is used.
+    pub fn check_paths(&self) -> Result<()> {
+        check_b2_proving_depth(self.depth)?;
+        for path in [self.length, self.page, self.grant] {
+            checked_branch_count(path, self.depth)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_b2_proving_depth(depth: u16) -> Result<()> {
+    ensure!(
+        depth == b2::MAX_PATH_DEPTH || b2::is_adaptive_depth(depth),
+        "unsupported B2 wallet capacity"
+    );
+    Ok(())
 }
 
 impl NovPaymentProofSession {
@@ -160,23 +183,26 @@ impl NovPaymentProofSession {
     }
 
     pub fn require_b2_depth(&self, depth: u16) -> Result<()> {
+        if b2::is_adaptive_depth(depth) {
+            return self.require_b2_adaptive();
+        }
         ensure!(
-            depth
-                == if self.b2_path8 {
-                    novovm_protocol::private_nov_b2::MAX_PATH_DEPTH
-                } else {
-                    5
-                },
+            depth == if self.b2_path8 { b2::MAX_PATH_DEPTH } else { 5 },
             "AOEM B2 verifier differs from certified depth"
         );
         Ok(())
     }
 
     pub fn require_b2_prover(&self) -> Result<()> {
-        self.require_b2_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)?;
+        self.require_b2_prover_for_depth(b2::MAX_PATH_DEPTH)
+    }
+
+    pub fn require_b2_prover_for_depth(&self, depth: u16) -> Result<()> {
+        check_b2_proving_depth(depth)?;
+        self.require_b2_depth(depth)?;
         ensure!(
             self.b2_prover && private_nov_k13::UCA32 && !private_nov_k13::SIX_RESEARCH,
-            "AOEM B2 path8 UCA32 prover unavailable"
+            "AOEM B2 UCA32 prover unavailable"
         );
         Ok(())
     }
@@ -187,13 +213,18 @@ impl NovPaymentProofSession {
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
     ) -> Result<()> {
-        Self::check_wallet_shape(
-            intent,
-            one_time_key,
-            payment,
-            input,
-            novovm_protocol::private_nov_b2::MAX_PATH_DEPTH,
-        )
+        Self::check_b2_wallet_shape_at(intent, one_time_key, payment, input, b2::MAX_PATH_DEPTH)
+    }
+
+    pub fn check_b2_wallet_shape_at(
+        intent: &AssetSpendIntentV3,
+        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        input: &NovWalletInputPath<'_>,
+        depth: u16,
+    ) -> Result<()> {
+        check_b2_proving_depth(depth)?;
+        Self::check_wallet_shape(intent, one_time_key, payment, input, depth)
     }
 
     fn check_wallet_shape(
@@ -217,11 +248,7 @@ impl NovPaymentProofSession {
                 && payment.consumed[0].recovery_ciphertext.len() == 137,
             "unsupported NOV B2 wallet proof shape"
         );
-        let depth = input.state_path.iter().take_while(|b| b.is_some()).count();
-        ensure!(
-            depth <= usize::from(limit) && input.state_path[depth..].iter().all(Option::is_none),
-            "NOV B2 noncanonical or unsupported authenticated path"
-        );
+        checked_branch_count(input.state_path, limit)?;
         Ok(())
     }
 
@@ -246,10 +273,10 @@ impl NovPaymentProofSession {
         input: &NovWalletInputPath<'_>,
         delegated: Option<&B2DelegationPaths<'_>>,
     ) -> Result<Vec<u8>> {
-        use novovm_protocol::private_nov_b2 as b2;
-        let limit = if delegated.is_some() {
-            self.require_b2_prover()?;
-            b2::MAX_PATH_DEPTH
+        let limit = if let Some(paths) = delegated {
+            self.require_b2_prover_for_depth(paths.depth)?;
+            paths.check_paths()?;
+            paths.depth
         } else {
             self.require_k13_prover()?;
             MAX_PATH_DEPTH
@@ -271,14 +298,10 @@ impl NovPaymentProofSession {
             },
         )?;
 
-        // Reserve the largest legal frame before copying any private opening.
+        // Four path prefixes, up to 256 (bit, sibling) pairs each. Reserve
+        // before copying secrets so growth cannot leave an unwiped allocation.
         let mut witness = Zeroizing::new(Vec::with_capacity(
-            1672 + private_nov_k13::RECIPIENT_BYTES
-                + if delegated.is_some() {
-                    32 + 3 * 5 * 33
-                } else {
-                    0
-                },
+            1672 + private_nov_k13::RECIPIENT_BYTES + 4 * (2 + usize::from(limit) * 33),
         ));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
@@ -291,7 +314,7 @@ impl NovPaymentProofSession {
         witness.extend(intent.spend_key_ref);
         encode_note(&mut witness, &payment.consumed[0]);
         witness.extend(payment.consumed[0].recovery_ciphertext);
-        encode_path(&mut witness, limit, input.state_path.iter().rev().flatten())?;
+        encode_path(&mut witness, limit, input.state_path)?;
         witness.extend(input.nullifier_seed);
         if let Some(paths) = delegated {
             if let Some(key) = paths.recovery {
@@ -300,10 +323,10 @@ impl NovPaymentProofSession {
             } else {
                 witness.push(0);
             }
-            encode_path(&mut witness, limit, paths.length.iter().rev().flatten())?;
-            encode_path(&mut witness, limit, paths.page.iter().rev().flatten())?;
+            encode_path(&mut witness, limit, paths.length)?;
+            encode_path(&mut witness, limit, paths.page)?;
             witness.extend(paths.salt);
-            encode_path(&mut witness, limit, paths.grant.iter().rev().flatten())?;
+            encode_path(&mut witness, limit, paths.grant)?;
         } else {
             witness.extend([0; 36]);
         }
@@ -327,26 +350,26 @@ impl NovPaymentProofSession {
         witness.extend(fee.minimum.to_be_bytes());
         witness.extend(fee.maximum.to_be_bytes());
         if delegated.is_some() {
+            let proof_bytes = b2::proof_bytes_for_depth(limit).context("invalid B2 capacity")?;
             self.sequence = self
                 .sequence
                 .checked_add(1)
                 .context("B2 sequence exhausted")?;
-            let mut frame = Zeroizing::new(Vec::with_capacity(
-                16 + 96 + private_nov_k13::PUBLIC_BYTES + witness.len(),
-            ));
-            frame.extend(b"AONB0001");
-            frame.extend(self.sequence.to_le_bytes());
-            frame.extend(statement);
-            frame.extend(private_nov_k13::public_bytes(public)?);
-            frame.extend_from_slice(&witness);
+            let frame = b2_frame(
+                self.sequence,
+                limit,
+                &statement,
+                &private_nov_k13::public_bytes(public)?,
+                &witness,
+            );
             let receipt = self.dispatch_payment(
                 102,
                 PROVE_SEMANTIC,
                 "novovm-nov-payment-b2-prove",
                 &frame,
-                b2::PATH8_PROOF_BYTES,
+                proof_bytes,
             )?;
-            ensure!(receipt.len() == b2::PATH8_PROOF_BYTES, "B2 receipt length");
+            ensure!(receipt.len() == proof_bytes, "B2 receipt length");
             return b2::Authorization {
                 public_key: approval.public_key,
                 signature: approval.signature,
@@ -419,17 +442,22 @@ impl NovPaymentProofSession {
         transaction: &PrivateNovTransactionV1<'_>,
         fee_digest: &[u8; 32],
     ) -> Result<[u8; 32]> {
-        use novovm_protocol::private_nov_b2 as b2;
+        let depth = if self.b2_path8 { b2::MAX_PATH_DEPTH } else { 5 };
+        self.verify_b2_delegated_at(transaction, fee_digest, depth)
+    }
+
+    /// The caller supplies the common capacity for this certified parent.
+    /// Do not infer it from the proof or try another verifier on failure.
+    pub fn verify_b2_delegated_at(
+        &mut self,
+        transaction: &PrivateNovTransactionV1<'_>,
+        fee_digest: &[u8; 32],
+        depth: u16,
+    ) -> Result<[u8; 32]> {
+        self.require_b2_depth(depth)?;
+        let proof_bytes = b2::proof_bytes_for_depth(depth).context("invalid B2 capacity")?;
         let auth = b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
-        ensure!(
-            auth.receipt.len()
-                == if self.b2_path8 {
-                    b2::PATH8_PROOF_BYTES
-                } else {
-                    b2::PROOF_BYTES
-                },
-            "full B2 proof length"
-        );
+        ensure!(auth.receipt.len() == proof_bytes, "full B2 proof length");
         let statement =
             private_nov_k13::statement(&transaction.public, fee_digest, auth.public_key)?;
         let public = private_nov_k13::public_bytes(&transaction.public)?;
@@ -443,13 +471,7 @@ impl NovPaymentProofSession {
             .sequence
             .checked_add(1)
             .context("NOV B2 sequence exhausted")?;
-        let mut frame =
-            Vec::with_capacity(16 + statement.len() + public.len() + auth.receipt.len());
-        frame.extend(b"AONB0001");
-        frame.extend(self.sequence.to_le_bytes());
-        frame.extend(statement);
-        frame.extend(public);
-        frame.extend(auth.receipt);
+        let frame = b2_frame(self.sequence, depth, &statement, &public, auth.receipt);
         let result = self.dispatch_payment(
             101,
             SEMANTIC,
@@ -506,23 +528,144 @@ fn encode_note(bytes: &mut Vec<u8>, note: &PrivateNovNoteWitnessV1<'_>) {
     bytes.extend(note.opening.nullifier_key_commitment);
 }
 
-fn encode_path<'a>(
+fn b2_frame(
+    sequence: u64,
+    depth: u16,
+    statement: &[u8; 96],
+    public: &[u8; private_nov_k13::PUBLIC_BYTES],
+    payload: &[u8],
+) -> Zeroizing<Vec<u8>> {
+    let adaptive = b2::is_adaptive_depth(depth);
+    let mut frame = Zeroizing::new(Vec::with_capacity(
+        18 + statement.len() + public.len() + payload.len(),
+    ));
+    frame.extend(if adaptive {
+        b2::ADAPTIVE_FRAME
+    } else {
+        b"AONB0001"
+    });
+    frame.extend(sequence.to_le_bytes());
+    if adaptive {
+        frame.extend(depth.to_be_bytes());
+    }
+    frame.extend_from_slice(statement);
+    frame.extend_from_slice(public);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+// Wallet paths are leaf-first, followed only by padding. The authenticated
+// parent supplies the common padded width for all four adaptive paths.
+fn checked_branch_count(path: &[Option<NovWalletPathBranch>], limit: u16) -> Result<u16> {
+    if b2::is_adaptive_depth(limit) {
+        ensure!(path.len() == usize::from(limit), "wrong B2 padded width");
+    }
+    let count = path.iter().take_while(|branch| branch.is_some()).count();
+    ensure!(
+        count <= usize::from(limit) && path[count..].iter().all(Option::is_none),
+        "NOV B2 noncanonical or unsupported authenticated path"
+    );
+    let mut previous = b2::ADAPTIVE_MAX_DEPTH;
+    for branch in path[..count].iter().flatten() {
+        let bit = u16::from(branch.bit);
+        ensure!(bit < previous, "invalid NOV B2 branch order");
+        previous = bit;
+    }
+    Ok(u16::try_from(count)?)
+}
+
+fn encode_path(
     bytes: &mut Vec<u8>,
     limit: u16,
-    branches: impl Iterator<Item = &'a NovWalletPathBranch>,
+    path: &[Option<NovWalletPathBranch>],
 ) -> Result<()> {
-    let start = bytes.len();
-    bytes.push(0);
-    for branch in branches {
-        ensure!(
-            u16::from(bytes[start]) < limit,
-            "NOV B2 path exceeds the fixed circuit profile"
-        );
-        bytes[start] += 1;
+    let count = checked_branch_count(path, limit)?;
+    if b2::is_adaptive_depth(limit) {
+        bytes.extend(count.to_be_bytes());
+    } else {
+        bytes.push(u8::try_from(count)?);
+    }
+    for branch in path.iter().rev().flatten() {
         bytes.push(branch.bit);
         bytes.extend(branch.sibling);
     }
     Ok(())
+}
+
+#[test]
+fn b2_frame_uses_certified_capacity_and_all_256_branches() {
+    let branches: Vec<_> = (0..=u8::MAX)
+        .rev()
+        .map(|bit| {
+            Some(NovWalletPathBranch {
+                bit,
+                sibling: [bit; 32],
+            })
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    encode_path(&mut bytes, 256, &branches).unwrap();
+    assert_eq!(bytes.len(), 2 + 256 * 33);
+    assert_eq!(&bytes[..2], &[1, 0]);
+    for (bit, pair) in bytes[2..].chunks_exact(33).enumerate() {
+        assert_eq!(pair, &[bit as u8; 33]);
+    }
+    let statement = [4; 96];
+    let public = [5; private_nov_k13::PUBLIC_BYTES];
+    for depth in b2::ADAPTIVE_DEPTHS {
+        let frame = b2_frame(9, depth, &statement, &public, &bytes);
+        assert_eq!(&frame[..8], b2::ADAPTIVE_FRAME);
+        assert_eq!(&frame[8..16], &9u64.to_le_bytes());
+        assert_eq!(&frame[16..18], &depth.to_be_bytes());
+        assert_eq!(&frame[18..114], &statement);
+        assert_eq!(&frame[114..482], &public);
+        assert_eq!(&frame[482..], bytes.as_slice());
+    }
+    bytes.clear();
+    encode_path(&mut bytes, 8, &branches[..8]).unwrap();
+    assert_eq!(bytes.len(), 1 + 8 * 33);
+    assert_eq!(bytes[0], 8);
+    let old = b2_frame(9, 8, &statement, &public, &bytes);
+    assert_eq!(&old[..8], b"AONB0001");
+    assert_eq!(&old[16..112], &statement);
+    assert_eq!(&old[480..], bytes.as_slice());
+}
+
+#[test]
+fn b2_delegation_rejects_mixed_width_and_invalid_branch_order() {
+    let branch = |bit| {
+        Some(NovWalletPathBranch {
+            bit,
+            sibling: [1; 32],
+        })
+    };
+    let mut path = [None; 16];
+    path[0] = branch(255);
+    path[1] = branch(0);
+    let mut paths = B2DelegationPaths {
+        depth: 16,
+        length: &path,
+        page: &path,
+        grant: &path,
+        recovery: None,
+        salt: &[1; 32],
+    };
+    paths.check_paths().unwrap();
+    paths.grant = &path[..8];
+    assert!(paths.check_paths().is_err());
+    paths.grant = &path;
+    paths.depth = 9;
+    assert!(paths.check_paths().is_err());
+    paths.depth = 16;
+    let mut invalid = path;
+    invalid[1] = invalid[0];
+    paths.page = &invalid;
+    assert!(paths.check_paths().is_err());
+    let mut gap = path;
+    gap.swap(1, 2);
+    paths.page = &path;
+    paths.length = &gap;
+    assert!(paths.check_paths().is_err());
 }
 
 impl NovPaymentProofSession {

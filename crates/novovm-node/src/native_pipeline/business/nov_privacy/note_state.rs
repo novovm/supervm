@@ -67,9 +67,28 @@ pub(crate) fn payment_leaf(ctx: &BatchContext, key: &[u8], value: Option<&[u8]>)
 /// context must commit these same rules before any candidate can use them.
 pub struct PrivateNovPaymentRules<'a> {
     delegated_b2: bool,
+    capacity: Capacity,
     effect_contract: NodeHash,
     fee: PrivateNovFeePolicyV1,
     geometry: NovPaymentVerificationGeometry<'a>,
+}
+
+/// The approved family and its per-parent resolution have distinct roles.
+/// The maximum in an activation profile is never itself an execution choice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capacity {
+    Fixed,
+    Unresolved,
+    Verified(NodeHash),
+}
+
+fn capacity_slice(depth: u16) -> Result<&'static [u16]> {
+    static DEPTHS: [u16; 5] = b2::ADAPTIVE_DEPTHS;
+    let i = DEPTHS
+        .iter()
+        .position(|&d| d == depth)
+        .context("unknown B2 capacity")?;
+    Ok(&DEPTHS[i..=i])
 }
 
 impl<'a> PrivateNovPaymentRules<'a> {
@@ -126,6 +145,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
         }
         Ok(Self {
             delegated_b2: false,
+            capacity: Capacity::Fixed,
             effect_contract: digest.finalize().into(),
             fee,
             geometry,
@@ -134,15 +154,31 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
     pub(crate) fn with_delegated_b2(mut self) -> Result<Self> {
         ensure!(
-            matches!(self.geometry.input_path_depths, [5] | [b2::MAX_PATH_DEPTH])
-                && self.geometry.controller_depths == [self.geometry.input_path_depths[0]; 2]
+            matches!(
+                self.geometry.input_path_depths,
+                [5] | [b2::MAX_PATH_DEPTH] | [b2::ADAPTIVE_MAX_DEPTH]
+            ) && self.geometry.controller_depths == [self.geometry.input_path_depths[0]; 2]
                 && self.geometry.outputs == 3,
-            "full B2 requires the fixed one-input UCA32 profile"
+            "B2 requires a supported one-input UCA32 profile"
         );
         // Never interpret an already signed generic activation as authorizing B2.
-        self.effect_contract = Sha256::new()
-            .chain_update(self.effect_contract)
-            .chain_update(b"AONB0001")
+        let mut digest = Sha256::new().chain_update(self.effect_contract);
+        if self.geometry.input_path_depths == [b2::ADAPTIVE_MAX_DEPTH] {
+            self.capacity = Capacity::Unresolved;
+            digest.update(b2::ADAPTIVE_FRAME);
+            digest.update(b2::ADAPTIVE_FAMILY);
+            // The original effect binds all fee, asset and output rules. Bind
+            // every permitted geometry and its canonical receipt width once.
+            for (k, depth) in (17u8..).zip(b2::ADAPTIVE_DEPTHS) {
+                digest.update([k]);
+                digest.update(depth.to_be_bytes());
+                let bytes = b2::proof_bytes_for_depth(depth).context("incomplete B2 suite")?;
+                digest.update(u32::try_from(bytes)?.to_be_bytes());
+            }
+        } else {
+            digest.update(b"AONB0001");
+        }
+        self.effect_contract = digest
             .chain_update(b2::SPEND_CONTEXT)
             .chain_update(b2::APPROVAL_CONTEXT)
             .finalize()
@@ -157,6 +193,57 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
     pub(crate) fn uses_path8(&self) -> bool {
         self.delegated_b2 && self.geometry.input_path_depths == [b2::MAX_PATH_DEPTH]
+    }
+
+    pub(crate) fn adaptive_b2(&self) -> bool {
+        self.capacity != Capacity::Fixed
+    }
+
+    /// Resolved depth for all four private paths, including the delegation.
+    pub fn b2_capacity(&self) -> Option<u16> {
+        (self.delegated_b2 && self.capacity != Capacity::Unresolved)
+            .then(|| self.geometry.input_path_depths[0])
+    }
+
+    pub(crate) fn require_capacity_root(&self, root: NodeHash) -> Result<()> {
+        ensure!(
+            self.capacity == Capacity::Fixed || self.capacity == Capacity::Verified(root),
+            "B2 capacity is not certified for this parent"
+        );
+        Ok(())
+    }
+
+    /// Wallet and detached recovery derive the tier from the authenticated
+    /// parent of the selected block, even if the current tip has since grown.
+    pub(crate) fn for_parent(
+        &self,
+        index: &mut crate::native_pipeline::state::tree::capacity::BranchIndex,
+        reader: &dyn StateNodeReader,
+        root: NodeHash,
+        cache_bytes: usize,
+    ) -> Result<Self> {
+        let (capacity, input_path_depths, controller_depths) =
+            if self.adaptive_b2() && self.capacity != Capacity::Verified(root) {
+                let depth = index.capacity(reader, root, cache_bytes)?;
+                (Capacity::Verified(root), capacity_slice(depth)?, [depth; 2])
+            } else {
+                (
+                    self.capacity,
+                    self.geometry.input_path_depths,
+                    self.geometry.controller_depths,
+                )
+            };
+        Ok(Self {
+            capacity,
+            delegated_b2: self.delegated_b2,
+            effect_contract: self.effect_contract,
+            fee: PrivateNovFeePolicyV1 { ..self.fee },
+            geometry: NovPaymentVerificationGeometry {
+                input_path_depths,
+                controller_depths,
+                ..self.geometry
+            },
+        })
     }
 
     pub fn effect_contract(&self) -> NodeHash {
@@ -177,6 +264,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
             public.effect_contract == self.effect_contract,
             "private NOV payment differs from the configured effect contract"
         );
+        self.require_capacity_root(public.anchor_state_root)?;
         Ok((&self.geometry, &self.fee))
     }
 
@@ -184,8 +272,37 @@ impl<'a> PrivateNovPaymentRules<'a> {
         &self,
         context: BatchContext,
     ) -> Result<BoundPrivateNovPaymentRules> {
+        if self.capacity != Capacity::Unresolved {
+            self.require_capacity_root(context.parent_state_root)?;
+        }
+        self.bind_with_capacity(context, self.capacity)
+    }
+
+    /// A finality-verified historical header may precede the wallet's current
+    /// state. Recompute the tier in the pipeline from that exact parent.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn bind_certified_replay(
+        &self,
+        context: BatchContext,
+    ) -> Result<BoundPrivateNovPaymentRules> {
+        self.bind_with_capacity(
+            context,
+            if self.adaptive_b2() {
+                Capacity::Unresolved
+            } else {
+                Capacity::Fixed
+            },
+        )
+    }
+
+    fn bind_with_capacity(
+        &self,
+        context: BatchContext,
+        capacity: Capacity,
+    ) -> Result<BoundPrivateNovPaymentRules> {
         Ok(BoundPrivateNovPaymentRules {
             delegated_b2: self.delegated_b2,
+            capacity,
             fee_digest: self.fee_digest_for(&context)?,
             context,
             payer_bytes: self.geometry.payer_bytes,
@@ -212,6 +329,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
 /// Owned profile resolved against the exact certified execution context.
 pub(crate) struct BoundPrivateNovPaymentRules {
     delegated_b2: bool,
+    capacity: Capacity,
     context: BatchContext,
     fee_digest: NodeHash,
     payer_bytes: u8,
@@ -222,6 +340,21 @@ pub(crate) struct BoundPrivateNovPaymentRules {
 }
 
 impl BoundPrivateNovPaymentRules {
+    pub(crate) fn needs_b2_capacity(&self) -> bool {
+        self.capacity == Capacity::Unresolved
+    }
+
+    pub(crate) fn bind_b2_capacity(&mut self, root: NodeHash, depth: u16) -> Result<()> {
+        ensure!(
+            self.needs_b2_capacity() && root == self.context.parent_state_root,
+            "unexpected B2 capacity root or duplicate resolution"
+        );
+        self.input_path_depths = capacity_slice(depth)?.into();
+        self.controller_depths = [depth; 2];
+        self.capacity = Capacity::Verified(root);
+        Ok(())
+    }
+
     fn geometry(&self) -> NovPaymentVerificationGeometry<'_> {
         NovPaymentVerificationGeometry {
             payer_bytes: self.payer_bytes,
@@ -509,6 +642,7 @@ pub struct PrivateNovBatchStatePlan {
 
 struct PlannedPayment {
     delegated_key: Option<NodeHash>,
+    delegated_receipt_bytes: Option<usize>,
     digest: NodeHash,
     proof_offset: usize,
     inputs: usize,
@@ -516,6 +650,19 @@ struct PlannedPayment {
 }
 
 impl PrivateNovBatchStatePlan {
+    /// Only the authenticated parent selects the tier. Grant-only plans have
+    /// no payment proofs. AOEM still verifies each original payment in full.
+    pub(crate) fn check_b2_receipt_widths(&self, depth: u16) -> Result<()> {
+        let expected = b2::proof_bytes_for_depth(depth).context("invalid B2 capacity")?;
+        ensure!(
+            self.payments
+                .iter()
+                .all(|payment| payment.delegated_receipt_bytes == Some(expected)),
+            "B2 proof width differs from the authenticated parent capacity"
+        );
+        Ok(())
+    }
+
     pub fn new(
         context: BatchContext,
         transactions: Vec<Vec<u8>>,
@@ -557,7 +704,7 @@ impl PrivateNovBatchStatePlan {
             let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
             let payment = &transaction.public;
             let keys = reserve_payment(&context, payment, &mut taken, budget.access_keys)?;
-            let delegated_key = if transaction.proof.starts_with(b2::ENVELOPE) {
+            let (delegated_key, width) = if transaction.proof.starts_with(b2::ENVELOPE) {
                 let auth =
                     b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
                 ensure!(
@@ -572,12 +719,13 @@ impl PrivateNovBatchStatePlan {
                     key,
                     value: vec![1],
                 });
-                Some(id)
+                (Some(id), Some(auth.receipt.len()))
             } else {
-                None
+                (None, None)
             };
             payments.push(PlannedPayment {
                 delegated_key,
+                delegated_receipt_bytes: width,
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
@@ -612,6 +760,7 @@ impl PrivateNovBatchStatePlan {
         verifier: &mut NovPaymentProofSession,
         rules: &PrivateNovPaymentRules<'_>,
     ) -> Result<ExecutedPrivatePayments> {
+        rules.require_capacity_root(input.plan().context().parent_state_root)?;
         let fee_digest = rules.fee_digest_for(input.plan().context())?;
         // Detached archive replay independently reconstructs the committed root.
         self.verify_and_stage_with(
@@ -632,7 +781,7 @@ impl PrivateNovBatchStatePlan {
         runtime: &novovm_exec::AoemExecFacade,
     ) -> Result<ExecutedPrivatePayments> {
         ensure!(
-            input.plan().context() == &rules.context,
+            input.plan().context() == &rules.context && !rules.needs_b2_capacity(),
             "private NOV captured context differs from the bound proof profile"
         );
         self.verify_and_stage_with(
@@ -660,6 +809,9 @@ impl PrivateNovBatchStatePlan {
         );
         if self.payments.is_empty() {
             ensure!(delegated_b2, "grant requires certified B2 rules");
+            if matches!(geometry.input_path_depths, [depth] if b2::is_adaptive_depth(*depth)) {
+                verifier.require_b2_adaptive()?;
+            }
             let rows = input
                 .plan()
                 .raw_transactions_if_materialized()
@@ -704,12 +856,13 @@ impl PrivateNovBatchStatePlan {
             "payment authorization differs from certified rules"
         );
         if delegated_b2 {
-            verifier.require_b2_depth(geometry.input_path_depths[0])?;
+            let depth = geometry.input_path_depths[0];
+            verifier.require_b2_depth(depth)?;
             for (payment, raw) in self.payments.iter().zip(rows.iter()) {
                 let tx = PrivateNovTransactionV1::decode(raw, raw.len())?;
                 ensure!(
                     tx.public.digest()? == payment.digest
-                        && Some(verifier.verify_b2_delegated(&tx, &fee_digest)?)
+                        && Some(verifier.verify_b2_delegated_at(&tx, &fee_digest, depth)?)
                             == payment.delegated_key,
                     "B2 payment or reserved key differs"
                 );
@@ -928,6 +1081,36 @@ mod tests {
                 .and_then(|update| update.nodes().get(hash))
                 .cloned())
         }
+    }
+
+    #[test]
+    fn b2_receipt_width_must_match_the_parent_tier_for_every_payment() -> Result<()> {
+        let mut plan = PrivateNovBatchStatePlan {
+            batch_commitment: [0; 32],
+            payments: Vec::new(),
+            writes: Vec::new(),
+        };
+        // A grant-only plan has no receipt widths to constrain.
+        plan.check_b2_receipt_widths(16)?;
+        for depth in [16, 32] {
+            let width = b2::proof_bytes_for_depth(depth).unwrap();
+            assert!(b2::valid_receipt_width(width));
+            plan.payments.push(PlannedPayment {
+                delegated_key: Some([1; 32]),
+                delegated_receipt_bytes: Some(width),
+                digest: [0; 32],
+                proof_offset: 0,
+                inputs: 1,
+                outputs: 3,
+            });
+            if depth == 16 {
+                plan.check_b2_receipt_widths(16)?;
+                assert!(plan.check_b2_receipt_widths(32).is_err());
+            }
+        }
+        assert!(plan.check_b2_receipt_widths(16).is_err());
+        assert!(plan.check_b2_receipt_widths(32).is_err());
+        Ok(())
     }
 
     #[test]

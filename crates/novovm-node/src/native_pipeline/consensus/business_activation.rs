@@ -43,7 +43,7 @@ pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
 /// V10 certificate or infer a version by incrementing arbitrary caller input.
 const ECONOMIC_PAYMENT_VERSION: u32 = uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION + 1;
 
-pub const B2_PATH8_VERSION: u32 = uca_registration::DEFERRED_ENROLLMENT_VERSION + 1;
+pub const B2_CAPACITY_VERSION: u32 = uca_registration::DEFERRED_ENROLLMENT_VERSION + 1;
 
 pub fn private_payment_version(protocol: [u8; 32]) -> u32 {
     if protocol
@@ -104,15 +104,16 @@ impl GenesisB2 {
             policy: g.policy.clone(),
         })
     }
-    pub(crate) fn validate_path8<'a>(
+    pub(crate) fn validate_payment_upgrade<'a>(
         &self,
         cert: &'a BusinessActivationConfig,
+        adaptive: bool,
     ) -> Result<PrivateNovPaymentRules<'a>> {
         let profile = cert
             .private_payment_profile
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing V17 payment profile"))?;
-        profile.require_path8(&self.profile)?;
+        profile.require_profile(&self.profile, adaptive)?;
         let rules = profile.payment_rules(&self.policy)?;
         let a = cert.activation;
         ensure!(
@@ -177,14 +178,18 @@ impl PrivateNovPaymentActivationProfileV1 {
         })
     }
 
-    fn require_path8(&self, genesis: &Self) -> Result<()> {
+    fn require_profile(&self, genesis: &Self, adaptive: bool) -> Result<()> {
         let mut expected = genesis.clone();
-        let depth = novovm_protocol::private_nov_b2::MAX_PATH_DEPTH;
+        let depth = if adaptive {
+            novovm_protocol::private_nov_b2::ADAPTIVE_MAX_DEPTH
+        } else {
+            novovm_protocol::private_nov_b2::MAX_PATH_DEPTH
+        };
         expected.input_path_depths = vec![depth];
         expected.controller_depths = [depth; 2];
         ensure!(
             self == &expected,
-            "B2 upgrade may only change authenticated depth"
+            "B2 upgrade must bind the exact approved capacity profile"
         );
         Ok(())
     }
@@ -324,20 +329,24 @@ pub fn review_private_payment_activation(
 ) -> Result<ReviewedBusinessActivation> {
     let payment = profile.payment_rules(&config.genesis.policy)?;
     let next = private_payment_business_rules(&payment, config.genesis.protocol_commitment);
-    if payment.uses_path8() {
-        novovm_exec::nov_payment_proof::NovPaymentProofSession::require_path8_runtime(runtime)?;
+    if payment.adaptive_b2() {
+        novovm_exec::nov_payment_proof::NovPaymentProofSession::require_adaptive_runtime(runtime)?;
     }
+    ensure!(
+        !payment.uses_path8(),
+        "fixed path8 is not the adaptive V17 family"
+    );
     review_activation_subject(config, runtime, preceding, header, next, Some(profile))
 }
 
-pub(crate) fn private_payment_business_rules(
+pub fn private_payment_business_rules(
     payment: &PrivateNovPaymentRules<'_>,
     protocol: [u8; 32],
 ) -> BusinessRules {
     BusinessRules {
         program: payment_program_id(),
-        semantic_version: if payment.uses_path8() {
-            B2_PATH8_VERSION
+        semantic_version: if payment.uses_path8() || payment.adaptive_b2() {
+            B2_CAPACITY_VERSION
         } else {
             private_payment_version(protocol)
         },
@@ -393,16 +402,19 @@ fn review_activation_subject(
         config,
         point.state_root,
     )?);
-    if next.semantic_version == B2_PATH8_VERSION {
+    if next.semantic_version == B2_CAPACITY_VERSION {
         ensure!(
             is_b2_domain(anchor.execution_context())
                 && rules(anchor.execution_context()) == deferred_rules(&genesis.policy)?,
-            "path8 requires a finalized V16 registration parent"
+            "adaptive B2 requires a finalized V16 registration parent"
         );
         private_payment_profile
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing path8 profile"))?
-            .require_path8(&PrivateNovPaymentActivationProfileV1::genesis_b2(genesis)?)?;
+            .ok_or_else(|| anyhow::anyhow!("missing adaptive B2 profile"))?
+            .require_profile(
+                &PrivateNovPaymentActivationProfileV1::genesis_b2(genesis)?,
+                true,
+            )?;
         ensure!(
             config.business_activation.is_some(),
             "missing certified V16 history"
@@ -449,7 +461,7 @@ fn review_activation_subject(
             && history.activation == activation
             && history.private_payment_profile == private_payment_profile)
             .then_some(next);
-        let schedule = if next.semantic_version == B2_PATH8_VERSION {
+        let schedule = if next.semantic_version == B2_CAPACITY_VERSION {
             ensure!(
                 history.private_payment_profile.is_none(),
                 "payment boundary already installed"
@@ -508,7 +520,7 @@ pub(crate) fn certified_deferred_capability(previous: bool, ctx: &BatchContext) 
             && ctx.height > 3
             && matches!(
                 ctx.semantic_version,
-                ECONOMIC_PAYMENT_VERSION | B2_PATH8_VERSION
+                ECONOMIC_PAYMENT_VERSION | B2_CAPACITY_VERSION
             )
             && ctx.business_program == payment_program_id()
             && ctx.receipt_codec == payment_receipt_codec())
@@ -591,6 +603,7 @@ fn first_enrollment_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> 
 
 #[cfg(feature = "iroh-transport")]
 struct ResidentB2 {
+    genesis: PrivateNovPaymentActivationProfileV1,
     profile: PrivateNovPaymentActivationProfileV1,
     facade: std::sync::Arc<novovm_exec::AoemExecFacade>,
     library_sha256: String,
@@ -668,7 +681,7 @@ impl BusinessSchedule {
                 validators,
             )?);
             if let Some(candidate) = upgrade {
-                candidate.require_path8(&profile)?;
+                candidate.require_profile(&profile, true)?;
                 let b = latest.activation;
                 ensure!(
                     b.context.height > a.context.height
@@ -682,7 +695,7 @@ impl BusinessSchedule {
                                 &candidate.payment_rules(&config.genesis.policy)?,
                                 genesis.protocol_commitment
                             ),
-                    "invalid V16 to B2 path8 boundary"
+                    "invalid V16 to adaptive B2 boundary"
                 );
                 boundaries.push(VerifiedBusinessActivation::verify(
                     b,
@@ -708,7 +721,7 @@ impl BusinessSchedule {
         // H1 remains founder enrollment and H2 the first ordinary enrollment.
         if let Some(b) = self
             .active_boundary(height)
-            .filter(|b| b.next.semantic_version == B2_PATH8_VERSION)
+            .filter(|b| b.next.semantic_version == B2_CAPACITY_VERSION)
         {
             return Some(b.next);
         }
@@ -731,10 +744,13 @@ impl BusinessSchedule {
             library,
             &library_sha256,
         )?;
-        if profile.payment_rules(&config.genesis.policy)?.uses_path8() {
-            novovm_exec::nov_payment_proof::NovPaymentProofSession::require_path8_runtime(&facade)?;
+        if profile.payment_rules(&config.genesis.policy)?.adaptive_b2() {
+            novovm_exec::nov_payment_proof::NovPaymentProofSession::require_adaptive_runtime(
+                &facade,
+            )?;
         }
         schedule.b2 = Some(ResidentB2 {
+            genesis: PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis)?,
             profile,
             facade: std::sync::Arc::new(facade),
             library_sha256,
@@ -753,10 +769,20 @@ impl BusinessSchedule {
             .b2
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("private body without resident B2 runtime"))?;
-        let payment = b2.profile.payment_rules(policy)?;
+        // A peer may fill an older gap after this host has loaded the upgrade.
+        // Only the certified schedule decides which geometry is admissible.
+        let expected = self
+            .genesis_payment_at(ctx.height)
+            .ok_or_else(|| anyhow::anyhow!("no B2 rule at this height"))?;
+        let profile = if expected.semantic_version == B2_CAPACITY_VERSION {
+            &b2.profile
+        } else {
+            &b2.genesis
+        };
+        let payment = profile.payment_rules(policy)?;
         let next = private_payment_business_rules(&payment, ctx.protocol_commitment);
         ensure!(
-            self.genesis_payment_at(ctx.height) == Some(next) && rules(ctx) == next,
+            expected == next && rules(ctx) == next,
             "B2 activation mismatch"
         );
         let verification =
@@ -798,14 +824,14 @@ impl BusinessSchedule {
                 uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
                     | uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
                     | uca_registration::DEFERRED_ENROLLMENT_VERSION
-                    | B2_PATH8_VERSION
+                    | B2_CAPACITY_VERSION
             )
         })
     }
 
     pub(crate) fn apply(&self, template: &mut BatchContext, height: u64) {
         if let Some(boundary) = self.active_boundary(height) {
-            let next = if boundary.next.semantic_version == B2_PATH8_VERSION
+            let next = if boundary.next.semantic_version == B2_CAPACITY_VERSION
                 && height > boundary.context.height
             {
                 boundary.previous
@@ -954,7 +980,7 @@ impl BusinessSchedule {
         {
             return false;
         }
-        if activation.next.semantic_version == B2_PATH8_VERSION {
+        if activation.next.semantic_version == B2_CAPACITY_VERSION {
             return candidate.height == height
                 && parent.height.checked_add(1) == Some(height)
                 && (rules(candidate) == activation.next
@@ -1001,6 +1027,33 @@ mod tests {
     use novovm_consensus::round_bft::{
         crypto::ConsensusSigner, test_vectors::FixtureSigningKey, wire::Validator,
     };
+
+    #[test]
+    fn adaptive_b2_approval_preserves_genesis_roles_and_excludes_old_path8() -> Result<()> {
+        use novovm_protocol::{native_query::AccountId, private_nov_b2 as b2};
+        let genesis = PrivateNovPaymentActivationProfileV1 {
+            delegated_b2: true,
+            fee_vault: AccountId::Bytes32([5; 32]),
+            payer_bytes: 32,
+            recipient_bytes: 32,
+            input_path_depths: vec![5],
+            controller_depths: [5; 2],
+            outputs: 3,
+        };
+        let mut profile = genesis.clone();
+        profile.input_path_depths = vec![b2::MAX_PATH_DEPTH];
+        profile.controller_depths = [b2::MAX_PATH_DEPTH; 2];
+        profile.require_profile(&genesis, false)?;
+        assert!(profile.require_profile(&genesis, true).is_err());
+        profile.input_path_depths = vec![b2::ADAPTIVE_MAX_DEPTH];
+        assert!(profile.require_profile(&genesis, true).is_err());
+        profile.controller_depths = [b2::ADAPTIVE_MAX_DEPTH; 2];
+        profile.require_profile(&genesis, true)?;
+        assert!(profile.require_profile(&genesis, false).is_err());
+        profile.fee_vault = AccountId::Bytes32([6; 32]);
+        assert!(profile.require_profile(&genesis, true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn deferred_boundary_preserves_parent_and_payment_rules() -> Result<()> {
@@ -1146,7 +1199,7 @@ mod tests {
         };
         let upgraded = BatchContext {
             height: 8,
-            semantic_version: B2_PATH8_VERSION,
+            semantic_version: B2_CAPACITY_VERSION,
             ..payment_head
         };
         let upgrade = BusinessActivation {

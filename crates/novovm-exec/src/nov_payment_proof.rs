@@ -44,6 +44,7 @@ pub struct NovPaymentProofSession {
     k13_available: bool,
     k13_prover: bool,
     b2_path8: bool,
+    b2_adaptive: bool,
     b2_prover: bool,
     k13_runtime: std::sync::Arc<crate::AoemDyn>,
     k13_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
@@ -103,6 +104,10 @@ fn supports_path8(caps: &serde_json::Value) -> bool {
         && caps["compute_zk_nov_payment_verify_v1_opcode"].as_u64() == Some(101)
 }
 
+fn supports_adaptive(caps: &serde_json::Value) -> bool {
+    supports_path8(caps) && caps["compute_zk_nov_payment_b2_adaptive_v1"].as_bool() == Some(true)
+}
+
 #[test]
 fn path8_requires_the_full_verification_lane() {
     let caps = serde_json::json!({
@@ -112,6 +117,15 @@ fn path8_requires_the_full_verification_lane() {
         "compute_zk_nov_payment_verify_v1_opcode": 101
     });
     assert!(supports_path8(&caps));
+    assert!(!supports_adaptive(&caps));
+    let mut adaptive = caps.clone();
+    adaptive["compute_zk_nov_payment_b2_adaptive_v1"] = true.into();
+    assert!(supports_adaptive(&adaptive));
+    for key in adaptive.as_object().unwrap().keys() {
+        let mut missing = adaptive.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(!supports_adaptive(&missing));
+    }
     for key in caps.as_object().unwrap().keys() {
         let mut missing = caps.clone();
         missing.as_object_mut().unwrap().remove(key);
@@ -123,6 +137,19 @@ fn path8_requires_the_full_verification_lane() {
 }
 
 impl NovPaymentProofSession {
+    pub fn require_adaptive_runtime(facade: &AoemExecFacade) -> Result<()> {
+        ensure!(
+            supports_adaptive(&facade.capabilities_json()?),
+            "adaptive B2 requires the full AOEM capacity range at opcode 101"
+        );
+        Ok(())
+    }
+
+    pub fn require_b2_adaptive(&self) -> Result<()> {
+        ensure!(self.b2_adaptive, "adaptive AOEM B2 verifier unavailable");
+        Ok(())
+    }
+
     pub fn require_path8_runtime(facade: &AoemExecFacade) -> Result<()> {
         anyhow::ensure!(
             supports_path8(&facade.capabilities_json()?),
@@ -142,6 +169,7 @@ impl NovPaymentProofSession {
             k13_available,
             k13_prover,
             b2_path8: supports_path8(&capabilities),
+            b2_adaptive: supports_adaptive(&capabilities),
             b2_prover: capabilities["compute_zk_nov_payment_prove_v1"].as_bool() == Some(true)
                 && capabilities["compute_zk_nov_payment_prove_v1_opcode"].as_u64() == Some(102)
                 && capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()

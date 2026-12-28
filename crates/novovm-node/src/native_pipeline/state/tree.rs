@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod batch;
 #[cfg(test)]
 mod batch_conformance;
+pub(crate) mod capacity;
 mod initial;
 mod read_batch;
 

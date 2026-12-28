@@ -5,7 +5,10 @@ use crate::native_pipeline::{
         native_business::PrivatePaymentVerification, nov_privacy::note_state::is_payment_profile,
     },
     consensus::{
-        business_activation::{BusinessSchedule, PrivateNovPaymentActivationProfileV1},
+        business_activation::{
+            private_payment_business_rules, rules, BusinessSchedule,
+            PrivateNovPaymentActivationProfileV1, B2_CAPACITY_VERSION,
+        },
         proposal_time,
         statement::finalized_header::VerifiedHeader,
         transport,
@@ -27,6 +30,7 @@ pub(super) struct ExecutionFollower {
     limits: transport::DecodeLimits,
     template: BatchContext,
     schedule: Option<BusinessSchedule>,
+    original_b2: Option<PrivateNovPaymentActivationProfileV1>,
     private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
     runtime: Arc<novovm_exec::AoemExecFacade>,
     library_sha256: String,
@@ -93,11 +97,10 @@ impl ExecutionFollower {
         } else {
             OpenMode::CreateNew
         };
-        let (schedule, private_payment_profile) = if config
-            .uca_initialization
-            .as_ref()
-            .is_some_and(|i| i.version == 4)
-        {
+        let original_b2 = (initialization.version == 4)
+            .then(|| PrivateNovPaymentActivationProfileV1::genesis_b2(&config.genesis))
+            .transpose()?;
+        let (schedule, private_payment_profile) = if original_b2.is_some() {
             let (schedule, profile) =
                 BusinessSchedule::genesis_b2(&config, &template, &validators)?;
             (Some(schedule), Some(profile))
@@ -146,6 +149,7 @@ impl ExecutionFollower {
             limits: native_decode_limits(config.batch_size, true),
             template,
             schedule,
+            original_b2,
             private_payment_profile,
             runtime: Arc::new(runtime),
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
@@ -154,6 +158,41 @@ impl ExecutionFollower {
             local_rows,
             pending_body: None,
             tip: anchor,
+        })
+    }
+
+    // The synchronized header tip may already have crossed the upgrade while
+    // execution is still replaying a payment under the original V4 rules.
+    fn payment_verification(&self, context: &BatchContext) -> Result<PrivatePaymentVerification> {
+        let expected = rules(context);
+        let profile = if let Some(original) = &self.original_b2 {
+            let scheduled = self
+                .schedule
+                .as_ref()
+                .and_then(|s| s.genesis_payment_at(context.height))
+                .context("no B2 payment rules at certified height")?;
+            ensure!(
+                scheduled == expected,
+                "certified B2 rules differ from schedule"
+            );
+            if scheduled.semantic_version == B2_CAPACITY_VERSION {
+                self.private_payment_profile.as_ref()
+            } else {
+                Some(original)
+            }
+        } else {
+            self.private_payment_profile.as_ref()
+        }
+        .context("certified private payment has no approved replay profile")?;
+        let payment = profile.payment_rules(&self.policy)?;
+        ensure!(
+            private_payment_business_rules(&payment, context.protocol_commitment) == expected,
+            "payment replay profile differs from the certified rules"
+        );
+        Ok(PrivatePaymentVerification {
+            rules: payment.bind_execution(*context)?,
+            facade: self.runtime.clone(),
+            library_sha256: self.library_sha256.clone(),
         })
     }
 
@@ -227,20 +266,9 @@ impl ExecutionFollower {
             .await??;
         } else {
             let (limits, verification) = if private_payment {
-                let profile = self
-                    .private_payment_profile
-                    .as_ref()
-                    .context("certified private payment has no approved replay profile")?;
-                let rules = profile
-                    .payment_rules(&self.policy)?
-                    .bind_execution(*header.execution_context())?;
                 (
                     finalized_header::private_payment_body_limits(),
-                    Some(PrivatePaymentVerification {
-                        rules,
-                        facade: self.runtime.clone(),
-                        library_sha256: self.library_sha256.clone(),
-                    }),
+                    Some(self.payment_verification(header.execution_context())?),
                 )
             } else {
                 (self.limits, None)

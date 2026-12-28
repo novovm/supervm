@@ -6,9 +6,10 @@ use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
-            private_payment_version, review_activation_for, review_private_payment_activation,
-            BusinessActivationConfig, PrivateNovPaymentActivationProfileV1, B2_PATH8_VERSION,
-            MAX_ACTIVATION_HEADER_BYTES, PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+            private_payment_business_rules, review_activation_for,
+            review_private_payment_activation, BusinessActivationConfig,
+            PrivateNovPaymentActivationProfileV1, MAX_ACTIVATION_HEADER_BYTES,
+            PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
@@ -214,11 +215,12 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         .transpose()?
         .or_else(|| existing.as_ref()?.private_payment_profile.clone())
         .map(|parsed| {
-            let version = if parsed.delegated_b2 && parsed.input_path_depths == [8] {
-                B2_PATH8_VERSION
-            } else {
-                private_payment_version(config.genesis.protocol_commitment)
-            };
+            let rules = parsed
+                .payment_rules(&config.genesis.policy)
+                .map_err(invalid)?;
+            let version =
+                private_payment_business_rules(&rules, config.genesis.protocol_commitment)
+                    .semantic_version;
             if args
                 .target_semantic_version
                 .unwrap_or(PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)

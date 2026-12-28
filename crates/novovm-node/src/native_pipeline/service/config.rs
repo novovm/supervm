@@ -502,7 +502,7 @@ impl ResidentConfig {
                 || self.uca_initialization.as_ref().is_some_and(|init| {
                     self.business_activation.is_none() || (init.version == 4
                         && self.business_activation.as_ref().is_some_and(|cert|
-                            matches!(cert.activation.next.semantic_version, crate::native_pipeline::business::uca_registration::DEFERRED_ENROLLMENT_VERSION | crate::native_pipeline::consensus::business_activation::B2_PATH8_VERSION)))
+                            matches!(cert.activation.next.semantic_version, crate::native_pipeline::business::uca_registration::DEFERRED_ENROLLMENT_VERSION | crate::native_pipeline::consensus::business_activation::B2_CAPACITY_VERSION)))
                 }),
             "economic genesis requires approved founder initialization and its native first-block rules"
         );

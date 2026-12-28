@@ -3,6 +3,9 @@ use super::*;
 use crate::{NovNoteViewingKeyV1, NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey};
 use anyhow::ensure;
 use novovm_exec::pq_signature::MldsaRuntime;
+use novovm_node::native_pipeline::consensus::business_activation::{
+    BusinessActivationConfig, GenesisB2,
+};
 use novovm_node::native_pipeline::service::network::CertifiedNovRecipientAuthority;
 use novovm_protocol::private_nov::private_nov_note_nullifier_v1;
 
@@ -95,9 +98,14 @@ impl RecoveredHolding {
         self.fits_depth(novovm_protocol::private_nov_k13::MAX_PATH_DEPTH)
     }
 
-    /// Geometry only. The installed state still verifies V17 before signing.
+    /// Geometry only for the original eight-slot suite.
     pub fn fits_b2_path8_input(&self) -> bool {
         self.fits_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)
+    }
+
+    /// Geometry only. The live parent is rechecked when signing.
+    pub fn fits_b2_input(&self, rules: &PrivateNovPaymentRules<'_>) -> bool {
+        certified_k13::b2_wallet_capacity(rules).is_ok_and(|depth| self.fits_depth(depth))
     }
 
     fn fits_depth(&self, depth: u16) -> bool {
@@ -262,11 +270,33 @@ pub fn recover_b2_path8_inputs(
     )
 }
 
+/// Check received notes against the public capacity at one authenticated head.
+/// As with recover_holding, transaction inclusion needs separate full replay.
+pub fn recover_b2_inputs(
+    resolver: &mut InstalledNovRecipientState,
+    source: &[u8],
+    slots: &[LocalOutputSlot<'_>],
+    genesis: &GenesisB2,
+    certificate: &BusinessActivationConfig,
+) -> Result<Vec<RecoveredHolding>> {
+    let first = slots.first().context("missing B2 output")?;
+    let before = resolver.read_account(first.account)?;
+    let rules = resolver.verified_b2_rules(genesis, certificate)?;
+    let depth = certified_k13::b2_wallet_capacity(&rules)?;
+    recover_inputs(resolver, source, slots, |holding| {
+        let current = &holding.authority;
+        current.height == before.height
+            && current.block_hash == before.block_hash
+            && current.state_root == before.state_root
+            && holding.fits_depth(depth)
+    })
+}
+
 fn recover_inputs(
     resolver: &mut InstalledNovRecipientState,
     source: &[u8],
     slots: &[LocalOutputSlot<'_>],
-    fits: fn(&RecoveredHolding) -> bool,
+    fits: impl Fn(&RecoveredHolding) -> bool,
 ) -> Result<Vec<RecoveredHolding>> {
     validate_slots(slots.iter().map(|slot| slot.index))?;
     ensure!(

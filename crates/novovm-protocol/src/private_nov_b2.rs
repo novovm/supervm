@@ -8,8 +8,66 @@ pub const PROOF_BYTES: usize = 28_736;
 /// K16 adds one IPA round with two compressed points.
 pub const PATH8_PROOF_BYTES: usize = PROOF_BYTES + 2 * 32;
 
+/// All four B2 paths share one public capacity. Each bit position can occur
+/// at most once on a path through the 256-bit Patricia tree.
+pub const ADAPTIVE_DEPTHS: [u16; 5] = [16, 32, 64, 128, 256];
+pub const ADAPTIVE_MAX_DEPTH: u16 = 256;
+pub const ADAPTIVE_FRAME: &[u8; 8] = b"AONB0002";
+pub const ADAPTIVE_FAMILY: &[u8] = b"NOV/Halo2-B2/UCA32/Patricia-distinct-bits/IPA-Pasta/v1";
+
+/// Count distinct branch positions reachable under the certified parent.
+/// Neither a private path nor a receipt may select this tier.
+pub fn capacity_for_branch_count(count: usize) -> Option<u16> {
+    ADAPTIVE_DEPTHS
+        .into_iter()
+        .find(|&d| count <= usize::from(d))
+}
+
+pub fn is_adaptive_depth(depth: u16) -> bool {
+    ADAPTIVE_DEPTHS.contains(&depth)
+}
+
+pub fn proof_bytes_for_depth(depth: u16) -> Option<usize> {
+    match depth {
+        5 => Some(PROOF_BYTES),
+        MAX_PATH_DEPTH => Some(PATH8_PROOF_BYTES),
+        // K17 through K21, two compressed IPA points per extra round.
+        _ => ADAPTIVE_DEPTHS
+            .iter()
+            .position(|&d| d == depth)
+            .map(|i| PATH8_PROOF_BYTES + (i + 1) * 64),
+    }
+}
+
+/// Structural check only. Verification requires the exact certified tier.
 pub fn valid_receipt_width(bytes: usize) -> bool {
     matches!(bytes, PROOF_BYTES | PATH8_PROOF_BYTES)
+        || ADAPTIVE_DEPTHS
+            .iter()
+            .any(|&d| proof_bytes_for_depth(d) == Some(bytes))
+}
+
+#[test]
+fn b2_public_capacity_covers_every_branch_count_and_binds_width() {
+    for n in 0..=256 {
+        let d = capacity_for_branch_count(n).unwrap();
+        assert_eq!(usize::from(d), n.next_power_of_two().max(16));
+        assert!(is_adaptive_depth(d));
+    }
+    assert_eq!(capacity_for_branch_count(257), None);
+    assert_eq!(capacity_for_branch_count(usize::MAX), None);
+    for d in [5, 8, 9, 15, 17, 255, 257] {
+        assert!(!is_adaptive_depth(d));
+    }
+    for (d, bytes) in ADAPTIVE_DEPTHS
+        .into_iter()
+        .zip([28_864, 28_928, 28_992, 29_056, 29_120])
+    {
+        assert_eq!(proof_bytes_for_depth(d), Some(bytes));
+        assert!(valid_receipt_width(bytes));
+        assert!(!valid_receipt_width(bytes + 1));
+    }
+    assert_eq!(proof_bytes_for_depth(9), None);
 }
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const APPROVAL_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-delegation/v1";

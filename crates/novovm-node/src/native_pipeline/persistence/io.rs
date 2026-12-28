@@ -14,10 +14,11 @@ use super::{
     CandidateStore, OpenMode, PersistedCandidate, PreparedCandidate, StoreConfig, StoredCandidate,
 };
 use crate::native_pipeline::state::tree::{
-    read_state_value, validate_state_node_bytes, NodeHash, StagedStateUpdate,
+    capacity::{BranchIndex, BranchScan},
+    read_state_value, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
 };
 use anyhow::{ensure, Context, Result};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 
@@ -130,6 +131,10 @@ enum Operation {
         hashes: Vec<NodeHash>,
         reply: mpsc::Sender<Result<Vec<Option<Vec<u8>>>>>,
     },
+    B2Capacity {
+        root: NodeHash,
+        reply: mpsc::Sender<Result<u16>>,
+    },
     Value {
         root: NodeHash,
         key: Vec<u8>,
@@ -147,6 +152,65 @@ struct WriteJob {
     progress: PersistProgress,
     reply: mpsc::Sender<Result<PersistedCandidate>>,
     _permit: Arc<Permit>,
+}
+
+/// One lane per driver. A long scan must leave the capture/write permit
+/// available even when the resident only has one outstanding I/O slot.
+#[derive(Default)]
+pub(crate) struct CapacityLane(Arc<Mutex<Usage>>);
+
+struct CapacityRequest {
+    reply: mpsc::Sender<Result<u16>>,
+    _permit: Arc<Permit>,
+}
+
+/// All requests share this owner's immutable-subtree index. Only the first
+/// root has a cursor. Equal roots, including the active one, share its result.
+#[derive(Default)]
+struct CapacityReads {
+    index: BranchIndex,
+    scan: Option<BranchScan>,
+    roots: VecDeque<NodeHash>,
+    requests: BTreeMap<NodeHash, Vec<CapacityRequest>>,
+}
+
+impl CapacityReads {
+    fn enqueue(&mut self, root: NodeHash, reply: mpsc::Sender<Result<u16>>, permit: Arc<Permit>) {
+        let requests = self.requests.entry(root).or_default();
+        if requests.is_empty() {
+            self.roots.push_back(root);
+        }
+        requests.push(CapacityRequest {
+            reply,
+            _permit: permit,
+        });
+    }
+
+    fn step(&mut self, reader: &dyn StateNodeReader, cache_bytes: usize) -> bool {
+        let Some(&root) = self.roots.front() else {
+            return false;
+        };
+        let _span =
+            crate::native_pipeline::profile::span(crate::native_pipeline::profile::Phase::IoNodes);
+        let scan = self
+            .scan
+            .get_or_insert_with(|| self.index.start(root, cache_bytes));
+        let result = match self.index.step(scan, reader, BULK_KEYS) {
+            Ok(None) => return false,
+            Ok(Some(depth)) => Ok(depth),
+            Err(error) => Err(error),
+        };
+        self.scan = None;
+        self.roots.pop_front();
+        for request in self.requests.remove(&root).expect("queued capacity root") {
+            let answer = result
+                .as_ref()
+                .copied()
+                .map_err(|error| anyhow::anyhow!("{error:#}"));
+            let _ = request.reply.send(answer);
+        }
+        true
+    }
 }
 
 pub struct IoService {
@@ -330,6 +394,12 @@ impl IoService {
             "invalid I/O admission budget"
         );
         let (sender, receiver) = mpsc::sync_channel(budget.requests);
+        // A single optional memo for the entire owner, bounded by one local
+        // packet and an equal share of the configured I/O byte allowance.
+        let cache_bytes = config
+            .packet_budget
+            .max_bytes
+            .min(budget.bytes / budget.requests);
         let recovery_bytes = config
             .packet_budget
             .max_bytes
@@ -357,7 +427,7 @@ impl IoService {
                 match opened {
                     Ok(store) => {
                         if ready_tx.send(Ok(())).is_ok() {
-                            run_owner(store, receiver, notify);
+                            run_owner(store, receiver, notify, cache_bytes);
                         }
                     }
                     Err(error) => {
@@ -467,6 +537,19 @@ impl IoService {
         self.enqueue(bytes, |reply| Operation::Nodes { hashes, reply })
     }
 
+    pub(crate) fn try_b2_capacity(
+        &self,
+        lane: &CapacityLane,
+        root: NodeHash,
+    ) -> Result<Option<IoTicket<u16>>> {
+        let bytes = root.len() + std::mem::size_of::<u16>();
+        enqueue(
+            &self.sender,
+            reserve(&lane.0, self.budget, bytes)?,
+            |reply| Operation::B2Capacity { root, reply },
+        )
+    }
+
     /// One authenticated-tree path, at most 257 nodes; not a whole-state scan.
     pub fn try_read_value(
         &self,
@@ -498,15 +581,23 @@ fn run_owner(
     store: CandidateStore,
     receiver: mpsc::Receiver<Command>,
     notify: [Option<thread::Thread>; 2],
+    cache_bytes: usize,
 ) {
     let mut pending = VecDeque::new();
     let mut active: Option<WriteJob> = None;
+    let mut capacity = CapacityReads::default();
+    let wake = || {
+        for thread in notify.iter().flatten() {
+            thread.unpark();
+        }
+    };
     let mut connected = true;
-    while connected || active.is_some() || !pending.is_empty() {
+    while connected || active.is_some() || !pending.is_empty() || !capacity.roots.is_empty() {
         let mut completed = false;
-        // At most one admitted command before advancing the active writer:
-        // reads cannot starve writes; writer preflight cannot monopolize reads.
-        let command = if active.is_none() && pending.is_empty() {
+        // Give each admitted command, the writer, and the active capacity
+        // cursor a turn. Never sleep on the channel with an unfinished scan.
+        let idle = active.is_none() && pending.is_empty() && capacity.roots.is_empty();
+        let command = if idle {
             receiver.recv().ok()
         } else {
             match receiver.try_recv() {
@@ -559,6 +650,12 @@ fn run_owner(
                 Operation::Persist { packet, reply } => {
                     pending.push_back((packet, reply, command.permit))
                 }
+                Operation::B2Capacity { root, reply } => {
+                    capacity.enqueue(root, reply, command.permit);
+                    // The queue slot is free again. Wake a backpressured
+                    // sender now, even if the scan takes many more turns.
+                    wake();
+                }
                 Operation::Nodes { hashes, reply } => {
                     let _span = crate::native_pipeline::profile::span(
                         crate::native_pipeline::profile::Phase::IoNodes,
@@ -583,7 +680,7 @@ fn run_owner(
                     completed = true;
                 }
             }
-        } else if active.is_none() && pending.is_empty() {
+        } else if idle {
             connected = false;
         }
         if active.is_none() {
@@ -620,9 +717,10 @@ fn run_owner(
             }
         }
         if completed {
-            for thread in notify.iter().flatten() {
-                thread.unpark();
-            }
+            wake();
+        }
+        if capacity.step(&store, cache_bytes) {
+            wake();
         }
     }
 }
@@ -633,6 +731,63 @@ mod tests;
 #[cfg(test)]
 mod frontier_query_tests {
     use super::*;
+
+    #[test]
+    fn b2_capacity_yields_shares_the_active_root_and_rejects_missing_nodes() -> Result<()> {
+        use crate::native_pipeline::state::tree::{empty_root, stage_state_update, StateChange};
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Tree {
+            nodes: BTreeMap<NodeHash, Vec<u8>>,
+            reads: Cell<usize>,
+        }
+        impl StateNodeReader for Tree {
+            fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+                self.reads.set(self.reads.get() + 1);
+                Ok(self.nodes.get(hash).cloned())
+            }
+        }
+        let mut tree = Tree::default();
+        let changes = (0..BULK_KEYS)
+            .map(|i| StateChange::Put {
+                key: i.to_be_bytes().to_vec(),
+                value: vec![1],
+            })
+            .collect::<Vec<_>>();
+        let update = stage_state_update(&tree, empty_root(), &changes)?;
+        tree.nodes = update.nodes().clone();
+        tree.reads.set(0);
+        let root = update.root();
+        let lane = CapacityLane::default();
+        let mut reads = CapacityReads::default();
+        let submit = |reads: &mut CapacityReads, root: NodeHash| -> Result<_> {
+            let (reply, receiver) = mpsc::channel();
+            let bytes = root.len() + std::mem::size_of::<u16>();
+            let permit = reserve(&lane.0, IoBudget::default(), bytes)?.unwrap();
+            reads.enqueue(root, reply, permit);
+            Ok(receiver)
+        };
+        let first = submit(&mut reads, root)?;
+        assert!(!reads.step(&tree, 0));
+        assert_eq!(tree.reads.get(), BULK_KEYS);
+        assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let missing = submit(&mut reads, [0; 32])?;
+        let second = submit(&mut reads, root)?;
+        let also_missing = submit(&mut reads, [0; 32])?;
+        // Disable caching so a second walk would be visible in the read count.
+        assert!(reads.step(&tree, 0));
+        assert_eq!(first.try_recv()??, second.try_recv()??);
+        assert_eq!(tree.reads.get(), tree.nodes.len());
+        assert_eq!(lane.0.lock().unwrap().requests, 2);
+        assert!(reads.step(&tree, 0));
+        assert!(missing.try_recv()?.is_err());
+        assert!(also_missing.try_recv()?.is_err());
+        assert_eq!(tree.reads.get(), tree.nodes.len() + 1);
+        assert_eq!(lane.0.lock().unwrap().requests, 0);
+        assert!(!reads.step(&tree, 0));
+        Ok(())
+    }
 
     #[test]
     fn query_frontier_counts_one_bounded_reply_and_keeps_candidate_quota_separate() {
@@ -648,16 +803,30 @@ mod frontier_query_tests {
             recovery_bytes: 1024,
         };
         let client = service.read_client().unwrap();
+        let lane = CapacityLane::default();
+        let mut capacity = service.try_b2_capacity(&lane, [7; 32]).unwrap().unwrap();
+        assert!(service.try_b2_capacity(&lane, [7; 32]).unwrap().is_none());
+        let Command { operation, permit } = receiver.try_recv().unwrap();
+        let Operation::B2Capacity { root, reply } = operation else {
+            panic!("capacity lane changed operation")
+        };
+        assert_eq!(root, [7; 32]);
+        assert_eq!(service.usage.lock().unwrap().requests, 0);
+        reply.send(Ok(16)).unwrap();
+        drop(permit);
+        assert!(service.try_b2_capacity(&lane, [7; 32]).unwrap().is_none());
         assert_eq!(client.budget.requests, 1);
         assert_eq!(client.budget.bytes, BULK_KEYS * (32 + 291 + 1));
         assert!(client.try_read_nodes(Vec::new()).is_err());
         assert!(client.try_read_nodes(vec![[1; 32]; 65]).is_err());
         let mut ticket = client.try_read_nodes(vec![[1; 32]; 64]).unwrap().unwrap();
         assert!(client.try_read_nodes(vec![[2; 32]]).unwrap().is_none());
-        // The held query permit cannot reserve the internal candidate quota.
+        // Neither the held query nor the capacity reply reserves a candidate slot.
         let candidate = service.try_read_nodes(vec![[3; 32]]).unwrap().unwrap();
         assert_eq!(service.usage.lock().unwrap().requests, 1);
         assert_eq!(client.usage.lock().unwrap().requests, 1);
+        assert_eq!(capacity.try_take().unwrap(), Some(16));
+        assert_eq!(lane.0.lock().unwrap().requests, 0);
         let Command { operation, permit } = receiver.recv().unwrap();
         let Operation::Nodes { hashes, reply } = operation else {
             panic!("frontier lane changed operation")

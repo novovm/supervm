@@ -354,6 +354,8 @@ fn run() -> anyhow::Result<serde_json::Value> {
                     signature: packet.signatures[0],
                 },
             };
+            #[cfg(all(windows, feature = "windows-b2"))]
+            let mut received_rules = None;
             let holding = match action {
                 "inventory" => recover_enrollment_reward_at(
                     &mut state,
@@ -381,14 +383,14 @@ fn run() -> anyhow::Result<serde_json::Value> {
                     };
                     let genesis =
                         GenesisB2::from_manifest(&UcaGenesisManifestV2::read_file(&src.manifest)?)?;
-                    let rules = state.verified_path8_rules(&genesis, certificate)?;
+                    let rules = state.verified_b2_rules(&genesis, certificate)?;
                     state.read_local_enrollment_reward(&at, &bytes)?;
                     state.current_view_at(
                         packet.economic_pin,
                         at.state_root,
                         local.credential.claim,
                     )?;
-                    ReviewedIncome {
+                    let received = ReviewedIncome {
                         source,
                         parent: &src.parent,
                         signed_packet_sha256: src.signed_packet_sha256,
@@ -401,7 +403,9 @@ fn run() -> anyhow::Result<serde_json::Value> {
                         &verifier,
                         &local,
                         (&rules, certificate),
-                    )?
+                    )?;
+                    received_rules = Some(rules);
+                    received
                 }
                 _ => anyhow::bail!("unsupported inventory source"),
             };
@@ -432,12 +436,22 @@ fn run() -> anyhow::Result<serde_json::Value> {
                 inventory["controller_page_depth"] = control.page.len().into();
                 #[cfg(all(windows, feature = "windows-b2"))]
                 {
-                    // Geometry at this exact certified parent, never a spending permit.
-                    let depth = usize::from(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH);
-                    inventory["fits_b2_path8_geometry"] = (holding.fits_b2_path8_input()
-                        && control.length.len() <= depth
-                        && control.page.len() <= depth)
-                        .into();
+                    // A diagnostic for the current input and controller, never
+                    // a prediction of the grant path at the next certified root.
+                    let fits_controller = |depth: u16| {
+                        control.length.len() <= usize::from(depth)
+                            && control.page.len() <= usize::from(depth)
+                    };
+                    if let Some(rules) = received_rules {
+                        let depth = rules.b2_capacity().context("missing B2 capacity")?;
+                        inventory["b2_capacity"] = depth.into();
+                        inventory["fits_b2_input_and_controller"] =
+                            (holding.fits_b2_input(&rules) && fits_controller(depth)).into();
+                    } else {
+                        let depth = novovm_protocol::private_nov_b2::MAX_PATH_DEPTH;
+                        inventory["fits_b2_path8_geometry"] =
+                            (holding.fits_b2_path8_input() && fits_controller(depth)).into();
+                    }
                 }
             }
             Ok(inventory)

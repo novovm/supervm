@@ -1,5 +1,7 @@
 //! Offline replay of the first block at a certified activation boundary.
 use super::*;
+#[cfg(feature = "iroh-transport")]
+use crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile;
 use crate::native_pipeline::consensus::{
     statement::finalized_header,
     transport::{self, Message},
@@ -53,14 +55,6 @@ pub fn run(
         .activation;
     let codec = native_decode_limits(config.batch_size, true);
     let header_bytes = read_input(header_path, finalized_header::MAX_BYTES)?;
-    let body_bytes = read_input(
-        body_path,
-        if single_original_row {
-            codec.transaction_bytes
-        } else {
-            codec.message_bytes
-        },
-    )?;
     let runtime = novovm_exec::AoemExecFacade::open(
         &config.library,
         novovm_exec::AoemExecOpenOptions::default(),
@@ -116,15 +110,24 @@ pub fn run(
         );
         let body = if single_original_row {
             ensure!(
-                parent.state_version.checked_add(1) == Some(point.state_version),
+                header.transaction_count() == 1
+                    && parent.state_version.checked_add(1) == Some(point.state_version),
                 "certified block requires more than one original row"
             );
+            // Only the verified header and activation may select the payment row budget.
+            let limit = codec.transaction_bytes;
+            #[cfg(feature = "iroh-transport")]
+            let limit = if is_payment_profile(&context) {
+                finalized_header::private_payment_body_limits().transaction_bytes
+            } else {
+                limit
+            };
             Message::Body {
                 context,
-                raw_transactions: vec![body_bytes],
+                raw_transactions: vec![read_input(body_path, limit)?],
             }
         } else {
-            transport::decode(&body_bytes, codec)?
+            transport::decode(&read_input(body_path, codec.message_bytes)?, codec)?
         };
         let body_id = transport::candidate_body_id(&body, codec)?;
         let source = decision.proposal().proposer_id;

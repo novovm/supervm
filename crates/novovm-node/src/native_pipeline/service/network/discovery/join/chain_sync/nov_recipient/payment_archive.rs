@@ -287,6 +287,7 @@ impl InstalledNovRecipientState {
             .checked_add(1)
             .context("payment height exhausted")?;
         let (parent, header) = self.payment_header(height, profile)?;
+        let rules = self.payment_rules_at(rules, parent.state_root, budget)?;
         // Require whole-block coverage, even though the receiver selects row 0.
         let _ = selection(None, header.transaction_count(), Some(&[expected_hash]))?;
         check_review(
@@ -328,6 +329,7 @@ impl InstalledNovRecipientState {
         review: Option<(&ParentPoint, &[[u8; 32]])>,
     ) -> Result<(ParentPoint, Vec<u8>)> {
         let (previous, header) = self.payment_header(height, (rules, activation))?;
+        let rules = self.payment_rules_at(rules, previous.state_root, packet_budget)?;
         let indices = selection(
             index,
             header.transaction_count(),
@@ -386,7 +388,7 @@ impl InstalledNovRecipientState {
         candidate.verify_replay(
             &self.nodes,
             &mut NovPaymentProofSession::new(&self.runtime)?,
-            rules,
+            &rules,
             packet_budget,
             payment_capture_budget(packet_budget),
         )?;

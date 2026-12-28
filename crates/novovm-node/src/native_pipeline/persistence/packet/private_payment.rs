@@ -205,8 +205,14 @@ impl RecoveredPrivatePaymentArchive {
             plan.commitment() == self.0.plan_commitment(),
             "private payment replay has a different ordered plan"
         );
+        let rules = rules.for_parent(
+            &mut Default::default(),
+            parent,
+            self.context().parent_state_root,
+            packet_budget.max_bytes,
+        )?;
         let input = plan.capture(parent, capture_budget)?;
-        let executed = payments.verify_and_stage(input, verifier, rules)?;
+        let executed = payments.verify_and_stage(input, verifier, &rules)?;
         let replay = StagedPrivatePaymentArchive::from_executed(&executed, packet_budget)?;
         ensure!(
             replay.0.matches(&self.0),

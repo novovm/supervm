@@ -171,6 +171,33 @@ fn require_offline_shape(input_count: usize, output_count: usize) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn b2_wallet_capacity(rules: &PrivateNovPaymentRules<'_>) -> Result<u16> {
+    use novovm_protocol::private_nov_b2 as b2;
+    let depth = rules
+        .b2_capacity()
+        .context("unresolved B2 parent capacity")?;
+    ensure!(
+        rules.requires_b2_grant() && (depth == b2::MAX_PATH_DEPTH || b2::is_adaptive_depth(depth)),
+        "unsupported B2 wallet capacity"
+    );
+    Ok(depth)
+}
+
+fn require_b2_geometry(
+    geometry: &novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry<'_>,
+    depth: u16,
+) -> Result<()> {
+    ensure!(
+        geometry.input_path_depths == [depth]
+            && geometry.controller_depths == [depth; 2]
+            && geometry.payer_bytes == 32
+            && geometry.recipient_bytes == 32
+            && geometry.outputs == 3,
+        "B2 requires matching certified payment rules"
+    );
+    Ok(())
+}
+
 /// Read all authenticated material during payment review, before entering
 /// either signing callback. Generic multi-input spend APIs remain separate.
 pub fn prepare_offline_payment<'a>(
@@ -205,14 +232,14 @@ pub fn prepare_offline_payment<'a>(
     // A short note can fit several suites. Select only the certified geometry
     // before requesting either local signature, never by observed note depth.
     if rules.requires_b2_grant() {
-        use novovm_protocol::private_nov_b2::MAX_PATH_DEPTH;
+        let depth = b2_wallet_capacity(rules)?;
+        require_b2_geometry(geometry, depth)?;
+        let slots = usize::from(depth);
         ensure!(
-            geometry.input_path_depths == [MAX_PATH_DEPTH]
-                && geometry.controller_depths == [MAX_PATH_DEPTH; 2]
-                && geometry.payer_bytes == 32
-                && geometry.recipient_bytes == 32
-                && geometry.outputs == 3,
-            "B2 path8 requires matching certified payment rules"
+            matches!(paths.notes.as_slice(), [path] if path.len() == slots)
+                && paths.controller_length.len() == slots
+                && paths.controller_page.len() == slots,
+            "B2 witness padding differs from the certified parent"
         );
     } else {
         require_uca32_geometry(geometry)?;
@@ -364,15 +391,16 @@ pub fn export_with_delegation(
         rules.requires_b2_grant() == grant_salt.is_some(),
         "wallet proof profile differs from certified rules"
     );
-    if grant_salt.is_none() {
+    let b2 = if let Some(salt) = grant_salt {
+        let depth = b2_wallet_capacity(rules)?;
+        sessions.prover.require_b2_prover_for_depth(depth)?;
+        sessions.verifier.require_b2_depth(depth)?;
+        Some((salt, depth))
+    } else {
         sessions.prover.require_k13_prover()?;
         sessions.verifier.require_k13()?;
-    } else {
-        sessions.prover.require_b2_prover()?;
-        sessions
-            .verifier
-            .require_b2_depth(novovm_protocol::private_nov_b2::MAX_PATH_DEPTH)?;
-    }
+        None
+    };
     ensure!(
         novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
             == intent.spend_key_ref,
@@ -386,12 +414,13 @@ pub fn export_with_delegation(
         nullifier_seed: &seed,
         state_path: path,
     };
-    if grant_salt.is_some() {
-        NovPaymentProofSession::check_b2_wallet_shape(
+    if let Some((_, depth)) = b2 {
+        NovPaymentProofSession::check_b2_wallet_shape_at(
             intent,
             one_time_public_key,
             payment,
             &input,
+            depth,
         )?;
     } else {
         NovPaymentProofSession::check_k13_wallet_shape(
@@ -427,15 +456,26 @@ pub fn export_with_delegation(
     recovered.blinding.zeroize();
     recovered.nullifier_key_commitment.zeroize();
     ensure!(matches, "NOV recovered input differs from approved opening");
-    let grant_path = if let Some(salt) = grant_salt {
-        Some(resolver.read_b2_grant_path(
+    let grant;
+    let delegation = if let Some((salt, depth)) = b2 {
+        grant = resolver.read_b2_grant_path(
             &public,
             intent,
             &spent.output.note_commitment,
             &novovm_protocol::uca_spend::spend_key_ref_v1(one_time_public_key)?,
             salt,
             (rules, activation),
-        )?)
+        )?;
+        let delegation = novovm_exec::nov_payment_proof::B2DelegationPaths {
+            depth,
+            recovery: paths.controller_recovery,
+            length: &paths.controller_length,
+            page: &paths.controller_page,
+            salt,
+            grant: &grant,
+        };
+        delegation.check_paths()?;
+        Some(delegation)
     } else {
         None
     };
@@ -461,8 +501,8 @@ pub fn export_with_delegation(
     resolver.verify_private_spend_profile(&public, rules, activation)?;
     let limit = PacketBudget::default().max_transaction_bytes;
     let digest = public.digest()?;
-    if let (Some(grant), Some(salt)) = (grant_path, grant_salt) {
-        use novovm_exec::nov_payment_proof::{B2DelegationPaths, NovK13WalletApproval};
+    if let Some(delegation) = delegation {
+        use novovm_exec::nov_payment_proof::NovK13WalletApproval;
         use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
         let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
         let message = statement(&public, &policy, one_time_public_key)?;
@@ -472,13 +512,6 @@ pub fn export_with_delegation(
             intent,
             public_key: one_time_public_key,
             signature: &signature,
-        };
-        let delegation = B2DelegationPaths {
-            recovery: paths.controller_recovery,
-            length: &paths.controller_length,
-            page: &paths.controller_page,
-            salt,
-            grant: &grant,
         };
         let proof = sessions.prover.prove_wallet_relation(
             &public,
@@ -501,7 +534,10 @@ pub fn export_with_delegation(
         let tx = PrivateNovTransactionV1::decode(&bytes, limit)?;
         ensure!(
             tx.public.digest()? == digest
-                && sessions.verifier.verify_b2_delegated(&tx, &policy)? == message[64..],
+                && sessions
+                    .verifier
+                    .verify_b2_delegated_at(&tx, &policy, delegation.depth)?
+                    == message[64..],
             "B2 signed export differs"
         );
         resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
@@ -593,6 +629,33 @@ fn require_uca32_geometry(
 
 #[cfg(all(test, feature = "k13-uca32"))]
 #[test]
+fn b2_geometry_must_match_the_whole_parent_tier() {
+    use novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry;
+    use novovm_protocol::private_nov_b2::{ADAPTIVE_DEPTHS, MAX_PATH_DEPTH};
+    for depth in std::iter::once(MAX_PATH_DEPTH).chain(ADAPTIVE_DEPTHS) {
+        let other = if depth == MAX_PATH_DEPTH {
+            ADAPTIVE_DEPTHS[0]
+        } else {
+            MAX_PATH_DEPTH
+        };
+        let mut geometry = NovPaymentVerificationGeometry {
+            payer_bytes: 32,
+            recipient_bytes: 32,
+            outputs: 3,
+            input_path_depths: &[depth],
+            controller_depths: [depth; 2],
+        };
+        assert!(require_b2_geometry(&geometry, depth).is_ok());
+        assert!(require_b2_geometry(&geometry, other).is_err());
+        for mixed in [[depth, other], [other, depth], [other, other]] {
+            geometry.controller_depths = mixed;
+            assert!(require_b2_geometry(&geometry, depth).is_err());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "k13-uca32"))]
+#[test]
 fn certified_geometry_cannot_select_another_suite() {
     use novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry;
     use novovm_protocol::private_nov_k13::MAX_PATH_DEPTH;
@@ -653,8 +716,7 @@ impl B2Transfer<'_> {
         };
         let at = &self.input.authority;
         ensure!(
-            profile.0.requires_b2_grant()
-                && self.input.fits_b2_path8_input()
+            self.input.fits_b2_input(profile.0)
                 && at.active
                 && self.payer.claim.account == at.account
                 && self.viewing.public_key() == self.payer.claim.viewing_public_key
