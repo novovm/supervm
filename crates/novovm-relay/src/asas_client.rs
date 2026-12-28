@@ -495,6 +495,12 @@ struct NativeRecovery<'a> {
 }
 
 impl NativeRecovery<'_> {
+    // A public UDP lease still needs directory refreshes. Its presence does
+    // not prevent a verified pairing from providing a relay standby.
+    fn can_reopen_standby(&self) -> bool {
+        self.paired_key.is_some() && self.scope.is_relay_only() && self.config.carrier_fallback
+    }
+
     // Only called with a verified service lookup. Keep the existing signed
     // locator current while the carrier is active, including UDP withdrawals.
     // Never reuse a login or write a UDP address before a successful handshake.
@@ -771,6 +777,7 @@ fn direct_candidates(manual: Option<SocketAddr>, path: Option<&Path>) -> Vec<Soc
     addresses
 }
 
+#[cfg(test)]
 fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     remember_socket(config, device, addr, None);
 }
@@ -1072,11 +1079,49 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     // cache, with the same pinned transport identity and mandatory UCA login.
     let path = direct_hint_path(config, identity.public_key());
     let last = path.as_deref().and_then(preferred_direct_hint);
-    let candidates = direct_candidates(config.server_address, path.as_deref());
+    let mut candidates = direct_candidates(config.server_address, path.as_deref());
     let hint = path.map(|p| p.with_extension("locator"));
+    // Service identity is separate from the short-lived route cache. A proof
+    // is scoped by local UCA/device, domain and pinned service key.
+    let proof = hint.as_ref().map(|path| path.with_extension("pairing"));
+    let mut paired = None;
+    if config.uca.is_some() && config.carrier_fallback {
+        use std::io::Read;
+        if let Some(path) = &proof {
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut bytes = Vec::new();
+                file.take(MAX_WIRE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                paired = discovery
+                    .paired_transport_key_v1(&bytes, &config.server_key, &identity)
+                    .ok()
+                    .or_else(|| uca_pairing_key(&bytes, config, discovery, &identity));
+            }
+        }
+    }
+    let mut resolved = if config.uca.is_some() && paired.is_none() && candidates.is_empty() {
+        take_resolved_route(config, discovery, &identity, &mut paired)
+    } else {
+        None
+    };
+    // A number-scoped record may fit only the UDP route. Use that verified
+    // endpoint immediately while fetching the full signed service locator.
+    // Never invent a relay or persist the hint before successful UCA login.
+    let compact = if let Some(record) = resolved.as_ref().filter(|r| {
+        config.carrier_fallback && carrier_fallback_route(config, r).is_err()
+    }) {
+        novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(record)?
+            .map(|route| route.address)
+    } else {
+        None
+    };
+    if let Some(addr) = compact {
+        candidates.push(addr);
+        resolved = None;
+    }
     // Age is a scheduling hint only. An old private endpoint without recent
     // signed routing material need not block the start of discovery.
-    let race_stale = config.carrier_fallback
+    let race_stale = compact.is_some() || config.carrier_fallback
         && config.server_address.is_none()
         && last.is_some()
         && hint.as_ref().is_some_and(|p| {
@@ -1089,7 +1134,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     .and_then(|time| time.elapsed().ok())
                     .is_none_or(|age| age >= Duration::from_secs(30))
         });
-    let cached = last.or(config.server_address);
+    let cached = last.or(config.server_address).or(compact);
     // Poll UDP first. Fresh or explicit routes keep the retransmission gate.
     let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
     let probe_config = config.clone();
@@ -1126,6 +1171,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             cached_flight,
             retry_tx,
             async |addr, budget, flight, retry| {
+                let phase = if compact.is_some() { "native-probe" } else { "cached-probe" };
+                eprintln!("route-ms {phase}={}", started.elapsed().as_millis());
                 ClientOwnerV1::probe_native_transport(
                     &probe_config,
                     probe_key.clone(),
@@ -1146,7 +1193,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         result = &mut probe => match result {
             Ok((mut client, addr)) => {
                 client.login(config, config.uca.as_ref().context("cached route requires UCA")?, &identity).await?;
-                remember_direct(config, identity.public_key(), addr);
+                client.remember_authenticated_native(config, identity.public_key(), addr);
                 if Some(addr) == config.server_address {
                     eprintln!("ASAS B transport selected: native-udp (explicit authenticated route)");
                 } else {
@@ -1165,30 +1212,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     // A signed locator is only a short-lived route hint. Never cache
     // login, device grants or transport state. Consume before use so a failed
     // connection returns to discovery. Only a successful login may restore it.
-    // Service identity is separate from the short-lived route cache. A proof
-    // is scoped by local UCA/device, domain and pinned service key.
-    let proof = hint.as_ref().map(|path| path.with_extension("pairing"));
-    let mut paired = None;
-    if config.uca.is_some() && config.carrier_fallback {
-        use std::io::Read;
-        if let Some(path) = &proof {
-            if let Ok(file) = std::fs::File::open(path) {
-                let mut bytes = Vec::new();
-                file.take(MAX_WIRE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                paired = discovery
-                    .paired_transport_key_v1(&bytes, &config.server_key, &identity)
-                    .ok()
-                    .or_else(|| uca_pairing_key(&bytes, config, discovery, &identity));
-            }
-        }
-    }
-    let resolved = if config.uca.is_some() && paired.is_none() && cached.is_none() {
-        take_resolved_route(config, discovery, &identity, &mut paired)
-    } else {
-        None
-    };
-    let prior = hint.as_ref().and_then(|path| {
+    let prior = hint.as_ref().filter(|_| compact.is_none()).and_then(|path| {
         use std::io::Read;
         let mut bytes = Vec::new();
         let file = std::fs::File::open(path).ok()?;
@@ -1294,7 +1318,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             &identity,
                         )
                         .await?;
-                    remember_direct(config, identity.public_key(), addr);
+                    client.remember_authenticated_native(config, identity.public_key(), addr);
                     eprintln!("ASAS B transport selected: native-udp (during carrier bind)");
                     return client.serve_stdio().await;
                 }
@@ -1357,21 +1381,17 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             match paired::race_route(probe, lookup, &paired_ready_signal,
                                 |(_, lane)| race_stale && lane.is_some()).await {
                                 paired::Selected::Native(Ok((mut client, addr))) => {
-                                    client.login(&config, config.uca.as_ref().context("cached route requires UCA")?, &identity).await?;
-                                    remember_direct(&config, identity.public_key(), addr);
+                                    client.login(&config, config.uca.as_ref().context("native route requires UCA")?, &identity).await?;
+                                    client.remember_authenticated_native(&config, identity.public_key(), addr);
                                     eprintln!("route-ms recovered-during-discovery={}", started.elapsed().as_millis());
                                     eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
-                                    if let Some(key) = contact {
-                                        return client.serve_io_upgrading(
-                                            BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
-                                            Some(NativeRecovery {
-                                                config: &config, identity: &identity, scope,
-                                                address: Some(addr), expires: None, sequence: 0,
-                                                paired_lane: true, paired_key: Some(key), published_native: false,
-                                            }), None, Startup::default(),
-                                        ).await;
-                                    }
-                                    return client.serve_stdio().await;
+                                    let route = paired.filter(|_| scope.is_relay_only()).map(|key| NativeRecovery {
+                                        config: &config, identity: &identity, scope,
+                                        address: Some(addr), expires: None, sequence: 0,
+                                        paired_lane: true, paired_key: Some(key), published_native: false,
+                                    });
+                                    return client.serve_io_upgrading(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), route, None, Startup::default())
+                                        .await.context(ClientFailureStage::Stdio);
                                 }
                                 paired::Selected::Locator(record) => record,
                                 paired::Selected::Native(Err(err)) => return Err(err.context(ClientFailureStage::Transport)),
@@ -1388,7 +1408,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                         record
                     };
+                    // Only a verified, current service locator may replace the paired
+                    // carrier key. Never learn a key from an address or a failed login.
+                    let pairing_update = if !invited && config.uca.is_some() && config.carrier_fallback {
+                        proof.as_ref().and_then(|path| {
+                            let bytes = novovm_network::discovery_control::encode_node_locator_v1(&record, discovery.pins()).ok()?;
+                            let key = discovery.paired_transport_key_v1(&bytes, &config.server_key, &identity).ok()?;
+                            (Some(key) != paired).then_some((path.clone(), bytes, key))
+                        })
+                    } else { None };
+                    let current_pair = pairing_update.as_ref().map(|(_,_,key)| *key).or(paired);
                     let restore_hint = || {
+                        if let Some((path, bytes, _)) = pairing_update {
+                            save_hint(path, &bytes);
+                        }
                         if let Some((path, bytes)) = consumed {
                             if wall_ms().is_ok_and(|now| locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback)) {
                                 write_hint(path, &bytes, false);
@@ -1426,7 +1459,19 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             Ok(match selected {
                                 Some((stream, path, pending)) => (stream, path, Some(pending)),
                                 None => {
-                                    let lane = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                                    let lane = carrier.connect_observed(&address, |progress| {
+                                        use novovm_network::iroh_transport::IrohConnectProgressV1::*;
+                                        let phase = match progress {
+                                            Started | Retained | StreamReady => return,
+                                            DialStarted => "dialing",
+                                            AddressReady => "address",
+                                            QuicReady => "quic",
+                                            RelayConnected => "connected",
+                                            RelayBackoff => "backoff",
+                                            RelayUnavailable => "unavailable",
+                                        };
+                                        eprintln!("route-ms relay-{phase}={}", started.elapsed().as_millis());
+                                    }).await.context(ClientFailureStage::Transport)?;
                                     let path = lane.path_observer();
                                     (lane.into(), path, None)
                                 }
@@ -1438,12 +1483,19 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             paired::TransportChoice::Carrier(stream) => stream,
                             paired::TransportChoice::Native((mut client, addr)) => {
                                 eprintln!("ASAS B transport selected: native-udp");
-                                if let Some(uca) = &config.uca {
-                                    client.login(&config, uca, &identity).await?;
-                                    restore_hint();
-                                    remember_direct(&config, identity.public_key(), addr);
+                                if config.uca.is_none() {
+                                    return client.serve_stdio().await;
                                 }
-                                return client.serve_stdio().await;
+                                client.login(&config, config.uca.as_ref().context("native route requires UCA")?, &identity).await?;
+                                client.remember_authenticated_native(&config, identity.public_key(), addr);
+                                restore_hint();
+                                let route = current_pair.filter(|_| carrier.is_relay_only()).map(|key| NativeRecovery {
+                                    config: &config, identity: &identity, scope: carrier,
+                                    address: Some(addr), expires: Some(record.expires_at_ms), sequence: record.sequence,
+                                    paired_lane: false, paired_key: Some(key), published_native: true,
+                                });
+                                return client.serve_io_upgrading(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), route, None, Startup::default())
+                                    .await.context(ClientFailureStage::Stdio);
                             }
                         };
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
@@ -1514,8 +1566,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: if invited { 0 } else { record.sequence },
-                                    paired_lane: invited || (paired.is_some() && scope.is_relay_only() && native.is_none()),
-                                    paired_key: paired,
+                                    paired_lane: invited || (current_pair.is_some() && scope.is_relay_only() && native.is_none()),
+                                    paired_key: current_pair,
                                     published_native: native.is_some(),
                                 }),binding, startup,
                             ) => result.context(ClientFailureStage::Stdio),
@@ -1591,7 +1643,7 @@ impl ClientOwnerV1<'static> {
         if let Some(uca) = &config.uca {
             owner.login(config, uca, &key).await?;
             if let Some(addr) = config.server_address {
-                remember_direct(config, key.public_key(), addr);
+                owner.remember_authenticated_native(config, key.public_key(), addr);
             }
         }
         Ok(owner)
@@ -1711,6 +1763,21 @@ impl ClientOwnerV1<'static> {
     }
 }
 impl<'a> ClientOwnerV1<'a> {
+    // Call only after the UCA login or an authenticated promotion. Remember
+    // the socket which won, even when the remote IP and port did not change.
+    fn remember_authenticated_native(&self, config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
+        let Readiness::Udp(socket) = &self.readiness else { return };
+        if self.login.is_none() {
+            return;
+        }
+        let local = if addr.is_ipv4() && config.bind_address.port() == 0 {
+            socket.local_addr().ok().filter(SocketAddr::is_ipv4).map(|a| a.port())
+        } else {
+            None
+        };
+        remember_socket(config, device, addr, local);
+    }
+
     async fn connect_carrier(
         config: &ClientConfigV1,
         identity: &novovm_network::product_overlay::TransportIdentity,
@@ -1745,7 +1812,7 @@ impl<'a> ClientOwnerV1<'a> {
     ) -> Result<(Self, novovm_network::iroh_transport::IrohPathObserverV1)> {
         let cfg = route.config;
         ensure!(
-            route.paired_lane && route.scope.is_relay_only() && cfg.carrier_fallback,
+            route.can_reopen_standby(),
             "standby requires a paired relay"
         );
         let key = route.paired_key.context("missing paired endpoint")?;
@@ -2656,7 +2723,7 @@ impl<'a> ClientOwnerV1<'a> {
         // A cached native win must still acquire the physical relay standby.
         // Launch it only after the desktop subscription proves the worker.
         let mut initial_spare = recovery
-            .filter(|r| r.paired_lane && matches!(self.readiness, Readiness::Udp(_)))
+            .filter(|r| r.can_reopen_standby() && matches!(self.readiness, Readiness::Udp(_)))
             .map(|r| (r, wake.clone()));
         let promote = probe(recovery, wake, None, self.continuation_source());
         tokio::pin!(promote);
@@ -2750,12 +2817,7 @@ impl<'a> ClientOwnerV1<'a> {
                     standby = Some((std::mem::replace(self, native), route, wake));
                     watch.changed_path();
                     if let Some(route) = recovery {
-                        let local = match &self.readiness {
-                            Readiness::Udp(socket) if addr.is_ipv4() && route.config.bind_address.port() == 0 =>
-                                socket.local_addr().ok().map(|addr| addr.port()),
-                            _ => None,
-                        };
-                        remember_socket(route.config, route.identity.public_key(), addr, local);
+                        self.remember_authenticated_native(route.config, route.identity.public_key(), addr);
                     }
                     eprintln!("ASAS B transport promoted: native-udp");
                     // The same authorized worker remains subscribed. Only actual
@@ -2852,10 +2914,7 @@ impl<'a> ClientOwnerV1<'a> {
                     // Give the existing authenticated worker one control-only
                     // round trip. Never retry a user operation or trust a TCP ACK.
                     let pair = recovery.filter(|r| {
-                        r.paired_lane
-                            && r.paired_key.is_some()
-                            && r.scope.is_relay_only()
-                            && r.config.carrier_fallback
+                        r.can_reopen_standby()
                             && subscribed_worker.is_some()
                             && self.login.is_some()
                     });
@@ -3018,11 +3077,7 @@ impl<'a> ClientOwnerV1<'a> {
                     // idle worker for a full business RPC on a dead standby.
                     // Keep draining the original authenticated socket during
                     // confirmation. A late valid pulse can disprove silence.
-                    let paired_restart = confirm_pair
-                        && route.paired_lane
-                        && route.paired_key.is_some()
-                        && route.scope.is_relay_only()
-                        && route.config.carrier_fallback;
+                    let paired_restart = confirm_pair && route.can_reopen_standby();
                     let checked =
                         {
                             let peer = spare.application.authenticated_peer()?.clone();
@@ -3691,6 +3746,9 @@ mod tests {
         assert_eq!(preferred_direct_hint(&path), Some(old));
         remember_socket(&config, &[1], old, Some(49771));
         assert_eq!(direct_socket_hint(&path), Some((old, Some(49771))));
+        remember_socket(&config, &[1], old, Some(49772));
+        assert_eq!(direct_socket_hint(&path), Some((old, Some(49772))));
+        assert_eq!(direct_socket_hint(&previous), Some((latest, None)));
         assert_eq!(direct_hint(&previous), Some(latest));
         assert_eq!(direct_candidates(Some(old), Some(&path)), vec![old, latest]);
         assert_eq!(direct_candidates(None, Some(&path)), vec![old, latest]);
