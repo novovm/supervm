@@ -101,6 +101,10 @@ impl<T> IoTicket<T> {
 pub(crate) enum RecoveryProfile {
     Consensus,
     #[cfg(feature = "iroh-transport")]
+    Journal {
+        document_digest: NodeHash,
+    },
+    #[cfg(feature = "iroh-transport")]
     PrivatePayment,
 }
 
@@ -526,6 +530,10 @@ fn run_owner(
                     );
                     let recovered = match profile {
                         RecoveryProfile::Consensus => store.recover(candidate),
+                        #[cfg(feature = "iroh-transport")]
+                        RecoveryProfile::Journal { document_digest } => {
+                            store.recover_journaled(candidate, document_digest)
+                        }
                         #[cfg(feature = "iroh-transport")]
                         RecoveryProfile::PrivatePayment => store
                             .recover_private_payment_archive(candidate)

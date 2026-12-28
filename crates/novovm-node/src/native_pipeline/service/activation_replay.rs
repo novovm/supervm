@@ -200,7 +200,8 @@ pub fn run(
     let (parent, point, position, semantic_version, round, signed_weight) = replay?;
     drained?;
 
-    let pipeline = CandidatePipeline::start(pipeline_config(&config), OpenMode::Existing)?;
+    let mut pipeline = CandidatePipeline::start(pipeline_config(&config), OpenMode::Existing)?;
+    pipeline.business_schedule = Some(schedule);
     let readback = (|| {
         let mut archive = ArchiveRead::new(point.height, point, position, validators.clone())?;
         let deadline = Instant::now() + WAIT;

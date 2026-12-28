@@ -58,6 +58,37 @@ impl StagedPrivatePaymentArchive {
 /// stored proof, receipt and state transition are valid.
 pub struct RecoveredPrivatePaymentArchive(StoredCandidate);
 
+#[cfg(feature = "iroh-transport")]
+impl StoredCandidate {
+    /// A journal locator pins the immutable document, but does not say which
+    /// business produced it. Decode once, without retrying a failed payment
+    /// as an ordinary candidate or admitting staged confidential history.
+    pub(in crate::native_pipeline::persistence) fn load_journaled(
+        id: NodeHash,
+        document_digest: NodeHash,
+        budget: PacketBudget,
+        read: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+        archive: &dyn StateNodeReader,
+    ) -> Result<Option<Self>> {
+        let Some(stored) = Self::load_checked_records(id, budget, read, |kind, digest| {
+            digest == document_digest
+                && matches!(
+                    kind,
+                    CandidateKind::Consensus | CandidateKind::PrivatePayment
+                )
+        })?
+        else {
+            return Ok(None);
+        };
+        if note_state::is_payment_profile(stored.context()) {
+            let payment = RecoveredPrivatePaymentArchive(stored);
+            payment.verify_persisted_writes(archive, budget)?;
+            return Ok(Some(payment.into_stored()));
+        }
+        Ok(Some(stored))
+    }
+}
+
 impl RecoveredPrivatePaymentArchive {
     #[cfg(feature = "iroh-transport")]
     pub(in crate::native_pipeline::persistence) fn into_stored(self) -> StoredCandidate {

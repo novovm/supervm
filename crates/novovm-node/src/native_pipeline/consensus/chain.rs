@@ -124,6 +124,16 @@ impl ChainRecord {
     pub(crate) fn candidate_id(&self) -> Hash {
         self.candidate_id
     }
+    fn read_candidate(
+        &self,
+        pipeline: &CandidatePipeline,
+    ) -> Result<Option<IoTicket<Option<StoredCandidate>>>> {
+        pipeline.try_recover_journal_candidate(
+            self.candidate_id(),
+            self.document_digest,
+            self.context.height,
+        )
+    }
     pub(crate) fn outbox_key(&self) -> MetaKey {
         MetaKey::ConsensusOutbox {
             validator: self.outbox_validator,
@@ -524,8 +534,7 @@ impl ArchiveRead {
                 mut ticket,
             } => {
                 if ticket.is_none() {
-                    ticket =
-                        pipeline.try_recover_consensus_candidate(evidence.record.candidate_id())?;
+                    ticket = evidence.record.read_candidate(pipeline)?;
                 }
                 let Some(reply) = take_reply(&mut ticket)? else {
                     self.stage = ArchiveStage::Candidate { evidence, ticket };
@@ -533,6 +542,19 @@ impl ArchiveRead {
                 };
                 let stored = reply.context("archive decided candidate missing")?;
                 evidence.record.verify_candidate(&stored, &self.set)?;
+                if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                    stored.context(),
+                ) {
+                    ensure!(
+                        super::business_activation::matches_configured(
+                            pipeline.business_schedule.as_deref(),
+                            stored.context(),
+                            evidence.record.context(),
+                            evidence.record.parent(),
+                        ),
+                        "archived payment violates configured business activation"
+                    );
+                }
                 Ok(Some(Some(ArchiveBlock {
                     stored: Arc::new(stored),
                     proposal: evidence.proposal,
@@ -727,14 +749,14 @@ impl ChainRecovery {
                     &self.set,
                 )?;
                 self.stage = RecoveryStage::Candidate {
-                    ticket: pipeline.try_recover_consensus_candidate(record.candidate_id())?,
+                    ticket: record.read_candidate(pipeline)?,
                     record,
                 };
                 Ok(None)
             }
             RecoveryStage::Candidate { record, mut ticket } => {
                 if ticket.is_none() {
-                    ticket = pipeline.try_recover_consensus_candidate(record.candidate_id())?;
+                    ticket = record.read_candidate(pipeline)?;
                 }
                 let Some(reply) = take_reply(&mut ticket)? else {
                     self.stage = RecoveryStage::Candidate { record, ticket };

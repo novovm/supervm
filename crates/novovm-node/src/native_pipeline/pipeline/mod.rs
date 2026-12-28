@@ -1012,6 +1012,37 @@ impl CandidatePipeline {
             .try_read(keys)
     }
 
+    /// Only a local journal locator (or the validated decision outbox's
+    /// chain record) supplies this digest. Callers must still bind the block
+    /// statement, parent and active schedule before using a recovered body.
+    pub(crate) fn try_recover_journal_candidate(
+        &self,
+        candidate: NodeHash,
+        document_digest: NodeHash,
+        height: u64,
+    ) -> Result<Option<IoTicket<Option<crate::native_pipeline::persistence::StoredCandidate>>>>
+    {
+        #[cfg(feature = "iroh-transport")]
+        if self
+            .business_schedule
+            .as_ref()
+            .and_then(|s| s.genesis_payment_at(height))
+            .is_some()
+        {
+            return self
+                .metadata
+                .as_ref()
+                .context("pipeline metadata closed")?
+                .try_recover(
+                    candidate,
+                    super::persistence::io::RecoveryProfile::Journal { document_digest },
+                );
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        let _ = (height, document_digest);
+        self.try_recover_consensus_candidate(candidate)
+    }
+
     pub(crate) fn try_recover_consensus_candidate(
         &self,
         candidate: NodeHash,

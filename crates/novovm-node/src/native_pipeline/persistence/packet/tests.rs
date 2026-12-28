@@ -19,6 +19,9 @@ use ed25519_dalek::{Signer, SigningKey};
 #[path = "uca_tests.rs"]
 mod uca_tests;
 
+#[cfg(feature = "iroh-transport")]
+mod b2_reopen;
+
 #[test]
 fn packet_access_capacity_matches_tree_without_widening_other_limits() {
     let budget = PacketBudget::default();

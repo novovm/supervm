@@ -374,8 +374,17 @@ impl StoredCandidate {
     fn load_records(
         candidate_id: NodeHash,
         budget: PacketBudget,
-        mut read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+        read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
         expected: CandidateKind,
+    ) -> Result<Option<Self>> {
+        Self::load_checked_records(candidate_id, budget, read_batch, |kind, _| kind == expected)
+    }
+
+    fn load_checked_records(
+        candidate_id: NodeHash,
+        budget: PacketBudget,
+        mut read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+        accept: impl FnOnce(CandidateKind, NodeHash) -> bool,
     ) -> Result<Option<Self>> {
         let key = marker_key(candidate_id);
         let mut read = read_exact_batch(&mut read_batch, std::slice::from_ref(&key))?;
@@ -415,7 +424,10 @@ impl StoredCandidate {
         );
         let decoded = decode_document(&document, candidate_id, budget)?;
         ensure!(
-            CandidateKind::for_context(decoded.plan.context()) == expected,
+            accept(
+                CandidateKind::for_context(decoded.plan.context()),
+                header.digest
+            ),
             "candidate archive does not match the requested execution stage"
         );
         let mut nodes = BTreeMap::new();

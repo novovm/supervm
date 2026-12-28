@@ -441,6 +441,29 @@ impl CandidateStore {
     /// Missing complete marker is None; present-but-damaged never auto-repairs.
     pub fn recover(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
         let candidate = StoredCandidate::load(id, self.budget, |keys| self.read_relative(keys))?;
+        self.check_recovered_roots(candidate)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn recover_journaled(
+        &self,
+        id: NodeHash,
+        document_digest: NodeHash,
+    ) -> Result<Option<StoredCandidate>> {
+        let candidate = StoredCandidate::load_journaled(
+            id,
+            document_digest,
+            self.budget,
+            |keys| self.read_relative(keys),
+            self,
+        )?;
+        self.check_recovered_roots(candidate)
+    }
+
+    fn check_recovered_roots(
+        &self,
+        candidate: Option<StoredCandidate>,
+    ) -> Result<Option<StoredCandidate>> {
         if let Some(candidate) = &candidate {
             ensure!(
                 self.domain.matches(candidate.context()),

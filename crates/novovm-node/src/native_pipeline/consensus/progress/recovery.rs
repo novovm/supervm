@@ -72,10 +72,15 @@ impl RoundProgress {
                 ticket: None,
             });
         }
+        let height = self.context().height;
         match self.recovery_work.as_mut().expect("recovery work") {
             Work::Read { locator, ticket } => {
                 if ticket.is_none() {
-                    *ticket = pipeline.try_recover_consensus_candidate(locator.candidate_id)?;
+                    *ticket = pipeline.try_recover_journal_candidate(
+                        locator.candidate_id,
+                        locator.document_digest,
+                        height,
+                    )?;
                     return Ok(());
                 }
                 let Some(stored) = ticket.as_mut().expect("read ticket").try_take()? else {
