@@ -556,6 +556,22 @@ fn locator_covers_probe(now: u64, expires: u64, carrier_fallback: bool) -> bool 
     expires.saturating_sub(now) > native_probe_budget(carrier_fallback).as_millis() as u64
 }
 
+// A cached IPv4 socket may have lost its NAT binding even when the server
+// has not moved. The signed probe uses open_native without RecoveryFlight,
+// so an automatic bind gets a fresh socket. Never change an explicit binding.
+fn probe_signed_route(
+    address: SocketAddr,
+    cached: Option<SocketAddr>,
+    manual: Option<SocketAddr>,
+    bind: SocketAddr,
+    has_backup: bool,
+) -> bool {
+    !has_backup
+        || (Some(address) != manual
+            && (Some(address) != cached
+                || (manual.is_none() && address.is_ipv4() && bind.port() == 0)))
+}
+
 fn carrier_fallback_route(
     config: &ClientConfigV1,
     record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
@@ -1388,7 +1404,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
                     let has_backup = carrier_fallback_route(&config, &record).is_ok();
                     let direct = native.as_ref().map(|route| route.address).filter(|addr| {
-                        !has_backup || (Some(*addr) != cached && Some(*addr) != config.server_address)
+                        probe_signed_route(*addr, cached, config.server_address, config.bind_address, has_backup)
                     });
                     let relay_config = if !has_backup || scope.is_relay_only() {
                         None
@@ -3457,6 +3473,21 @@ mod tests {
             Duration::from_millis(800)
         );
     }
+    #[test]
+    fn signed_ipv4_route_can_recover_after_a_silent_cached_binding() {
+        let server: SocketAddr = "192.0.2.1:31000".parse().unwrap();
+        let auto = "0.0.0.0:0".parse().unwrap();
+        let fixed = "0.0.0.0:32100".parse().unwrap();
+        let old = Some(server);
+        assert!(probe_signed_route(server, old, None, auto, true));
+        assert!(!probe_signed_route(server, old, None, fixed, true));
+        assert!(!probe_signed_route(server, old, old, auto, true));
+        assert!(probe_signed_route(server, old, old, fixed, false));
+        assert!(probe_signed_route(server, None, None, fixed, true));
+        let v6 = "[2001:db8::1]:31000".parse().unwrap();
+        assert!(!probe_signed_route(v6, Some(v6), None, auto, true));
+    }
+
     #[test]
     fn cached_locator_must_outlive_the_native_probe() {
         assert!(!locator_covers_probe(100, 90, true));
