@@ -385,6 +385,17 @@ impl Refresh {
         }
     }
 
+    // Keep addresses, challenge material and peer identities out of diagnostics.
+    fn trace_listener(&self, _index: usize, _stage: &'static str) {
+        #[cfg(feature = "iroh-transport")]
+        if !self.is_configured() {
+            crate::native_application::timing::record(
+                "observer",
+                format_args!("listener_witness={_index} stage={_stage}"),
+            );
+        }
+    }
+
     fn failed(
         &mut self,
         endpoint: &NativeEndpoint,
@@ -491,6 +502,7 @@ impl Refresh {
                 }
             }
             let Ok(attempt) = endpoint.start_observation_peer(&peers[0], wall_ms, now) else {
+                self.trace_listener(0, "start_failed");
                 self.failed(endpoint, now, peers, 0);
                 return;
             };
@@ -515,6 +527,7 @@ impl Refresh {
                     .sent
                     .is_some_and(|id| endpoint.session_id(attempt.peer) != Some(id)))
         {
+            self.trace_listener(index, "session_lost");
             self.failed(endpoint, now, round.peers, index);
             return;
         }
@@ -563,12 +576,14 @@ impl Refresh {
                 },
             );
             if !approved {
+                self.trace_listener(index, "sources_changed");
                 self.state.store(None);
                 self.failed(endpoint, now, round.peers, index);
                 return;
             }
             if let Some(first) = round.first {
                 if first != address {
+                    self.trace_listener(index, "mapping_mismatch");
                     self.state.store(None);
                     self.failed(endpoint, now, round.peers, index);
                     return;
@@ -576,6 +591,7 @@ impl Refresh {
                 let valid = address.is_ipv4() == self.local.is_ipv4()
                     && is_public_observed_endpoint_v2(address);
                 self.retry = None;
+                self.trace_listener(index, if valid { "confirmed" } else { "non_public" });
                 self.notify((!valid).then_some(1));
                 self.state.store(valid.then_some(Mapping {
                     address,
@@ -589,13 +605,23 @@ impl Refresh {
             } else if let Ok(attempt) =
                 endpoint.start_observation_peer(&round.peers[1], wall_ms, now)
             {
+                self.trace_listener(0, "observed");
                 round.first = Some(address);
                 round.attempt = attempt;
                 self.round = Some(round);
             } else {
+                self.trace_listener(1, "start_failed");
                 self.failed(endpoint, now, round.peers, 1);
             }
         } else if now >= attempt.deadline {
+            let stage = if attempt.sent.is_some() {
+                "reply_timeout"
+            } else if endpoint.session_id(attempt.peer).is_some() {
+                "send_timeout"
+            } else {
+                "handshake_timeout"
+            };
+            self.trace_listener(index, stage);
             endpoint.end_observation_peer(attempt.peer);
             self.failed(endpoint, now, round.peers, index);
         } else {
