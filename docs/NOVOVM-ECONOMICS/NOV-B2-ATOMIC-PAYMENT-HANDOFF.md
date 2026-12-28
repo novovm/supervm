@@ -18,7 +18,7 @@ AOEM `a4a561dd` 和 SUPERVM `c47acd8d` 只保留为已提交的实现记录，�
 
 以 SUPERVM `1551e1bb` 为基线。Windows 的签付和中断恢复由 SDK 核对原开户包、身份、在用设备和收款人。确认界面复用 SDK 核定的付款人，`export_and_retain` 的确认回调第一项为该号码。仅报价时不用初始化出证器。获准支付仍须核验规则及运行库，出证与独立验真各有自己的会话。未跨请求缓存身份或支出授权。
 
-在原钱包以非管理员身份完成同一认证父头的三方收款资料核对和首笔只读报价。Windows 调试构建仅链接 Rust 库和命令行程序，原清单恢复后 `windows-b2` 锁定依赖检查通过。报价没有生成证明、授权或交易。实收与找零共用已有终局来源恢复和归属校验，费用输出不可选。实收再付和找零再花仍待链上验证。
+在原钱包以非管理员身份完成同一认证父头的三方收款资料核对和首笔只读报价。Windows 调试构建仅链接 Rust 库和命令行程序，原清单恢复后 `windows-b2` 锁定依赖检查通过。同一版本在 H23 以原付款钱包和原收款凭据通过只读报价，单独换成另一已开户钱包的真实奖励包摘要后以 `mismatch` 拒绝，退出码 1。两次都没有生成证明、授权或交易。实收与找零共用已有终局来源恢复和归属校验，费用输出不可选。实收再付和找零再花仍待链上验证。
 
 [原 B2 授权实现](https://github.com/novovm/supervm/blob/f519b436/proofs/private-payment/src/delegated.rs)要求已获控制者授权的委托承诺在认证父状态内。按本地已认证头复核到 H23，没有私付或委托批次。NOVONET 设备许可不授予票据支出权。[当前 AOEM](https://github.com/AOEM-Core/AOEM/blob/a4a561dd/crates/optional/zkvm-executor/src/halo2_backend/nov_b2_payment.rs)另一条单笔路径把控制者验签放进电路，已撤下。缺少能在同笔交易内由节点独立核验、又不暴露稳定身份的原控制者授权依据。只验一次性钥签名无法确认该钥有权支出本张票据。保留拒绝，暂停 V17 签投和切换。
 
@@ -26,14 +26,14 @@ AOEM `a4a561dd` 和 SUPERVM `c47acd8d` 只保留为已提交的实现记录，�
 
 **先解决授权归属。** [月初的离线基线](NOV-PRIVATE-PAYMENT-ARCHITECTURE.md)已验证证明外验签、独立验真和重开拒绝重复消费。[12 月 9 日裁剪记录](https://github.com/AOEM-Core/AOEM/blob/34d869803cb006e0d13179286d362cf9b3ad0e98/docs/perf/NOV-UCA-HALO2-CONTROLLER-DELEGATION-TRIM.md#裁剪关系的接管条件)列明移出的责任。[单机授权实现](https://github.com/novovm/supervm/commit/3f08c958)只在研究测试中验证。先查现有认证材料能否让独立节点在不暴露稳定身份的前提下，确认当前控制者授权这把一次性钥花这张票据、执行这笔意图。必须查授权代次、撤销和有效期，防止替换收款人或金额。只验签名或比对公开摘要都不足。找不到等价证据就保留拒绝，停止激活。不得用新电路、公开身份或先上链委托绕过此缺口。
 
-**按真实使用修正钱包。** 下表是源码审查结果和拟修方向，尚无实网付款结果。
+**按真实使用修正钱包。** 下表区分现有能力与剩余工作，尚无实网付款结果。
 
 | 用户场景 | 当前限制 | 最小处理 |
 | --- | --- | --- |
-| 付完还能用余款 | [构造器](../../sdk/mobile/packages/wallet/src/native/certified_k13.rs)单输入且要求正找零。收款为输出 0，找零为 1。[Windows 入口](../../sdk/mobile/packages/wallet/src/bin/novovm-enrollment/b2.rs)允许从奖励或收款支付，未接入找零。 | 复用[已认证收入恢复](../../sdk/mobile/packages/wallet/src/native/funding.rs)，按本钱包归属、终局来源和未花状态选取收款与找零。不能只放宽序号。余额分散和恰好付清仍受单输入与正找零约束。 |
+| 付完还能用余款 | [构造器](../../sdk/mobile/packages/wallet/src/native/certified_k13.rs)单输入且要求正找零。收款为输出 0，找零为 1。[Windows 入口](../../sdk/mobile/packages/wallet/src/bin/novovm-enrollment/b2.rs)已接入奖励、收款和找零三种输入来源。 | 宿主仍需提供[已认证收入恢复](../../sdk/mobile/packages/wallet/src/native/funding.rs)所需的终局原件和输出位置。自动选款及真实再支付待验。余额分散和恰好付清仍受单输入与正找零约束。 |
 | 收款时手机离线，开机后再付 | [手机付款](https://github.com/XujueKing/NOVOCHAT/blob/3abba2f08ec74de0d2ba79a6af569e5f159f28bb/crates/chat-core/src/wallet_private_payment.rs#L774)仍走先委托后付款。[实收选择](https://github.com/XujueKing/NOVOCHAT/blob/3abba2f08ec74de0d2ba79a6af569e5f159f28bb/crates/novochat/src/account/sdk.rs#L454)只见定义。 | 统一走钱包入口。收方从可核验的终局交易恢复，不能依赖付款人的受保护文件。再付时确认消费该笔实收，不能用开户奖励代替。 |
 | 出证期间有人先出块，或点击付款后断电 | 付款绑定下一块的父状态。[Windows 钱包](../../sdk/mobile/packages/wallet/src/native/certified_k13/windows.rs)出证前即保留一次性钥，提交前即写投递标记。父头未变且投递标记不存在时，已封存的完整原包可恢复，未见中途失败或父头失效后的完整处理。 | 结果不明只查原件与终局花费状态。确认原件不能再入块且票据未花后才可重新审核。禁止删除标记重试、自动补签或重投。 |
-| 打开钱包，连续付款 | Windows 命令与 SDK 在同一调用内分别读取开户原件并检查身份。AOEM 参数只在匹配的活跃会话中共享，随进程退出释放。 | 同次操作复用相同已验原件和父根下的事实。只读报价不建证明密钥。常驻会话按电路和公开容量复用参数。签名前仍核当前授权，节点独立验真，不缓存授权结论。 |
+| 打开钱包，连续付款 | Windows 签付与恢复已由 SDK 核对开户原件和身份。AOEM 参数只在匹配的活跃会话中共享，随进程退出释放。 | 同次操作复用相同已验原件和父根下的事实。只读报价不建证明密钥。常驻会话按电路和公开容量复用参数。签名前仍核当前授权，节点独立验真，不缓存授权结论。 |
 
 **结算要求。** 全网按同一认证父根选容量，避免泄露个人路径深度。NOVOVM 负责准入、共识与调度，AOEM 执行计算和原子结算。保留密文交付、金额守恒、费率和归属核验、一次性钥与同票据防重，隐藏金额及收付关联。收款、找零、费用、稳定花费标识要么一并落盘，要么都不生效。钱包只按已验终局更新可花余额。UCA 负责节点及规则切换。首笔可安全准备且四端实现一致后才按最新父头办理三席审批。旧提案不复用。仅通过 Git 交接。
 
