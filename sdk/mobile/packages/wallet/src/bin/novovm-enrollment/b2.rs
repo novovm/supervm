@@ -349,14 +349,10 @@ pub(super) fn run(
             depths.iter().all(|&n| n <= usize::from(capacity)),
             "invalid certified B2 capacity"
         );
-        let mut prover = state.b2_proof_session()?;
-        let mut verifier = state.b2_proof_session()?;
-        let warm = Instant::now();
-        prover.prepare_b2_prover(capacity)?;
-        let prover_ms = warm.elapsed().as_millis();
-        let warm = Instant::now();
-        verifier.prepare_b2_verifier(capacity)?;
-        let verifier_ms = warm.elapsed().as_millis();
+        // A quote exits without proof work. Check the pinned runtime here;
+        // export prepares both lanes in the process that actually uses them.
+        let runtime = state.b2_proof_session()?;
+        runtime.require_b2_prover_for_depth(capacity)?;
         ensure!(
             state.b2_parent_capacity()? == (parent, capacity),
             "review parent changed"
@@ -365,7 +361,7 @@ pub(super) fn run(
             json!({"parent":parent,"capacity":capacity,"input_atoms":holding.note.opening().amount.to_string(),
             "amount_atoms":amount.to_string(),"fee_atoms":charge.to_string(),"change_atoms":change.to_string(),
             "certificate_verified":rules.is_some(),
-            "recipient":dest.number,"current_depths":depths,"prover_setup_ms":prover_ms,"verifier_setup_ms":verifier_ms,
+            "recipient":dest.number,"current_depths":depths,"proof_prepared":false,
             "elapsed_ms":started.elapsed().as_millis(),"signed":false,"submitted":false}),
         );
     }
