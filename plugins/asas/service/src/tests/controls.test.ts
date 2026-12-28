@@ -1003,3 +1003,25 @@ test('Claude service restart displays prior controls but never admits a stale se
     } finally { await app.close(); }
   } finally { resolve(old); await rm(root, { recursive:true, force:true }); }
 });
+
+test('Claude refresh failure keeps display only and a successful removal clears it', async t => {
+  const old: EngineControls = { version: 1, claudePlan: 'Pro',
+    models: { old: { efforts: ['high'], permissionModes: ['default'] } } };
+  let now = Date.now(), calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const controls = cachedControls(async () => {
+    if (++calls === 1) return old;
+    if (calls < 4) throw Error('provider unavailable');
+    return { version: 1, models: {} };
+  }, { read: async () => undefined, write: async () => {} });
+  await controls();
+  now += 61000;
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual((await controls()).models, {});
+    assert.deepEqual(controls.snapshot!()?.models, old.models);
+    assert.equal(controls.snapshot!()?.claudePlan, undefined);
+    now += 16000;
+  }
+  await controls();
+  assert.deepEqual(controls.snapshot!()?.models, {});
+});

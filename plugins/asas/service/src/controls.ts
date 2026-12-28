@@ -28,16 +28,17 @@ export function claudeDisplayCache(directory: string, models?: string[], executa
 }
 
 export function cachedControls(load: () => Promise<EngineControls>, display?: ReturnType<typeof claudeDisplayCache>): ControlProvider {
-  let restored: EngineControls | undefined;
+  let restored: EngineControls | undefined, refreshFailed = false;
   if (display) void display.read().then(value => {
-    if (!cached) restored = value;
+    if (!cached || (refreshFailed && !restored)) restored = value;
   }).catch(() => { /* Missing or invalid advisory data must not affect live discovery. */ });
   let cached: EngineControls | undefined, expires = 0, pending: Promise<EngineControls> | undefined;
   const get: ControlProvider = () => {
     if (cached && Date.now() < expires) return Promise.resolve(cached);
     return pending ??= new Promise<void>(resolve => setImmediate(resolve)).then(load).then(value => {
       const next = EngineControls.parse(value);
-      const changed = JSON.stringify(cached) !== JSON.stringify(next);
+      const changed = refreshFailed || JSON.stringify(cached) !== JSON.stringify(next);
+      refreshFailed = false;
       restored = undefined;
       if (changed && display) void display.write(next).catch(() => { /* The live epoch is authoritative. */ });
       cached = next; expires = Date.now() + 60000;
@@ -45,13 +46,23 @@ export function cachedControls(load: () => Promise<EngineControls>, display?: Re
       return cached;
     }).catch(() => {
       const previous = cached ?? restored;
-      restored = undefined;
+      // A failed refresh is not an authoritative empty catalog. Retain only
+      // display metadata. Selection and submission still read the empty live set.
+      if (display && cached && !refreshFailed) {
+        const { version, models, catalog } = cached;
+        restored = { version, models, catalog };
+      }
+      refreshFailed = true;
       cached = { version: 1, models: {} }; expires = Date.now() + 15000;
       if (previous && JSON.stringify(previous) !== JSON.stringify(cached)) get.onChange?.();
       return cached;
     }).finally(() => { pending = undefined; });
   };
   return Object.assign(get, { snapshot: () => {
+    if (refreshFailed && restored) {
+      if (Date.now() >= expires) void get();
+      return restored;
+    }
     if (cached && Date.now() < expires) return cached;
     void get();
     // Model controls remain advisory until submit verifies them. Rate limits
