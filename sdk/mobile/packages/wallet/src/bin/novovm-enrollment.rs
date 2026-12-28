@@ -78,7 +78,24 @@ struct Input {
     signature: Option<Vec<u8>>,
     digest: Option<[u8; 32]>,
     activation: Option<String>,
+    #[cfg(all(windows, feature = "windows-b2"))]
+    received: Option<Received>,
     node_enrollment: Option<node::NodeEnrollment>,
+}
+
+/// Read-only. An explicit source is mandatory; never substitute the enrollment
+/// grant for a missing, mismatched or already spent transfer.
+#[cfg(all(windows, feature = "windows-b2"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Received {
+    manifest: std::path::PathBuf,
+    archive: std::path::PathBuf,
+    parent: novovm_wallet::native::ReviewedParent,
+    signed_packet_sha256: [u8; 32],
+    transaction: usize,
+    output: usize,
+    expected_atoms: String,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -95,6 +112,12 @@ fn run() -> anyhow::Result<serde_json::Value> {
     std::io::stdin().take(131073).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 131072, "oversized input");
     let input: Input = serde_json::from_slice(&bytes)?;
+    #[cfg(all(windows, feature = "windows-b2"))]
+    ensure!(
+        input.received.is_some() == (input.action == "received-inventory")
+            && (input.received.is_none() || input.node_enrollment.is_none()),
+        "invalid payment inventory request"
+    );
     #[cfg(target_os = "linux")]
     ensure!(
         novovm_protocol::nov_network::ISOLATED_V4 && input.node_enrollment.is_some(),
@@ -139,6 +162,8 @@ fn run() -> anyhow::Result<serde_json::Value> {
         "restore original review"
     );
     let reward_action = input.action.strip_prefix("reward-");
+    let received_inventory =
+        cfg!(all(windows, feature = "windows-b2")) && input.action == "received-inventory";
     // A V14 application and its reward were finalized as one envelope.
     // It has no separate identity delivery. Allow readback only.
     let combined_inventory = input.action == "inventory";
@@ -153,7 +178,12 @@ fn run() -> anyhow::Result<serde_json::Value> {
             "missing delivered enrollment or unexpected signature"
         );
     }
-    if let Some(action) = reward_action {
+    if received_inventory {
+        ensure!(
+            identity_retained && input.signature.is_none() && input.digest.is_none(),
+            "invalid received inventory scope"
+        );
+    } else if let Some(action) = reward_action {
         ensure!(
             identity_retained
                 && input.signature.is_none()
@@ -241,7 +271,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
         view: &view,
     };
     #[cfg(windows)]
-    if reward_action.is_some() {
+    if reward_action.is_some() || received_inventory {
         // A delivery marker alone cannot authorize settlement. Bind the original
         // request to its certified position before entering the reward-only path.
         // The SDK verifies the unspent ticket at the current root on prove/send.
@@ -281,7 +311,9 @@ fn run() -> anyhow::Result<serde_json::Value> {
     }
     let action = reward_action.unwrap_or(input.action.as_str());
     match action {
-        "inventory" if combined_inventory || reward_action.is_some() => {
+        "inventory" | "received-inventory"
+            if combined_inventory || reward_action.is_some() || received_inventory =>
+        {
             use novovm_wallet::native::{
                 funding::{recover_enrollment_reward_at, ExistingAccountView},
                 InstalledNovRecipientState,
@@ -321,20 +353,65 @@ fn run() -> anyhow::Result<serde_json::Value> {
                     signature: packet.signatures[0],
                 },
             };
-            let holding = recover_enrollment_reward_at(
-                &mut state,
-                &verifier,
-                &local,
-                &bytes,
-                packet.context.prior_count,
-            )?;
+            let holding = match action {
+                "inventory" => recover_enrollment_reward_at(
+                    &mut state,
+                    &verifier,
+                    &local,
+                    &bytes,
+                    packet.context.prior_count,
+                )?,
+                #[cfg(all(windows, feature = "windows-b2"))]
+                "received-inventory" => {
+                    use novovm_node::native_pipeline::{
+                        consensus::business_activation::GenesisB2,
+                        service::config::uca_genesis::UcaGenesisManifestV2,
+                    };
+                    use novovm_wallet::native::funding::ReviewedIncome;
+                    let src = input.received.as_ref().context("missing payment source")?;
+                    let certificate = activation.as_ref().context("missing payment certificate")?;
+                    ensure!(
+                        src.manifest.is_absolute() && src.archive.is_absolute(),
+                        "invalid payment path"
+                    );
+                    let genesis =
+                        GenesisB2::from_manifest(&UcaGenesisManifestV2::read_file(&src.manifest)?)?;
+                    let rules = state.verified_path8_rules(&genesis, certificate)?;
+                    state.read_local_enrollment_reward(&at, &bytes)?;
+                    state.current_view_at(
+                        packet.economic_pin,
+                        at.state_root,
+                        local.credential.claim,
+                    )?;
+                    ReviewedIncome {
+                        archive: &src.archive,
+                        parent: &src.parent,
+                        signed_packet_sha256: src.signed_packet_sha256,
+                        transaction: src.transaction,
+                        output: src.output,
+                        expected_atoms: src.expected_atoms.parse()?,
+                    }
+                    .recover(
+                        &mut state,
+                        &verifier,
+                        &local,
+                        (&rules, certificate),
+                    )?
+                }
+                _ => anyhow::bail!("unsupported inventory source"),
+            };
             let mut inventory = json!({
                 "height":holding.authority.height,
                 "state":holding.authority.state_root,
-                "reward_atoms":holding.note.opening().amount.to_string(),
                 "path_depth":holding.path_depth,
                 "fits_uca32_input":holding.fits_uca32_input()
             });
+            let units = if action == "inventory" {
+                "reward_atoms"
+            } else {
+                "received_atoms"
+            };
+            inventory[units] = holding.note.opening().amount.to_string().into();
             if combined_inventory || cfg!(all(windows, feature = "windows-b2")) {
                 let head = &holding.authority;
                 let AccountId::Bytes32(payer) = &head.account else {

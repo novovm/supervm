@@ -75,19 +75,40 @@ impl InstalledNovRecipientState {
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
     ) -> Result<ParentPoint> {
+        self.read_reviewed_private_payment_packet(
+            archive_path,
+            reviewed,
+            expected_hash,
+            index,
+            profile,
+            packet_budget,
+        )
+        .map(|(point, _)| point)
+    }
+
+    /// Return the exact packet checked against the review, without reopening
+    /// the archive between receipt verification and local output recovery.
+    pub fn read_reviewed_private_payment_packet(
+        &mut self,
+        archive_path: &Path,
+        reviewed: &ParentPoint,
+        expected_hash: [u8; 32],
+        index: usize,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        packet_budget: PacketBudget,
+    ) -> Result<(ParentPoint, Vec<u8>)> {
         ensure!(expected_hash != [0; 32], "missing private payment hash");
         let height = reviewed
             .height
             .checked_add(1)
             .context("payment height exhausted")?;
-        let (point, _) = self.replay_archive(
+        self.replay_archive(
             archive_path,
             (height, Some(index)),
             profile,
             packet_budget,
             Some((reviewed, &[expected_hash])),
-        )?;
-        Ok(point)
+        )
     }
 
     /// Verify one complete payment block in the approved order. Every hash
@@ -257,6 +278,7 @@ impl InstalledNovRecipientState {
             .context("missing private payment archive body")?;
         candidate.bind_certified_header(&header)?;
         let mut selected = Vec::new();
+        let single = index.is_some();
         for (offset, index) in indices.enumerate() {
             let payment = candidate
                 .payment(index, packet_budget.max_transaction_bytes)?
@@ -284,7 +306,8 @@ impl InstalledNovRecipientState {
                     reviewed,
                     expected[offset],
                 )?;
-            } else {
+            }
+            if single {
                 selected = packet;
             }
             // Check each selected insert-only write at the same installed tip.

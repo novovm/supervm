@@ -463,7 +463,61 @@ pub fn recover_existing_archive_slot(
         profile.1,
         PacketBudget::default(),
     )?;
-    let holding = recover_holding(resolver, local.account, local.viewing, &packet, output)?;
+    recover_archive_output(resolver, local, &at, &packet, output)
+}
+
+/// Exact source selected by the receiver. The hash covers the signed NVNPAY01
+/// bytes, not the public input digest, transport acknowledgement or note ID.
+pub struct ReviewedIncome<'a> {
+    pub archive: &'a std::path::Path,
+    pub parent: &'a ReviewedParent,
+    pub signed_packet_sha256: [u8; 32],
+    pub transaction: usize,
+    pub output: usize,
+    pub expected_atoms: u128,
+}
+
+impl ReviewedIncome<'_> {
+    pub fn recover(
+        &self,
+        resolver: &mut InstalledNovRecipientState,
+        verifier: &MldsaRuntime,
+        local: &ExistingAccountView<'_>,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+    ) -> Result<RecoveredHolding> {
+        ensure!(
+            self.parent.height < local.height
+                && self.expected_atoms != 0
+                && self.output < 3
+                && profile.0.requires_b2_grant(),
+            "invalid B2 income selection"
+        );
+        let at = checked_existing_view(resolver, verifier, local)?;
+        let (_, packet) = resolver.read_reviewed_private_payment_packet(
+            self.archive,
+            self.parent,
+            self.signed_packet_sha256,
+            self.transaction,
+            profile,
+            PacketBudget::default(),
+        )?;
+        let holding = recover_archive_output(resolver, local, &at, &packet, self.output)?;
+        ensure!(
+            holding.note.opening().amount == self.expected_atoms,
+            "received amount mismatch"
+        );
+        Ok(holding)
+    }
+}
+
+fn recover_archive_output(
+    resolver: &mut InstalledNovRecipientState,
+    local: &ExistingAccountView<'_>,
+    at: &CertifiedNovRecipientAuthority,
+    packet: &[u8],
+    output: usize,
+) -> Result<RecoveredHolding> {
+    let holding = recover_holding(resolver, local.account, local.viewing, packet, output)?;
     let current = &holding.authority;
     ensure!(
         current.chain_id == at.chain_id

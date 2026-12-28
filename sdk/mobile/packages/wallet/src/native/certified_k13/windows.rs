@@ -1,6 +1,8 @@
 //! Windows owner custody. Only accepts an already reviewed B2 payment.
 use super::*;
+use crate::enrollment_reward::installed::{BusinessActivationConfig, InstalledEnrollment};
 use crate::enrollment_reward::{check_private_path, read_protected_packet, store_windows};
+use novovm_node::native_pipeline::consensus::business_activation::GenesisB2;
 use novovm_protocol::{private_nov_b2 as b2, uca_spend::spend_key_ref_v1};
 use novovm_relay::purpose_keys::{load_mldsa, PurposeKeyMaterialV3, PurposeV1};
 use rand::{rngs::OsRng, TryRngCore};
@@ -9,6 +11,149 @@ use std::path::{Path, PathBuf};
 
 type Public = [u8; MLDSA65_PUBLIC_KEY_BYTES];
 type Signature = [u8; MLDSA65_SIGNATURE_BYTES];
+
+/// The enrollment packet always supplies the owner's signed viewing credential.
+/// Only an explicit reward selection may spend its first output.
+pub enum SpendSource<'a> {
+    Reward { packet_sha256: [u8; 32] },
+    Received(funding::ReviewedIncome<'a>),
+}
+
+/// The host retains the exact source and asks the owner for each approval.
+/// Neither operation opens a transport or submits a transaction.
+pub struct EnrolledPayment<'a> {
+    pub wallet: &'a InstalledEnrollment<'a>,
+    pub genesis: &'a GenesisB2,
+    pub certificate: &'a BusinessActivationConfig,
+    pub source: SpendSource<'a>,
+    pub recipient: &'a crate::SignedNovViewingKey<'a>,
+    pub number: &'a str,
+    pub amount: u128,
+    pub max_fee: u128,
+    pub nonce: u64,
+}
+
+impl EnrolledPayment<'_> {
+    fn review<T>(
+        &self,
+        state: &mut InstalledNovRecipientState,
+        finish: impl FnOnce(
+            &mut InstalledNovRecipientState,
+            &MldsaRuntime,
+            PreparedOfflinePayment<'_>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        use crate::SignedNovViewingKey;
+        use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+        let owner = self.wallet;
+        let rules = state.verified_path8_rules(self.genesis, self.certificate)?;
+        let profile: (_, &dyn PaymentAuthority) = (&rules, self.certificate);
+        ensure!(owner.identity_status()?.1, "missing identity delivery");
+        let raw = owner.delivered_packet()?;
+        let packet = packet::decode(&raw)?;
+        ensure!(
+            packet.request == owner.reviewed_request,
+            "different enrollment"
+        );
+        let signed = SignedEconomicEnrollmentV1::decode(packet.request)?;
+        let (first, binding) = signed.check_shape()?;
+        let mut directory = InstalledUcaAuthority::open(owner.profile, owner.profile_sha256)?;
+        let (identity, _) = directory
+            .finalized_enrollment_identity(packet.request)?
+            .context("unconfirmed enrollment")?;
+        ensure!(
+            identity.origin == packet.context.position
+                && identity.device_scope == first.intent.device_scope
+                && directory.permits_uca_peer(&identity.number, &first.device_public_key)?,
+            "enrollment or active device mismatch"
+        );
+        let account = binding.receiving_account()?;
+        let at = state.read_account(&account)?;
+        let runtime = state.viewing_credential_runtime()?;
+        let local = funding::ExistingAccountView {
+            chain_id: binding.chain_id,
+            genesis: &binding.genesis,
+            height: at.height,
+            state_root: &at.state_root,
+            account: &account,
+            viewing: owner.view,
+            credential: SignedNovViewingKey {
+                claim: &packet.claims[0],
+                controller_public_key: &signed.receiving_public_key,
+                signature: packet.signatures[0],
+            },
+        };
+        let input = match &self.source {
+            SpendSource::Reward { packet_sha256 } => {
+                ensure!(
+                    <[u8; 32]>::from(Sha256::digest(&*raw)) == *packet_sha256,
+                    "reward packet mismatch"
+                );
+                funding::recover_enrollment_reward_at(
+                    state,
+                    &runtime,
+                    &local,
+                    &raw,
+                    packet.context.prior_count,
+                )?
+            }
+            SpendSource::Received(income) => {
+                // Authenticate the original credential, but do not require an unspent reward.
+                state.read_local_enrollment_reward(&at, &raw)?;
+                income.recover(state, &runtime, &local, profile)?
+            }
+        };
+        let treasury = SignedNovViewingKey {
+            claim: &packet.claims[1],
+            controller_public_key: packet.controller,
+            signature: packet.signatures[1],
+        };
+        B2Transfer {
+            input: &input,
+            viewing: owner.view,
+            payer: &local.credential,
+            recipient: self.recipient,
+            treasury: &treasury,
+            number: self.number,
+            amount: self.amount,
+            max_fee: self.max_fee,
+            nonce: self.nonce,
+            economic_pin: packet.economic_pin,
+        }
+        .review(&directory, state, &runtime, profile, |state, prepared| {
+            finish(state, &runtime, prepared)
+        })
+    }
+
+    pub fn delegate(
+        &self,
+        state: &mut InstalledNovRecipientState,
+        approve: impl FnOnce(&AssetSpendIntentV3, &[u8; 32], u128) -> Result<()>,
+    ) -> Result<b2::NoteGrant> {
+        self.review(state, |state, runtime, prepared| {
+            delegate_reviewed_note(self.wallet.directory, state, runtime, prepared, approve)
+        })
+    }
+
+    pub fn export(
+        &self,
+        state: &mut InstalledNovRecipientState,
+        sessions: PrivatePaymentProofSessions<'_>,
+        approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        sessions.prover.require_b2_prover()?;
+        self.review(state, |state, runtime, prepared| {
+            export_reviewed_payment(
+                self.wallet.directory,
+                state,
+                sessions,
+                runtime,
+                prepared,
+                approve,
+            )
+        })
+    }
+}
 
 struct Keys {
     controller: PurposeKeyMaterialV3,
