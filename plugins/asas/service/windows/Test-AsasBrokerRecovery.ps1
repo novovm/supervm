@@ -5,15 +5,19 @@ $tree = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[r
 if ($errors) { throw $errors[0] }
 $fn = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Restore-BrokerLock'},$true)
 . ([scriptblock]::Create($fn.Extent.Text))
+$watch = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-BrokerGone'},$true)
+. ([scriptblock]::Create($watch.Extent.Text))
 $dir = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ([guid]::NewGuid().ToString()))).FullName
 $path = Join-Path $dir 'owner.lock'
 try {
+    if ((Test-BrokerGone $path $false) -or !(Test-BrokerGone $path $true)) { throw 'startup' }
     if (!(Restore-BrokerLock $path)) { throw 'clean' }
     [IO.File]::WriteAllText($path,'{"pid":'+$PID+'}')
-    if (Restore-BrokerLock $path) { throw 'live' }
+    if ((Test-BrokerGone $path $true) -or (Restore-BrokerLock $path)) { throw 'live' }
     $proc = Start-Process powershell.exe -ArgumentList '-NoProfile -Command exit' -WindowStyle Hidden -PassThru -Wait
     $data = '{"pid":'+$proc.Id+'}'
     [IO.File]::WriteAllText($path,$data)
+    if (!(Test-BrokerGone $path $true)) { throw 'dead worker' }
     $f = [IO.File]::OpenRead($path)
     try { if (Restore-BrokerLock $path) { throw 'held' } } finally { $f.Dispose() }
     if (!(Restore-BrokerLock $path) -or (Test-Path $path)) { throw 'orphan' }

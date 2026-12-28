@@ -153,6 +153,24 @@ function Restore-BrokerLock([string]$Path) {
     return $true
 }
 
+# A listening route can outlive the Node broker. Only a confirmed dead
+# broker (or a disappeared, previously observed lock) warrants recycling it.
+function Test-BrokerGone([string]$Path, [bool]$Seen) {
+    try {
+        if (!(Test-Path -LiteralPath $Path)) { return $Seen }
+        $item = Get-Item -LiteralPath $Path -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 64) { return $false }
+        $raw = [IO.File]::ReadAllText($Path)
+        if ($raw -cnotmatch '\A\{"pid":([1-9][0-9]*)\}\z') { return $false }
+        $ownerId = [int]$Matches[1]
+        try {
+            $owner = [Diagnostics.Process]::GetProcessById($ownerId)
+            $owner.Dispose()
+            return $false
+        } catch [ArgumentException] { return $true }
+    } catch { return $false }
+}
+
 $brokerLock = Join-Path $Root 'tasks/owner.lock'
 $restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
@@ -207,6 +225,7 @@ try {
                 $restartDelay = [Math]::Min(60, 2 * $restartDelay)
                 continue
             }
+            $seenBroker = $false
             $uptime = [Diagnostics.Stopwatch]::StartNew()
             $spec = @{version=1; listen=$next; advertised=$next} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($policy,$spec)
@@ -241,7 +260,23 @@ try {
                     $retrySeconds = [Math]::Min(60, $retrySeconds * 2)
                     break
                 }
-            } else { $eventItem = Wait-Event }
+            } else {
+                $eventItem = Wait-Event -Timeout 2
+                if (!$eventItem) {
+                    if ($child -and !$child.HasExited) {
+                        if (Test-BrokerGone $brokerLock $seenBroker) {
+                            Start-Sleep -Milliseconds 250
+                            if ((Test-BrokerGone $brokerLock $seenBroker) -and !$child.HasExited) {
+                                "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) broker gone" |
+                                    Add-Content (Join-Path $logs 'native-address.log')
+                                $child.Kill()
+                                $child.WaitForExit()
+                            }
+                        } elseif (Test-Path -LiteralPath $brokerLock) { $seenBroker = $true }
+                    }
+                    continue
+                }
+            }
             Remove-Event -EventIdentifier $eventItem.EventIdentifier
             if ($eventItem.SourceIdentifier -eq 'asas.exit') { continue }
             if ($eventItem.SourceIdentifier -eq 'asas.ip' -or $pending) {
