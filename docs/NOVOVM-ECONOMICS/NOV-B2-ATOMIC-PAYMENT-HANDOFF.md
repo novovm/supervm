@@ -45,6 +45,12 @@ AOEM `a4a561dd` 和 SUPERVM `c47acd8d` 只保留为已提交的实现记录，�
 
 定向实测加载既有 AOEM `6aa82ef6`，`replay_reuses_only_the_installed_payment_session` 通过，借用原会话保持同一实例，另一实例在进入回放前被拒绝。此项仅验会话归属，没有调用旧版出证或提交交易。高速目标仍须实测再付，安全与隐私仍受上文支出授权缺口约束。
 
+### H24 旧案不能用于合并付款
+
+已逐份核对四席预审文件的 SHA-256，四份 `prepare.data` 全等，候选源码树与 `af6054a3` 一致。提案 `56f7262f…1af2` 的 `next.effects` 为 `5883d3d6ff00086e7cf4db3cf4e379c939a3d2fa36e2e2381990e09741e6750d`。这些文件只证明预审一致，不能当作审批票。
+
+[规则生成](../../crates/novovm-node/src/native_pipeline/consensus/business_activation.rs)把 [B2 规则摘要](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/note_state.rs)写入 `next.effects`。旧案以 `AONB0002` 和预先登记的委托为准，16 档为 K17、28,864 字节。[合并候选](https://github.com/novovm/supervm/commit/c47acd8d)改用 `AONB0003`、付款授权上下文和另一套证明参数，16 档为 K19、60,928 字节。即使父根和公开档位都相同，提案也不通用。保留 V16，旧案不再征签。先解决证明外验权对同一隐藏资产的绑定，再按届时终局和实际规则核定激活材料。
+
 ## 通过条件
 
 原钱包以已有 49 NOV 付 1 NOV。收款钱包仅以这笔实收输出再付 0.5 NOV，不得用开户奖励替代。核对双方找零在钱包中可再次选用，无需额外转账。逐笔记录交易 ID、实际扣款及费用、四端终局与同根。分开计时首次准备、热态签署与出证、独立验真、提交到终局和收款可用。原库冷重开后核对余额，重复花费必须拒绝且无新增结算。公开仓库只记录脱敏结论，不写入身份、收支映射或签署材料。未取得上述证据不得宣称完成。
