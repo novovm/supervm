@@ -255,7 +255,10 @@ pub(super) fn run(
     )?;
     let amount = req.amount_atoms.parse::<u128>()?;
     let max_fee = req.max_fee_atoms.parse::<u128>()?;
-    ensure!(amount > 0, "invalid amount");
+    ensure!(
+        amount > 0 && req.nonce != u64::MAX,
+        "invalid amount or nonce"
+    );
     let source = match (&input.received, req.reward_sha256) {
         (None, Some(hash)) if hash == original => SpendSource::Reward {
             packet_sha256: hash,
@@ -272,7 +275,35 @@ pub(super) fn run(
     );
     let genesis = GenesisB2::from_manifest(&manifest)?;
     if input.action == "b2-review" {
+        use novovm_node::native_pipeline::business::direct_nov_fee::FeeRoundingV2;
+        use novovm_protocol::native_arithmetic::bounded_proportional_fee;
         use novovm_wallet::native::funding::{recover_enrollment_reward_at, ExistingAccountView};
+        // A pre-activation review can quote the certified genesis fee. Never
+        // ignore a supplied certificate, even for an enrollment reward.
+        let rules = activation
+            .map(|cert| state.verified_b2_rules(&genesis, cert))
+            .transpose()?;
+        if let Some(rules) = &rules {
+            ensure!(
+                rules.b2_capacity() == Some(capacity),
+                "B2 certificate capacity mismatch"
+            );
+        }
+        let fee = manifest
+            .genesis
+            .policy
+            .amount_fee_v3
+            .as_ref()
+            .context("missing proportional fee")?;
+        fee.validate()?;
+        let charge = bounded_proportional_fee(
+            amount,
+            fee.rate_bps,
+            fee.rounding == FeeRoundingV2::Ceil,
+            fee.minimum_fee_units,
+            fee.maximum_fee_units,
+        );
+        ensure!(charge <= max_fee, "B2 fee exceeds approval");
         let local = ExistingAccountView {
             chain_id: at.chain_id,
             genesis: &at.genesis,
@@ -292,14 +323,18 @@ pub(super) fn run(
             )?,
             SpendSource::Received(income) => {
                 let cert = activation.context("missing payment certificate")?;
-                let rules = state.verified_b2_rules(&genesis, cert)?;
-                income.recover(&mut state, &runtime, &local, (&rules, cert))?
+                let rules = rules.as_ref().context("missing payment rules")?;
+                income.recover(&mut state, &runtime, &local, (rules, cert))?
             }
         };
-        ensure!(
-            holding.note.opening().amount > amount.checked_add(max_fee).context("overflow")?,
-            "insufficient change"
-        );
+        let change = holding
+            .note
+            .opening()
+            .amount
+            .checked_sub(amount)
+            .and_then(|v| v.checked_sub(charge))
+            .filter(|v| *v > 0)
+            .context("insufficient change")?;
         let AccountId::Bytes32(account) = &payer else {
             anyhow::bail!("B2 requires UCA32");
         };
@@ -328,6 +363,8 @@ pub(super) fn run(
         );
         return Ok(
             json!({"parent":parent,"capacity":capacity,"input_atoms":holding.note.opening().amount.to_string(),
+            "amount_atoms":amount.to_string(),"fee_atoms":charge.to_string(),"change_atoms":change.to_string(),
+            "certificate_verified":rules.is_some(),
             "recipient":dest.number,"current_depths":depths,"prover_setup_ms":prover_ms,"verifier_setup_ms":verifier_ms,
             "elapsed_ms":started.elapsed().as_millis(),"signed":false,"submitted":false}),
         );
