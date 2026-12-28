@@ -711,6 +711,66 @@ impl ListenerObservers {
 }
 
 impl NativeLocatorDiscoveryV1 {
+    /// Import public dial hints from a separately pinned installation. A saved
+    /// account still owns the seed identities, relay policy and service trust.
+    /// Ignore bootstrap locators here: they may already have expired.
+    pub fn fill_installed_seed_routes(&mut self, bytes: &[u8], sha256: &str) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Routes {
+            chain_id: u64,
+            genesis: [u8; 32],
+            protocol: [u8; 32],
+            seeds: Vec<Seed>,
+        }
+        #[derive(Deserialize)]
+        struct Seed {
+            transport_key: Vec<u8>,
+            contact: IrohAddressV1,
+        }
+        ensure!(
+            bytes.len() <= 1024 * 1024 && format!("{:x}", Sha256::digest(bytes)) == sha256,
+            "installed directory pin mismatch"
+        );
+        let routes: Routes = serde_json::from_slice(bytes)?;
+        ensure!(
+            self.pins() == (routes.chain_id, routes.genesis, routes.protocol)
+                && (1..=8).contains(&routes.seeds.len()),
+            "installed discovery domain mismatch"
+        );
+        self.validate()?;
+        let mut updated = self.clone();
+        let mut filled = 0;
+        for seed in &mut updated.seeds {
+            if !seed.contact.direct.is_empty() {
+                continue;
+            }
+            let mut matches = routes.seeds.iter().filter(|entry| {
+                entry.transport_key == seed.transport_key
+                    && entry.contact.endpoint_key == seed.contact.endpoint_key
+            });
+            let Some(entry) = matches.next() else {
+                continue;
+            };
+            ensure!(matches.next().is_none(), "ambiguous installed seed");
+            let direct = &entry.contact.direct;
+            if direct.is_empty() {
+                continue;
+            }
+            ensure!(
+                direct
+                    .iter()
+                    .copied()
+                    .all(crate::endpoint_observation::is_public_observed_endpoint_v2),
+                "nonpublic installed seed"
+            );
+            seed.contact.direct.clone_from(direct);
+            filled += 1;
+        }
+        updated.validate()?;
+        *self = updated;
+        Ok(filled)
+    }
+
     pub fn pins(&self) -> (u64, [u8; 32], [u8; 32]) {
         (self.chain_id, self.genesis, self.protocol)
     }
@@ -3045,9 +3105,8 @@ mod tests {
         assert_eq!(error.to_string(), "invalid discovery close");
         Ok(())
     }
-    #[test]
-    fn discovery_requires_approved_bootstrap_and_does_not_infer_target_trust() -> Result<()> {
-        let config = NativeLocatorDiscoveryV1 {
+    fn pinned_discovery_fixture() -> Result<NativeLocatorDiscoveryV1> {
+        Ok(NativeLocatorDiscoveryV1 {
             chain_id: 7,
             genesis: [1; 32],
             protocol: [2; 32],
@@ -3067,7 +3126,57 @@ mod tests {
                     relays: vec!["https://relay.example.com/".into()],
                 },
             }],
+        })
+    }
+
+    #[test]
+    fn installed_seed_routes_require_both_keys_domain_and_pin() -> Result<()> {
+        let original = pinned_discovery_fixture()?;
+        let mut saved = original.clone();
+        let mut updated = original.clone();
+        updated.seeds[0]
+            .contact
+            .direct
+            .push("8.8.8.8:42054".parse()?);
+        let encode = |d: &NativeLocatorDiscoveryV1| {
+            let bytes = serde_json::to_vec(d).unwrap();
+            let pin = format!("{:x}", Sha256::digest(&bytes));
+            (bytes, pin)
         };
+        let (bytes, pin) = encode(&updated);
+        assert!(saved
+            .fill_installed_seed_routes(&bytes, &"0".repeat(64))
+            .is_err());
+        let mut other_transport = updated.clone();
+        other_transport.seeds[0].transport_key[0] ^= 1;
+        let mut other_endpoint = updated.clone();
+        other_endpoint.seeds[0].contact.endpoint_key[0] ^= 1;
+        for other in [other_transport, other_endpoint] {
+            let (other, pin) = encode(&other);
+            assert_eq!(saved.fill_installed_seed_routes(&other, &pin)?, 0);
+        }
+        let mut invalid = updated.clone();
+        invalid.protocol[0] ^= 1;
+        let (bad, digest) = encode(&invalid);
+        assert!(saved.fill_installed_seed_routes(&bad, &digest).is_err());
+        invalid = updated.clone();
+        invalid.seeds[0].contact.direct[0] = "127.0.0.1:42054".parse()?;
+        let (bad, digest) = encode(&invalid);
+        assert!(saved.fill_installed_seed_routes(&bad, &digest).is_err());
+        invalid = updated.clone();
+        invalid.seeds.push(invalid.seeds[0].clone());
+        let (bad, digest) = encode(&invalid);
+        assert!(saved.fill_installed_seed_routes(&bad, &digest).is_err());
+        assert_eq!(encode(&saved), encode(&original));
+        assert_eq!(saved.fill_installed_seed_routes(&bytes, &pin)?, 1);
+        assert_eq!(encode(&saved), encode(&updated));
+        assert_eq!(saved.fill_installed_seed_routes(&bytes, &pin)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_requires_approved_bootstrap_and_does_not_infer_target_trust() -> Result<()> {
+        let config = pinned_discovery_fixture()?;
         config.validate()?;
         let carrier = IrohServiceEndpointV1 {
             instance: [3; 32],

@@ -3,10 +3,31 @@ use novovm_relay::asas_client::offline::{sign_to_file, SigningKind};
 use novovm_relay::asas_client::{
     public_failure_stage, serve_client, ClientConfigV1, ClientFailureStage,
 };
+
+fn installed_contacts(config: &mut ClientConfigV1, digest: &str) -> Result<usize> {
+    use std::io::Read;
+    if config.carrier_relay_only || config.server_address.is_some() || !config.carrier_fallback {
+        return Ok(0);
+    }
+    let Some(discovery) = config.discovery.as_mut() else {
+        return Ok(0);
+    };
+    let exe = std::env::current_exe()?;
+    let path = exe
+        .parent()
+        .context("missing bundle root")?
+        .join("uca/installed-discovery.json");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    discovery.fill_installed_seed_routes(&bytes, digest)
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--client-contract" {
-        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1,\"nativeDiscovery\":1,\"discoveryPark\":1}}");
+        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1,\"nativeDiscovery\":1,\"discoveryPark\":1,\"installedSeedRoutes\":1}}");
         return Ok(());
     }
     if args.len() == 5 && args[0] == "--prepare-transport" {
@@ -30,6 +51,7 @@ fn run() -> Result<()> {
     ensure!(
         (args.len() == 4
             || args.len() == 5 && (args[4] == "--uca-scope" || args[4] == "--public-asas-device")
+            || args.len() == 6 && args[4] == "--installed-directory-sha256"
             || args.len() == 6
                 && (args[4] == "--uca-root-match" || args[4] == "--lookup-uca-candidates")
             || args.len() == 12
@@ -48,8 +70,20 @@ fn run() -> Result<()> {
     let digest = args[3]
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("profile digest required"))?;
-    let config = ClientConfigV1::load(std::path::Path::new(&args[1]), digest)
+    let mut config = ClientConfigV1::load(std::path::Path::new(&args[1]), digest)
         .context(ClientFailureStage::Profile)?;
+    let installed = args.len() == 6 && args[4] == "--installed-directory-sha256";
+    if installed {
+        // A missing or changed installation cannot override a saved profile.
+        // Keep the original relay, pairing and cached native routes available.
+        let count = installed_contacts(&mut config, args[5].to_str().unwrap_or_default());
+        if std::env::var_os("ACODE_ASAS_ROUTE_LOG").is_some() {
+            match count {
+                Ok(n) => eprintln!("ASAS installed seed routes added={n}"),
+                Err(_) => eprintln!("ASAS installed seed routes unavailable"),
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(directory) = &config.credentials_directory {
         // Main is still single-threaded: bind the original custody before AOEM/Tokio starts.
@@ -72,7 +106,7 @@ fn run() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&config.uca_selector()?)?);
         return Ok(());
     }
-    if args.len() == 6 {
+    if args.len() == 6 && !installed {
         println!(
             "{}",
             serde_json::json!({"matches":config.uca_root_matches(std::path::Path::new(&args[5]))?})
