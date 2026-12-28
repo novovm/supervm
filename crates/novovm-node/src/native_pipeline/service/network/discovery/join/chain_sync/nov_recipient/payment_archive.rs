@@ -81,10 +81,10 @@ impl InstalledNovRecipientState {
         self.read_reviewed_private_payment_packet(
             archive_path,
             reviewed,
-            expected_hash,
-            index,
+            (index, expected_hash),
             profile,
             packet_budget,
+            None,
         )
         .map(|(point, _)| point)
     }
@@ -95,10 +95,10 @@ impl InstalledNovRecipientState {
         &mut self,
         archive_path: &Path,
         reviewed: &ParentPoint,
-        expected_hash: [u8; 32],
-        index: usize,
+        (index, expected_hash): (usize, [u8; 32]),
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
+        verifier: Option<&mut NovPaymentProofSession>,
     ) -> Result<(ParentPoint, Vec<u8>)> {
         ensure!(expected_hash != [0; 32], "missing private payment hash");
         let height = reviewed
@@ -111,6 +111,7 @@ impl InstalledNovRecipientState {
             profile,
             packet_budget,
             Some((reviewed, &[expected_hash])),
+            verifier,
         )
     }
 
@@ -138,6 +139,7 @@ impl InstalledNovRecipientState {
             profile,
             packet_budget,
             Some((reviewed, expected)),
+            None,
         )?;
         Ok(point)
     }
@@ -161,6 +163,7 @@ impl InstalledNovRecipientState {
             (height, Some(index)),
             (rules, activation),
             packet_budget,
+            None,
             None,
         )?;
         Ok(packet)
@@ -271,10 +274,10 @@ impl InstalledNovRecipientState {
         &mut self,
         raw: &[u8],
         reviewed: &ParentPoint,
-        expected_hash: [u8; 32],
-        index: usize,
+        (index, expected_hash): (usize, [u8; 32]),
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         budget: PacketBudget,
+        verifier: Option<&mut NovPaymentProofSession>,
     ) -> Result<ParentPoint> {
         use novovm_protocol::private_nov::PrivateNovTransactionV1;
         let (rules, _) = profile;
@@ -304,12 +307,15 @@ impl InstalledNovRecipientState {
             PrivateNovBatchStatePlan::new(context, vec![canonical], budget.plan())?;
         header.bind_execution_plan(&plan)?;
         let input = plan.capture(&self.nodes, payment_capture_budget(budget))?;
-        let executed = payments.verify_and_stage_bound(
-            input,
-            &mut NovPaymentProofSession::new(&self.runtime)?,
-            &rules.bind_execution(context)?,
-            &self.runtime,
-        )?;
+        let executed =
+            NovPaymentProofSession::with_replay_verifier(&self.runtime, verifier, |session| {
+                payments.verify_and_stage_bound(
+                    input,
+                    session,
+                    &rules.bind_execution(context)?,
+                    &self.runtime,
+                )
+            })?;
         let candidate = PreparedCandidate::from_private_payment_executed(&executed, budget)?;
         header.check_replayed_candidate(&candidate)?;
         let at = header.point();
@@ -327,6 +333,7 @@ impl InstalledNovRecipientState {
         (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         packet_budget: PacketBudget,
         review: Option<(&ParentPoint, &[[u8; 32]])>,
+        verifier: Option<&mut NovPaymentProofSession>,
     ) -> Result<(ParentPoint, Vec<u8>)> {
         let (previous, header) = self.payment_header(height, (rules, activation))?;
         let rules = self.payment_rules_at(rules, previous.state_root, packet_budget)?;
@@ -385,13 +392,15 @@ impl InstalledNovRecipientState {
         }
         // Replay this same bound candidate against the wallet's authenticated
         // parent, never a second archive lookup or a process-global cache.
-        candidate.verify_replay(
-            &self.nodes,
-            &mut NovPaymentProofSession::new(&self.runtime)?,
-            &rules,
-            packet_budget,
-            payment_capture_budget(packet_budget),
-        )?;
+        NovPaymentProofSession::with_replay_verifier(&self.runtime, verifier, |session| {
+            candidate.verify_replay(
+                &self.nodes,
+                session,
+                &rules,
+                packet_budget,
+                payment_capture_budget(packet_budget),
+            )
+        })?;
         candidate.verify_persisted_writes(&store, packet_budget)?;
         Ok((header.point(), selected))
     }

@@ -523,6 +523,17 @@ impl ReviewedIncome<'_> {
         local: &ExistingAccountView<'_>,
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     ) -> Result<RecoveredHolding> {
+        self.recover_in_session(resolver, verifier, local, profile, None)
+    }
+
+    pub(super) fn recover_in_session(
+        &self,
+        resolver: &mut InstalledNovRecipientState,
+        verifier: &MldsaRuntime,
+        local: &ExistingAccountView<'_>,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        session: Option<&mut NovPaymentProofSession>,
+    ) -> Result<RecoveredHolding> {
         ensure!(
             self.parent.height < local.height
                 && self.expected_atoms != 0
@@ -537,10 +548,10 @@ impl ReviewedIncome<'_> {
                 let (_, packet) = resolver.read_reviewed_private_payment_packet(
                     path,
                     self.parent,
-                    self.signed_packet_sha256,
-                    self.transaction,
+                    (self.transaction, self.signed_packet_sha256),
                     profile,
                     budget,
+                    session,
                 )?;
                 Zeroizing::new(packet)
             }
@@ -558,10 +569,10 @@ impl ReviewedIncome<'_> {
                 resolver.verify_retained_private_payment(
                     &packet,
                     self.parent,
-                    self.signed_packet_sha256,
-                    self.transaction,
+                    (self.transaction, self.signed_packet_sha256),
                     profile,
                     budget,
+                    session,
                 )?;
                 packet
             }

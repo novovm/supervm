@@ -110,6 +110,27 @@ fn supports_adaptive(caps: &serde_json::Value) -> bool {
 }
 
 #[test]
+#[ignore = "requires a pinned NOVOVM_AOEM_TEST_LIBRARY"]
+fn replay_reuses_only_the_installed_payment_session() -> Result<()> {
+    let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
+    let wallet = AoemExecFacade::open(&path, Default::default())?;
+    let other = AoemExecFacade::open(&path, Default::default())?;
+    let mut session = NovPaymentProofSession::new(&wallet)?;
+    let original = std::ptr::from_ref(&session);
+    NovPaymentProofSession::with_replay_verifier(&wallet, Some(&mut session), |borrowed| {
+        assert!(std::ptr::eq(original, borrowed));
+        Ok(())
+    })?;
+    let err =
+        NovPaymentProofSession::with_replay_verifier::<()>(&other, Some(&mut session), |_| {
+            panic!("must reject a session from another load before replay")
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "NOV proof session runtime mismatch");
+    Ok(())
+}
+
+#[test]
 fn path8_requires_the_full_verification_lane() {
     let caps = serde_json::json!({
         "compute_zk_nov_payment_b2_path8_v1": true,
@@ -160,6 +181,24 @@ impl NovPaymentProofSession {
             "V17 requires the AOEM B2 path8 verifier at opcode 101"
         );
         Ok(())
+    }
+
+    /// Reuse the wallet's verifier for an incoming payment, never its result.
+    /// Only standalone readers open a fresh session. A different runtime fails
+    /// even if it advertises the same capabilities.
+    pub fn with_replay_verifier<T>(
+        facade: &AoemExecFacade,
+        session: Option<&mut Self>,
+        verify: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(session) = session {
+            ensure!(
+                std::sync::Arc::ptr_eq(&session.k13_runtime, &facade.dynlib),
+                "NOV proof session runtime mismatch"
+            );
+            return verify(session);
+        }
+        verify(&mut Self::new(facade)?)
     }
 
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
