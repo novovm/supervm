@@ -8,6 +8,57 @@ fn budget() -> NativeHandshakeBudget {
     }
 }
 
+#[test]
+fn witness_pacing_keeps_inbound_handshake_live_and_resumes_after_refill() -> Result<()> {
+    use crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM as stream;
+    let now = Instant::now();
+    let identity = crate::test_identity::key(61);
+    let silent = UdpSocket::bind("127.0.0.1:0")?;
+    let mut listener = NativeEndpoint::bind(
+        UdpSocket::bind("127.0.0.1:0")?,
+        identity.clone(),
+        vec![NativePeer {
+            address: silent.local_addr()?,
+            key: crate::test_identity::key(62).public_key().to_vec(),
+        }],
+        budget(),
+        1000,
+        now,
+    )?;
+    listener.enable_configured_reconnect_v1()?;
+    listener.allow_clients(identity.clone(), 1, vec![stream], budget())?;
+    listener.enable_client_reconnect_v1()?;
+    listener.observe_configured_udp_v1()?;
+    let limit = 128 * 1024;
+    listener.set_wire_budget_v1(limit, now)?;
+    assert!(listener
+        .wire_budget
+        .as_mut()
+        .unwrap()
+        .admit_receive((limit - 20 * 1024) as usize, now));
+    assert_eq!(listener.poll(1000, now, 64)?.handshakes_sent, 0);
+    let mut client = NativeEndpoint::connect_client(
+        UdpSocket::bind("127.0.0.1:0")?,
+        crate::test_identity::key(63),
+        NativePeer {
+            key: identity.public_key().to_vec(),
+            address: listener.local_addr()?,
+        },
+        budget(),
+        1000,
+        now,
+    )?;
+    drive_handshake(&mut client, &mut listener, 1000, now, false)?;
+    assert!(client.session_id(0).is_some());
+    assert_eq!(listener.session_id(1), client.session_id(0));
+    assert!(listener.session_id(0).is_none());
+    assert!(listener.wire_usage_v1(now).unwrap().used <= limit);
+    let later = now + Duration::from_secs(61);
+    assert!(listener.poll(62000, later, 64)?.handshakes_sent > 0);
+    assert_eq!(listener.session_id(1), client.session_id(0));
+    Ok(())
+}
+
 fn drive_handshake(
     client: &mut NativeEndpoint,
     node: &mut NativeEndpoint,

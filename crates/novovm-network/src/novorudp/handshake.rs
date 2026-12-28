@@ -30,6 +30,7 @@ pub struct NativeHandshake {
     cached_response: Option<Vec<u8>>,
     outgoing: Option<Vec<u8>>,
     continuation: Option<handshake_continuation::Sender>,
+    pub(super) witness_pacing: Option<handshake_continuation::WitnessPacing>,
     retired_continuation: Option<(handshake_continuation::Sender, Instant)>,
     next_send: Instant,
     deadline: Instant,
@@ -147,6 +148,7 @@ impl NativeHandshake {
             cached_response: None,
             outgoing,
             continuation: None,
+            witness_pacing: None,
             retired_continuation: None,
             next_send: now,
             deadline: now
@@ -202,11 +204,22 @@ impl NativeHandshake {
                 .continuation
                 .as_mut()
                 .expect("initialized continuation");
+            let mut budget = budget;
+            if let (Some(pacing), Some(meter)) = (&self.witness_pacing, budget.as_deref_mut()) {
+                if !pacing.allows(sender, now, meter.usage(now)) {
+                    return Ok(false);
+                }
+            }
             let datagram = sender.datagram(wire)?;
             if !try_send_datagram(io, &datagram, self.remote, now, budget)? {
                 return Ok(false);
             }
             self.next_send = sender.accepted_at(now, self.retry);
+            if let Some(pacing) = &mut self.witness_pacing {
+                self.next_send =
+                    self.next_send
+                        .max(pacing.accepted(sender, now, self.retry, self.deadline));
+            }
             if !self.is_initiator && self.pending_finished.is_some() && sender.waiting_for_cookie()
             {
                 self.next_send =

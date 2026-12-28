@@ -35,6 +35,76 @@ const LIFETIME: Duration = Duration::from_secs(10);
 const TIME_MASK: u64 = u64::MAX >> 8;
 const COOKIE_DOMAIN: &[u8] = b"NOVORUDP/handshake-continuation/cookie/v1";
 
+// Worst-case unfragmented controls, plus the actual continuation wire sizes.
+// Each direction sends an Init, a challenge, a Finished and a probe/reply.
+const fn flight_bytes(bytes: usize) -> usize {
+    bytes + bytes.div_ceil(CHUNK) * (HEADER + 1) + 2 * HEADER
+}
+const CONTACT_BYTES: u64 = (flight_bytes(MIN_TRANSCRIPT_BYTES)
+    + flight_bytes(MAX_TRANSCRIPT_BYTES)
+    + 4 * MAX_DATAGRAM_BYTES) as u64;
+
+/// Only the fixed witness dial of a shared, metered observation listener.
+/// Never hold a reservation: actual ingress and egress still pay exactly once.
+pub(super) struct WitnessPacing {
+    next_init: Instant,
+    delay: Duration,
+    seen: u8,
+}
+
+impl WitnessPacing {
+    pub(super) fn new(now: Instant, retry: Duration) -> Self {
+        Self {
+            next_init: now,
+            delay: retry,
+            seen: 0,
+        }
+    }
+
+    pub(super) fn allows(
+        &self,
+        sender: &Sender,
+        now: Instant,
+        usage: super::wire_budget::NativeWireUsage,
+    ) -> bool {
+        // Complete an admitted flight. Only *starting* another one must
+        // leave room for a client to authenticate on the same socket.
+        // Small meters unable to cover two exchanges still use the original
+        // per-datagram accounting and the same no-progress backoff.
+        sender.cookie.is_some()
+            || (now >= self.next_init
+                && (usage.limit < CONTACT_BYTES * 2 || usage.remaining >= CONTACT_BYTES * 2))
+    }
+
+    pub(super) fn accepted(
+        &mut self,
+        sender: &Sender,
+        now: Instant,
+        retry: Duration,
+        deadline: Instant,
+    ) -> Instant {
+        if sender.waiting_for_cookie() {
+            self.next_init = now + self.delay.min(deadline.saturating_duration_since(now));
+            self.delay = self.delay.saturating_mul(2);
+        } else if let Some((expiry, _)) = sender.cookie {
+            // An echoed cookie alone is not delivery progress. A new fragment
+            // hint may relax pacing, never authenticate or extend anything.
+            let seen = expiry.to_be_bytes()[0]
+                & (u8::MAX >> 8usize.saturating_sub(sender.commitment.parts()));
+            if seen & !self.seen != 0 {
+                self.seen |= seen;
+                self.delay = retry;
+                self.next_init = now;
+            }
+        }
+        if sender.cookie.is_none() {
+            self.next_init
+        } else {
+            now
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Commitment {
     transfer: [u8; 16],

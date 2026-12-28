@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn witness_pacing_only_accelerates_for_new_parts_and_keeps_expiry() -> Result<()> {
+    let start = Instant::now();
+    let retry = Duration::from_millis(40);
+    let deadline = start + 6 * retry;
+    let mut pace = WitnessPacing::new(start, retry);
+    let mut sender = Sender::new(&vec![0; MIN_TRANSCRIPT_BYTES])?;
+    let mut meter = crate::novorudp::wire_budget::NativeWireBudget::new(128 * 1024, start)?;
+    assert!(pace.allows(&sender, start, meter.usage(start)));
+    assert!(sender.sent());
+    assert_eq!(
+        pace.accepted(&sender, start, retry, deadline),
+        start + retry
+    );
+    let second = start + retry;
+    assert!(sender.sent());
+    assert_eq!(
+        pace.accepted(&sender, second, retry, deadline),
+        start + 3 * retry
+    );
+    let cookie = sender.commitment.header(CHALLENGE, 1, &[0; 32]);
+    assert!(sender.challenge(&cookie)?);
+    assert!(!sender.challenge(&cookie)?);
+    assert!(pace.allows(&sender, second, meter.usage(second)));
+    while !sender.sent() {
+        pace.accepted(&sender, second, retry, deadline);
+    }
+    assert_eq!(
+        pace.accepted(&sender, second, retry, deadline),
+        start + 3 * retry
+    );
+    assert!(!pace.allows(&sender, second, meter.usage(second)));
+    let third = start + 3 * retry;
+    assert!(sender.sent());
+    assert_eq!(pace.accepted(&sender, third, retry, deadline), deadline);
+    let progress = sender.commitment.header(CHALLENGE, (1 << 56) | 2, &[0; 32]);
+    assert!(sender.challenge(&progress)?);
+    assert!(!sender.sent());
+    pace.accepted(&sender, third, retry, deadline);
+    assert_eq!(pace.delay, retry);
+    pace.delay = 2 * retry;
+    assert!(!sender.sent());
+    pace.accepted(&sender, third, retry, deadline);
+    assert_eq!(pace.delay, 2 * retry);
+    Ok(())
+}
+
+#[test]
 fn configured_route_interleaves_old_and_fresh_flights_without_admitting_a_third() -> Result<()> {
     let now = Instant::now();
     let source = "127.0.0.1:1000".parse()?;

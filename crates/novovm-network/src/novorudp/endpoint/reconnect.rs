@@ -104,7 +104,7 @@ impl NativeEndpoint {
                 .iter()
                 .find_map(|(route, bound)| (*bound == index).then_some(route))
                 .context("configured peer lost its route")?;
-            peer.handshake = Some(NativeHandshake::start_role(
+            let mut attempt = NativeHandshake::start_role(
                 policy.identity.clone(),
                 key.clone(),
                 route,
@@ -113,7 +113,24 @@ impl NativeEndpoint {
                 policy.budget.lifetime,
                 policy.budget.retry,
                 Some(true),
-            )?);
+            )?;
+            // Keep the original election and inbound responder live, including
+            // when an outgoing Init is waiting for the shared budget to refill.
+            if self.wire_budget.is_some()
+                && self.configured_observation.is_some()
+                && self.open.as_ref().is_some_and(|open| {
+                    open.streams.len() == 1
+                        && open
+                            .streams
+                            .contains(&crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM)
+                })
+            {
+                attempt.witness_pacing = Some(handshake_continuation::WitnessPacing::new(
+                    now,
+                    policy.budget.retry,
+                ));
+            }
+            peer.handshake = Some(attempt);
         }
         Ok(())
     }
