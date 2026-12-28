@@ -16,6 +16,34 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
+// Only race read-only selections. Login belongs to the single winner.
+async fn paired_selection_or_directory<T>(
+    offer: impl std::future::Future<Output = Result<Option<T>>>,
+    directory: impl std::future::Future<Output = Result<T>>,
+    delay: Duration,
+) -> Result<T> {
+    tokio::pin!(offer, directory);
+    tokio::select! {
+        biased;
+        result = &mut offer => return match result? {
+            Some(value) => Ok(value),
+            None => directory.await,
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut offer => match result? {
+            Some(value) => Ok(value),
+            None => directory.await,
+        },
+        result = &mut directory => match result {
+            Ok(value) => Ok(value),
+            Err(error) => offer.await?.ok_or(error),
+        }
+    }
+}
+
 // A cold carrier dial is outside the directory's RPC lifetime. Start the
 // second clock once, on the first stream, never on a page or a retry.
 #[derive(Default)]
@@ -1854,28 +1882,54 @@ impl NativeLocatorDiscoveryV1 {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(!remaining.is_zero(), "paired service deadline");
         let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
-        match tokio::time::timeout(remaining.min(Duration::from_secs(8)), offer).await {
-            Ok(Ok((record, lane, observer, pending))) => {
-                return Ok((record, Some((lane, observer, pending))));
+        let budget = remaining.min(Duration::from_secs(8));
+        let paired = async {
+            match tokio::time::timeout(budget, offer).await {
+                Ok(Ok((record, lane, observer, pending))) => {
+                    Ok(Some((record, Some((lane, observer, pending)))))
+                }
+                Ok(Err(error))
+                    if !error.is::<crate::iroh_transport::IrohConnectUnavailableV1>()
+                        && !is_service_transport_failure(&error) =>
+                {
+                    Err(error)
+                }
+                _ => Ok(None),
             }
-            Ok(Err(error))
-                if !error.is::<crate::iroh_transport::IrohConnectUnavailableV1>()
-                    && !is_service_transport_failure(&error) =>
-            {
-                return Err(error)
-            }
-            _ => {}
-        }
+        };
+        let directory = async {
+            scope.check_authority()?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            ensure!(!remaining.is_zero(), "paired service deadline");
+            let record = tokio::time::timeout(
+                remaining,
+                self.lookup_after_pairing_loss(
+                    scope,
+                    deadline,
+                    identity,
+                    pin,
+                    allow_direct_directory,
+                ),
+            )
+            .await
+            .context("paired service recovery deadline")??;
+            Ok((record, None))
+        };
+        // Avoid competing on the same relay. Only overlap an independently
+        // approved direct directory with a slow paired invitation.
+        let delay =
+            if allow_direct_directory && self.seeds.iter().any(|s| !s.contact.direct.is_empty()) {
+                budget.min(Duration::from_millis(500))
+            } else {
+                budget
+            };
+        let selected = paired_selection_or_directory(paired, directory, delay).await?;
         scope.check_authority()?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        ensure!(!remaining.is_zero(), "paired service deadline");
-        let record = tokio::time::timeout(
-            remaining,
-            self.lookup_after_pairing_loss(scope, deadline, identity, pin, allow_direct_directory),
-        )
-        .await
-        .context("paired service recovery deadline")??;
-        Ok((record, None))
+        ensure!(
+            std::time::Instant::now() < deadline && selected.0.expires_at_ms > now_ms()?,
+            "expired paired selection"
+        );
+        Ok(selected)
     }
 
     async fn lookup_after_pairing_loss(
@@ -2074,6 +2128,48 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paired_selection_skips_unneeded_lookup_and_preserves_rejection() {
+        let unused = || async { panic!("directory should not start") };
+        assert_eq!(
+            paired_selection_or_directory(async { Ok(Some(1)) }, unused(), Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(paired_selection_or_directory::<u8>(
+            async { anyhow::bail!("invalid signature") },
+            unused(),
+            Duration::ZERO
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn paired_selection_overlaps_stall_and_keeps_live_offer() -> Result<()> {
+        let selected = tokio::time::timeout(
+            Duration::from_secs(1),
+            paired_selection_or_directory(std::future::pending(), async { Ok(2) }, Duration::ZERO),
+        )
+        .await??;
+        assert_eq!(selected, 2);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            paired_selection_or_directory(
+                async { Ok(Some(rx.await?)) },
+                async {
+                    tx.send(3).unwrap();
+                    anyhow::bail!("directory unavailable")
+                },
+                Duration::ZERO
+            )
+            .await?,
+            3
+        );
+        Ok(())
+    }
 
     #[test]
     fn locator_failure_keeps_only_the_verified_error_class() {
