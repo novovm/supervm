@@ -2716,8 +2716,10 @@ impl<'scope> IrohStreamV1<'scope> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Bound sessions and these fixtures reserve endpoints from the same
+    // process-wide pool. Independent test gates can exhaust it before dial.
+    pub(super) use crate::SERVICE_TEST_SERIAL as SERIAL;
     use tokio::sync::oneshot;
-    pub(super) static SERIAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     include!("iroh_inbound_tests.rs");
 
