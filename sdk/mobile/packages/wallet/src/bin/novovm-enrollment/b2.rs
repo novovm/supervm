@@ -152,107 +152,92 @@ fn confirm(sender: &str, number: &str, intent: &AssetSpendIntentV3) -> Result<()
 pub(super) fn run(
     input: &Input,
     owner: &InstalledEnrollment<'_>,
+    binding: &novovm_protocol::native_economics::EnrollmentAccountIntent,
     activation: Option<&BusinessActivationConfig>,
 ) -> Result<Value> {
     let started = Instant::now();
-    ensure!(owner.identity_status()?.1, "missing identity delivery");
-    let bytes = owner.delivered_packet()?;
-    let packet = packet::decode(&bytes)?;
-    ensure!(
-        packet.request == owner.reviewed_request,
-        "different enrollment"
-    );
-    let signed = SignedEconomicEnrollmentV1::decode(packet.request)?;
-    let (first, binding) = signed.check_shape()?;
-    let mut directory = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
-    let (identity, _) = directory
-        .finalized_enrollment_identity(packet.request)?
-        .context("unconfirmed identity")?;
-    ensure!(
-        identity.origin == packet.context.position
-            && identity.device_scope == first.intent.device_scope
-            && directory.permits_uca_peer(&identity.number, &first.device_public_key)?,
-        "inactive owner"
-    );
     let mut state =
         InstalledNovRecipientState::open(&input.profile, &input.pin, &node::state_base()?)?;
     let (parent, capacity) = state.b2_parent_capacity()?;
-    let runtime = state.viewing_credential_runtime()?;
-    let payer = binding.receiving_account()?;
-    let at = state.read_account(&payer)?;
-    ensure!(
-        at.state_root == parent.state_root
-            && at.block_hash == parent.block_hash
-            && at.height == parent.height,
-        "owner parent changed"
-    );
-    let view = SignedNovViewingKey {
-        claim: &packet.claims[0],
-        controller_public_key: &signed.receiving_public_key,
-        signature: packet.signatures[0],
-    };
-    verify_current_view_at(
-        &mut state,
-        &runtime,
-        packet.economic_pin,
-        parent.state_root,
-        &payer,
-        &view,
-    )?;
-    state.read_local_enrollment_reward(&at, &bytes)?;
-    let original: Hash = Sha256::digest(&*bytes).into();
-    if input.action == "b2-contact" {
-        let account = directory.resolve_receiving_public_key(&signed.receiving_public_key)?;
+    // Signing and resuming use the SDK's owner check. Only inspection commands
+    // need to authenticate the enrollment and open a directory here.
+    let (bytes, packet, signed);
+    let mut inspection = None;
+    if matches!(input.action.as_str(), "b2-contact" | "b2-review") {
+        ensure!(owner.identity_status()?.1, "missing identity delivery");
+        bytes = owner.delivered_packet()?;
+        packet = packet::decode(&bytes)?;
         ensure!(
-            account.account == payer
-                && account.certified_height == parent.height
-                && account.state_root == parent.state_root,
-            "receiving account differs"
+            packet.request == owner.reviewed_request,
+            "different enrollment"
         );
-        // Only the controller-signed public credential is shared with the local host.
-        return Ok(
-            json!({"parent":parent,"capacity":capacity,"reward_sha256":original,
+        signed = SignedEconomicEnrollmentV1::decode(packet.request)?;
+        let (first, _) = signed.check_shape()?;
+        let mut directory = InstalledUcaAuthority::open(&input.profile, &input.pin)?;
+        let (identity, _) = directory
+            .finalized_enrollment_identity(packet.request)?
+            .context("unconfirmed identity")?;
+        ensure!(
+            identity.origin == packet.context.position
+                && identity.device_scope == first.intent.device_scope
+                && directory.permits_uca_peer(&identity.number, &first.device_public_key)?,
+            "inactive owner"
+        );
+        let runtime = state.viewing_credential_runtime()?;
+        let payer = binding.receiving_account()?;
+        let at = state.read_account(&payer)?;
+        ensure!(
+            at.state_root == parent.state_root
+                && at.block_hash == parent.block_hash
+                && at.height == parent.height,
+            "owner parent changed"
+        );
+        let view = SignedNovViewingKey {
+            claim: &packet.claims[0],
+            controller_public_key: &signed.receiving_public_key,
+            signature: packet.signatures[0],
+        };
+        verify_current_view_at(
+            &mut state,
+            &runtime,
+            packet.economic_pin,
+            parent.state_root,
+            &payer,
+            &view,
+        )?;
+        let original: Hash = Sha256::digest(&*bytes).into();
+        if input.action == "b2-contact" {
+            state.read_local_enrollment_reward(&at, &bytes)?;
+            let account = directory.resolve_receiving_public_key(&signed.receiving_public_key)?;
+            ensure!(
+                account.account == payer
+                    && account.certified_height == parent.height
+                    && account.state_root == parent.state_root,
+                "receiving account differs"
+            );
+            // Only the controller-signed public credential is shared with the local host.
+            return Ok(
+                json!({"parent":parent,"capacity":capacity,"reward_sha256":original,
             "contact":{"number":account.number,"account":payer.as_bytes(),
             "epoch":view.claim.authorization_epoch,"viewing_public":view.claim.viewing_public_key,
             "nullifier_commitment":view.claim.nullifier_key_commitment,
             "controller":view.controller_public_key,"signature":view.signature}}),
-        );
-    }
+            );
+        }
 
+        inspection = Some((directory, &bytes, runtime, at, original, &packet, view));
+    }
     let req = input.payment.as_ref().context("missing payment")?;
     ensure!(req.parent == parent, "reviewed parent changed");
     let dest = &req.recipient;
-    let resolved = directory.resolve_receiving_number(&dest.number)?;
-    ensure!(
-        resolved.number == dest.number
-            && resolved.account == AccountId::Bytes32(dest.account)
-            && resolved.certified_height == parent.height
-            && resolved.state_root == parent.state_root
-            && resolved.public_key == dest.controller
-            && payer != resolved.account,
-        "recipient mismatch"
-    );
     let claim = NovViewingKeyClaimV2 {
-        chain_id: at.chain_id,
-        genesis: at.genesis,
-        account: resolved.account,
+        chain_id: binding.chain_id,
+        genesis: binding.genesis,
+        account: AccountId::Bytes32(dest.account),
         authorization_epoch: dest.epoch,
         viewing_public_key: dest.viewing_public,
         nullifier_key_commitment: dest.nullifier_commitment,
     };
-    let recipient = SignedNovViewingKey {
-        claim: &claim,
-        controller_public_key: &dest.controller,
-        signature: &dest.signature,
-    };
-    verify_current_view_at(
-        &mut state,
-        &runtime,
-        packet.economic_pin,
-        parent.state_root,
-        &claim.account,
-        &recipient,
-    )?;
     let amount = req.amount_atoms.parse::<u128>()?;
     let max_fee = req.max_fee_atoms.parse::<u128>()?;
     ensure!(
@@ -260,21 +245,45 @@ pub(super) fn run(
         "invalid amount or nonce"
     );
     let source = match (&input.received, req.reward_sha256) {
-        (None, Some(hash)) if hash == original => SpendSource::Reward {
+        (None, Some(hash)) => SpendSource::Reward {
             packet_sha256: hash,
         },
-        (Some(row), None) if row.manifest == req.manifest && row.output == 0 => {
+        (Some(row), None) if row.manifest == req.manifest && matches!(row.output, 0 | 1) => {
             SpendSource::Received(row.income()?)
         }
         _ => anyhow::bail!("incorrect B2 source"),
     };
     let manifest = UcaGenesisManifestV2::read_file(&req.manifest)?;
     ensure!(
-        manifest.signing_domain_for_version(4)? == at.genesis,
+        manifest.signing_domain_for_version(4)? == binding.genesis,
         "different B2 manifest"
     );
     let genesis = GenesisB2::from_manifest(&manifest)?;
-    if input.action == "b2-review" {
+    let recipient = SignedNovViewingKey {
+        claim: &claim,
+        controller_public_key: &dest.controller,
+        signature: &dest.signature,
+    };
+    if let Some((directory, bytes, runtime, at, original, packet, view)) = inspection {
+        let payer = at.account;
+        let resolved = directory.resolve_receiving_number(&dest.number)?;
+        ensure!(
+            resolved.number == dest.number
+                && resolved.account == AccountId::Bytes32(dest.account)
+                && resolved.certified_height == parent.height
+                && resolved.state_root == parent.state_root
+                && resolved.public_key == dest.controller
+                && payer != resolved.account,
+            "recipient mismatch"
+        );
+        verify_current_view_at(
+            &mut state,
+            &runtime,
+            packet.economic_pin,
+            parent.state_root,
+            &claim.account,
+            &recipient,
+        )?;
         use novovm_node::native_pipeline::business::direct_nov_fee::FeeRoundingV2;
         use novovm_protocol::native_arithmetic::bounded_proportional_fee;
         use novovm_wallet::native::funding::{recover_enrollment_reward_at, ExistingAccountView};
@@ -314,14 +323,18 @@ pub(super) fn run(
             credential: view,
         };
         let holding = match &source {
-            SpendSource::Reward { .. } => recover_enrollment_reward_at(
-                &mut state,
-                &runtime,
-                &local,
-                &bytes,
-                packet.context.prior_count,
-            )?,
+            SpendSource::Reward { packet_sha256 } => {
+                ensure!(*packet_sha256 == original, "reward packet mismatch");
+                recover_enrollment_reward_at(
+                    &mut state,
+                    &runtime,
+                    &local,
+                    bytes,
+                    packet.context.prior_count,
+                )?
+            }
             SpendSource::Received(income) => {
+                state.read_local_enrollment_reward(&at, bytes)?;
                 let cert = activation.context("missing payment certificate")?;
                 let rules = rules.as_ref().context("missing payment rules")?;
                 income.recover(&mut state, &runtime, &local, (rules, cert))?
@@ -349,10 +362,13 @@ pub(super) fn run(
             depths.iter().all(|&n| n <= usize::from(capacity)),
             "invalid certified B2 capacity"
         );
-        // A quote exits without proof work. Check the pinned runtime here;
-        // export prepares both lanes in the process that actually uses them.
-        let runtime = state.b2_proof_session()?;
-        runtime.require_b2_prover_for_depth(capacity)?;
+        // An uncertified quote reports balances and fees only. Do not open
+        // a prover for it or infer payment readiness from a viewing runtime.
+        if rules.is_some() {
+            state
+                .b2_proof_session()?
+                .require_b2_prover_for_depth(capacity)?;
+        }
         ensure!(
             state.b2_parent_capacity()? == (parent, capacity),
             "review parent changed"
@@ -360,7 +376,7 @@ pub(super) fn run(
         return Ok(
             json!({"parent":parent,"capacity":capacity,"input_atoms":holding.note.opening().amount.to_string(),
             "amount_atoms":amount.to_string(),"fee_atoms":charge.to_string(),"change_atoms":change.to_string(),
-            "certificate_verified":rules.is_some(),
+            "certificate_verified":rules.is_some(),"prover_capability_checked":rules.is_some(),
             "recipient":dest.number,"current_depths":depths,"proof_prepared":false,
             "elapsed_ms":started.elapsed().as_millis(),"signed":false,"submitted":false}),
         );
@@ -377,16 +393,11 @@ pub(super) fn run(
         max_fee,
         nonce: req.nonce,
     };
-    let check_parent = |s: &mut InstalledNovRecipientState| -> Result<()> {
-        ensure!(
-            s.b2_parent_capacity()? == (parent, capacity),
-            "review parent changed"
-        );
-        Ok(())
-    };
-    check_parent(&mut state)?;
+    ensure!(
+        state.b2_parent_capacity()? == (parent, capacity),
+        "review parent changed"
+    );
 
-    let sender = &identity.number;
     match input.action.as_str() {
         "b2-pay" => {
             let route = req.delivery.as_ref().context("missing payment route")?;
@@ -398,7 +409,7 @@ pub(super) fn run(
             };
             let mut approved = None;
             let (ready, payment) =
-                plan.export_and_retain(&mut state, sessions, |intent, public| {
+                plan.export_and_retain(&mut state, sessions, |sender, intent, public| {
                     ensure!(
                         public.anchor_height == parent.height
                             && public.anchor_block_hash == parent.block_hash
@@ -423,7 +434,6 @@ pub(super) fn run(
         "b2-submit-payment" => {
             let route = req.delivery.as_ref().context("missing route")?;
             ensure!(route.client.is_absolute(), "invalid route");
-            state.verified_b2_rules(&genesis, cert)?;
             let approved = plan.review_payment_delivery(
                 &mut state,
                 route.packet_sha256.context("missing packet digest")?,

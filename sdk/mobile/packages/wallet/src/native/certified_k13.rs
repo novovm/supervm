@@ -48,7 +48,8 @@ pub fn prepare_recipient(
         "NOV receiving account cannot be represented by the selected K13 suite"
     );
     ensure!(
-        recipient.claim.account == opening.account,
+        recipient.claim.account == opening.account
+            && opening.public_key.as_slice() == recipient.controller_public_key,
         "different receiving account"
     );
     let (current, _, _) =

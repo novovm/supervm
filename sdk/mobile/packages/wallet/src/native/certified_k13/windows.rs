@@ -72,6 +72,7 @@ impl EnrolledPayment<'_> {
         finish: impl FnOnce(
             &mut InstalledNovRecipientState,
             &MldsaRuntime,
+            &str,
             PreparedOfflinePayment<'_>,
         ) -> Result<T>,
     ) -> Result<T> {
@@ -101,6 +102,10 @@ impl EnrolledPayment<'_> {
             "enrollment or active device mismatch"
         );
         let account = binding.receiving_account()?;
+        ensure!(
+            account != self.recipient.claim.account,
+            "same sender and recipient"
+        );
         let at = state.read_account(&account)?;
         let runtime = state.viewing_credential_runtime()?;
         let local = funding::ExistingAccountView {
@@ -154,7 +159,7 @@ impl EnrolledPayment<'_> {
             economic_pin: packet.economic_pin,
         }
         .review(&directory, state, &runtime, profile, |state, prepared| {
-            finish(state, &runtime, prepared)
+            finish(state, &runtime, &identity.number, prepared)
         })
     }
 
@@ -164,7 +169,8 @@ impl EnrolledPayment<'_> {
         sessions: PrivatePaymentProofSessions<'_>,
         approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        let (mut ready, _) = self.export_and_retain(state, sessions, approve)?;
+        let (mut ready, _) =
+            self.export_and_retain(state, sessions, |_, intent, public| approve(intent, public))?;
         Ok(std::mem::take(&mut *ready.body))
     }
 
@@ -176,7 +182,8 @@ impl EnrolledPayment<'_> {
         sessions: PrivatePaymentProofSessions<'_>,
         approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
     ) -> Result<RetainedPayment> {
-        let (_, retained) = self.export_and_retain(state, sessions, approve)?;
+        let (_, retained) =
+            self.export_and_retain(state, sessions, |_, intent, public| approve(intent, public))?;
         Ok(retained)
     }
 
@@ -186,9 +193,9 @@ impl EnrolledPayment<'_> {
         &self,
         state: &mut InstalledNovRecipientState,
         sessions: PrivatePaymentProofSessions<'_>,
-        approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
+        approve: impl FnOnce(&str, &AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
     ) -> Result<(ReviewedDelivery, RetainedPayment)> {
-        self.review(state, |state, runtime, prepared| {
+        self.review(state, |state, runtime, sender, prepared| {
             let review = self.delivery_review(&prepared)?;
             let (slot, raw, parent) = export_to_slot(
                 self.wallet.directory,
@@ -196,7 +203,7 @@ impl EnrolledPayment<'_> {
                 sessions,
                 runtime,
                 prepared,
-                approve,
+                |intent, public| approve(sender, intent, public),
             )?;
             let tx = PrivateNovTransactionV1::decode(
                 &raw,
@@ -264,7 +271,7 @@ impl EnrolledPayment<'_> {
         reviewed_packet_sha256: [u8; 32],
         reviewed_receipt: [u8; 32],
     ) -> Result<ReviewedDelivery> {
-        self.review(state, |state, runtime, prepared| {
+        self.review(state, |state, runtime, _, prepared| {
             use novovm_protocol::private_nov_k13::statement;
             let keys = Keys::open(self.wallet.directory, runtime, &prepared, false)?;
             let delivery = keys.slot.with_extension("payment-delivery");

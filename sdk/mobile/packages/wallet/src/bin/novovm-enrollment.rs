@@ -279,7 +279,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
             identity_retained && sent && sealed,
             "missing original delivery"
         );
-        return b2::run(&input, &owner, activation.as_ref());
+        return b2::run(&input, &owner, &binding, activation.as_ref());
     }
     #[cfg(windows)]
     if reward_action.is_some() || received_inventory {
