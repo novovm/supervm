@@ -645,7 +645,6 @@ impl NativeChannel {
             .context("unknown configured validator")?;
         self.bindings.transport_public_key(validator.public_key())
     }
-    #[cfg(feature = "iroh-transport")]
     pub fn peer_last_authenticated(&self, peer: usize) -> Option<Instant> {
         match &self.link {
             ChannelLink::Original(link) => link.peer_last_authenticated(peer),

@@ -628,7 +628,7 @@ pub(crate) fn rules(context: &BatchContext) -> BusinessRules {
 }
 
 impl BusinessSchedule {
-    #[cfg(feature = "iroh-transport")]
+    // Offline approval review also verifies the full B2 predecessor schedule.
     pub(crate) fn genesis_b2(
         config: &crate::native_pipeline::service::config::ResidentConfig,
         genesis: &BatchContext,
@@ -707,6 +707,7 @@ impl BusinessSchedule {
         }
         Ok((
             Self {
+                #[cfg(feature = "iroh-transport")]
                 b2: None,
                 genesis_timestamp_ms: genesis.timestamp_unix_ms,
                 genesis_rules: rules(genesis),

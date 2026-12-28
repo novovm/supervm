@@ -53,7 +53,6 @@ pub mod product_directory;
 pub mod product_identity;
 pub mod product_nat;
 pub mod product_overlay;
-pub mod uca_devices;
 pub mod product_relay;
 pub mod product_relay_launch;
 #[cfg(feature = "iroh-transport")]
@@ -75,6 +74,7 @@ pub mod tls_transport;
 pub mod transport;
 #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
 pub mod transport_binding;
+pub mod uca_devices;
 
 pub use adaptive_overlay::*;
 pub use availability::*;
