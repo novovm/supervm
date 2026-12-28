@@ -124,39 +124,48 @@ impl PublishedGrants for SharedAuthority {
                 Box::pin(async move {
                     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
                     // Login owns priority. Never enqueue behind a business read.
-                    let mut owner = pipe.try_lock().context("authority busy")?;
-                    ensure!(
-                        !owner.failed
-                            && owner.locator_protocol == Some(protocol)
-                            && owner.domain() == (pins.0, pins.1),
-                        "observer authority unavailable"
-                    );
-                    let id = owner
-                        .next
-                        .checked_add(1)
-                        .context("authority sequence exhausted")?;
-                    let mut request = serde_json::to_vec(&json!({
-                        "id":id, "locator_position":position, "device_key":URL_SAFE_NO_PAD.encode(key)
-                    }))?;
-                    request.push(b'\n');
-                    ensure!(request.len() <= 4096, "observer request bound");
-                    owner.next = id;
-                    // A cancelled partial request must never be reused by login.
-                    owner.failed = true;
-                    owner.input.write_all(&request).await?;
-                    owner.input.flush().await?;
-                    // The authority announces readiness before warming its last proof.
-                    // The owner's first lookup runs before accepting observers. Give
-                    // it the existing numbered-login budget, without extending probes.
-                    let seconds = if id == 1 { 30 } else { 1 };
-                    let reply = owner.read(Duration::from_secs(seconds)).await?;
-                    ensure!(reply["id"].as_u64() == Some(id), "observer reply mismatch");
-                    let permitted = reply["locator_permitted"]
-                        .as_bool()
-                        .context("missing locator result")?;
-                    owner.failed = false;
-                    ensure!(permitted, "observer grant unavailable");
-                    Ok(())
+                    let mut owner = pipe.try_lock_owned().context("authority busy")?;
+                    // Finish a started exchange even if the probe caller times out.
+                    // The single pipe stays locked until the reply is drained or
+                    // retired. A dropped caller can never use a late grant.
+                    tokio::spawn(async move {
+                        owner.ensure_live().await?;
+                        ensure!(
+                            owner.locator_protocol == Some(protocol)
+                                && owner.domain() == (pins.0, pins.1),
+                            "observer authority unavailable"
+                        );
+                        let id = owner
+                            .next
+                            .checked_add(1)
+                            .context("authority sequence exhausted")?;
+                        let mut request = serde_json::to_vec(&json!({
+                            "id":id, "locator_position":position, "device_key":URL_SAFE_NO_PAD.encode(key)
+                        }))?;
+                        request.push(b'\n');
+                        ensure!(request.len() <= 4096, "observer request bound");
+                        owner.next = id;
+                        // A cancelled partial request must never be reused by login.
+                        owner.failed = true;
+                        timeout(Duration::from_secs(1), async {
+                            owner.input.write_all(&request).await?;
+                            owner.input.flush().await
+                        }).await.context("observer write deadline")??;
+                        // The authority announces readiness before warming its last proof.
+                        // The owner's first lookup runs before accepting observers. Give
+                        // it the existing numbered-login budget, without extending probes.
+                        let seconds = if id == 1 { 30 } else { 1 };
+                        let reply = owner.read(Duration::from_secs(seconds)).await?;
+                        ensure!(reply["id"].as_u64() == Some(id), "observer reply mismatch");
+                        let permitted = reply["locator_permitted"]
+                            .as_bool()
+                            .context("missing locator result")?;
+                        owner.failed = false;
+                        ensure!(permitted, "observer grant unavailable");
+                        Ok(())
+                    })
+                    .await
+                    .context("observer authority task")?
                 })
             },
         );
@@ -249,12 +258,9 @@ impl Authority {
         .await
         .context("authority deadline")?
     }
-    async fn observe(
-        &mut self,
-        selector: &ApplicationGrantSelectorV1,
-        number: Option<&str>,
-    ) -> Result<ApplicationGrantViewV1> {
-        if self.failed {
+    async fn ensure_live(&mut self) -> Result<()> {
+        if self.failed || self.child.try_wait()?.is_some() {
+            self.failed = true;
             // A timed-out or partial response cannot be matched to a later query.
             // Retire that pipe before starting a pinned child for this new read.
             if self.child.try_wait()?.is_none() {
@@ -265,9 +271,23 @@ impl Authority {
                 replacement.domain() == self.domain(),
                 "restarted authority changed original chain domain"
             );
+            ensure!(
+                replacement.locator_protocol == self.locator_protocol,
+                "restarted authority changed locator protocol"
+            );
             *self = replacement;
             timing("authority", "pipe", "restored");
         }
+        Ok(())
+    }
+    async fn observe(
+        &mut self,
+        selector: &ApplicationGrantSelectorV1,
+        number: Option<&str>,
+    ) -> Result<ApplicationGrantViewV1> {
+        self.ensure_live().await?;
+        // Cancellation before the reply is matched must retire this pipe too.
+        self.failed = true;
         let result = async {
             self.next = self
                 .next
@@ -293,8 +313,8 @@ impl Authority {
             Ok::<_, anyhow::Error>(reply)
         }
         .await;
-        if result.is_err() {
-            self.failed = true;
+        self.failed = result.is_err();
+        if self.failed {
             timing("authority", "pipe", "retired");
         }
         let reply = result?;
