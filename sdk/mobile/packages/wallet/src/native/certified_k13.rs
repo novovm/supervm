@@ -618,3 +618,166 @@ fn certified_geometry_cannot_select_another_suite() {
     shape.outputs = 2;
     assert!(require_uca32_geometry(&shape).is_err());
 }
+
+/// Build all three encrypted outputs from one recovered input and one certified parent.
+/// Borrow the proof witness only during local review. After grant finality the caller
+/// must recover the same note again at the new root.
+pub struct B2Transfer<'a> {
+    pub input: &'a funding::RecoveredHolding,
+    pub viewing: &'a crate::NovNoteViewingKeyV1,
+    pub payer: &'a crate::SignedNovViewingKey<'a>,
+    pub recipient: &'a crate::SignedNovViewingKey<'a>,
+    pub treasury: &'a crate::SignedNovViewingKey<'a>,
+    pub number: &'a str,
+    pub amount: u128,
+    pub max_fee: u128,
+    pub nonce: u64,
+    pub economic_pin: [u8; 32],
+}
+
+impl B2Transfer<'_> {
+    pub fn review<T>(
+        &self,
+        directory: &InstalledUcaAuthority,
+        resolver: &mut InstalledNovRecipientState,
+        verifier: &MldsaRuntime,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        finish: impl FnOnce(&mut InstalledNovRecipientState, PreparedOfflinePayment<'_>) -> Result<T>,
+    ) -> Result<T> {
+        use novovm_protocol::{
+            native_arithmetic::bounded_proportional_fee,
+            private_nov::{
+                private_nov_note_nullifier_v1, PrivateNovFeeOutputV1, PrivateNovPaymentWitnessV1,
+            },
+            uca_spend::{AssetSpendAuthorityV3, NATIVE_NOV_ASSET},
+        };
+        let at = &self.input.authority;
+        ensure!(
+            profile.0.requires_b2_grant()
+                && self.input.fits_b2_path8_input()
+                && at.active
+                && self.payer.claim.account == at.account
+                && self.viewing.public_key() == self.payer.claim.viewing_public_key
+                && self.amount > 0,
+            "invalid B2 input or controller"
+        );
+        let nk = self
+            .viewing
+            .nullifier_key(at.chain_id, &at.genesis, &at.account)?;
+        let nullifier =
+            private_nov_note_nullifier_v1(at.chain_id, &at.genesis, &self.input.note.output, &nk);
+        ensure!(nullifier == self.input.nullifier, "different B2 note");
+        let mut public = PrivateNovPublicInputsV1 {
+            chain_id: at.chain_id,
+            genesis: at.genesis,
+            anchor_height: at.height,
+            anchor_block_hash: at.block_hash,
+            anchor_state_root: at.state_root,
+            effect_contract: profile.0.effect_contract(),
+            nullifiers: vec![nullifier],
+            outputs: vec![],
+        };
+        resolver.verify_private_spend_profile(&public, profile.0, profile.1)?;
+        let (_, fee) = profile.0.wallet_parameters(&public)?;
+        let charge = bounded_proportional_fee(
+            self.amount,
+            fee.rate_bps.into(),
+            fee.round_up,
+            fee.minimum,
+            fee.maximum,
+        );
+        ensure!(
+            charge <= self.max_fee
+                && novovm_protocol::private_nov::private_nov_owner_reference(
+                    &self.treasury.claim.account
+                ) == fee.vault,
+            "B2 fee exceeds approval or wrong vault"
+        );
+        let change = self
+            .input
+            .note
+            .opening()
+            .amount
+            .checked_sub(self.amount)
+            .and_then(|v| v.checked_sub(charge))
+            .filter(|v| *v > 0)
+            .context("insufficient B2 change")?;
+        let recipient = prepare_recipient(
+            directory,
+            resolver,
+            verifier,
+            &public,
+            self.economic_pin,
+            self.number,
+            self.recipient,
+            self.amount,
+        )?;
+        let mut output = |signed: &crate::SignedNovViewingKey<'_>, amount| {
+            let (current, _, _) =
+                resolver.current_view_at(self.economic_pin, at.state_root, signed.claim)?;
+            ensure!(
+                (
+                    current.chain_id,
+                    current.genesis,
+                    current.height,
+                    current.block_hash,
+                    current.state_root
+                ) == anchor(&public),
+                "B2 output parent changed"
+            );
+            crate::prepare_private_note(
+                verifier,
+                &crate::ExpectedNovRecipientAuthority {
+                    chain_id: at.chain_id,
+                    genesis: &at.genesis,
+                    account: &signed.claim.account,
+                    active: current.active,
+                    authorization_epoch: current.authorization_epoch,
+                    management_key_ref: current.management_key_ref,
+                },
+                signed,
+                amount,
+            )
+        };
+        let remainder = output(self.payer, change)?;
+        let vault = output(self.treasury, charge)?;
+        let produced = [recipient.witness(), remainder.witness(), vault.witness()];
+        public.outputs = produced.iter().map(|n| n.output).collect();
+        let next = at.height.checked_add(1).context("height overflow")?;
+        let intent = AssetSpendIntentV3 {
+            authority: AssetSpendAuthorityV3::Controller,
+            chain_id: at.chain_id,
+            genesis: at.genesis,
+            payer: at.account.as_bytes().to_vec(),
+            recipient: self.recipient.claim.account.as_bytes().to_vec(),
+            asset: NATIVE_NOV_ASSET,
+            amount: self.amount,
+            max_fee: charge,
+            nonce: self.nonce,
+            not_before_height: next,
+            expires_at_height: next.checked_add(1).context("expiry overflow")?,
+            authority_update: None,
+            recipient_creation: None,
+            authorization_epoch: at.authorization_epoch,
+            spend_key_ref: at.management_key_ref,
+        };
+        let payment = PrivateNovPaymentWitnessV1 {
+            consumed: &[self.input.note.witness()],
+            input_nullifier_keys: &[&nk],
+            produced: &produced,
+            recipient_index: 0,
+            fee_outputs: &[PrivateNovFeeOutputV1 {
+                index: 2,
+                recipient: &self.treasury.claim.account,
+                amount: charge,
+            }],
+        };
+        let witness = LocalPrivateNovWitness {
+            payment: &payment,
+            viewing_key: self.viewing,
+        };
+        let prepared =
+            prepare_offline_payment(resolver, public, profile, &intent, &recipient, &witness)?;
+        finish(resolver, prepared)
+    }
+}
