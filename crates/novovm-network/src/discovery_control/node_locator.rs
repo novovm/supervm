@@ -539,6 +539,10 @@ mod tests {
         let mut pair = vec![carrier.endpoint()?, native.endpoint()?];
         fit_application_routes(&mut pair, false)?;
         assert_eq!(pair.len(), 2);
+        let mut uca = pair.clone();
+        fit_application_routes(&mut uca, true)?;
+        assert_eq!(uca, vec![native.endpoint()?]);
+        assert_eq!(pair.len(), 2);
         pair[0].uri.push_str(&"x".repeat(super::super::MAX_BODY));
         fit_application_routes(&mut pair, false)?;
         assert_eq!(pair, vec![native.endpoint()?]);

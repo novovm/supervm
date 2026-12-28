@@ -924,15 +924,19 @@ impl NativeLocatorDiscoveryV1 {
     fn service_pin_wire(
         &self,
         identity: &TransportIdentity,
-        record: &PeerSignedRelayRecordV1,
+        mut routes: Vec<crate::product_directory::RelayEndpointV1>,
+        now: u64,
+        expires: u64,
+        sequence: u64,
     ) -> Result<Vec<u8>> {
+        super::node_locator::fit_application_routes(&mut routes, false)?;
         let pinned = sign_relay_record_v1(
             identity,
             native_locator_id_v1(self.pins()),
-            record.endpoints.clone(),
-            record.issued_at_ms,
-            record.expires_at_ms,
-            record.sequence,
+            routes,
+            now,
+            expires,
+            sequence,
         )?;
         encode_node_locator_v1(&pinned, self.pins())
     }
@@ -1721,30 +1725,36 @@ impl NativeLocatorDiscoveryV1 {
                 native_lease,
                 now,
             )?;
-            let count = routes.len();
-            super::node_locator::fit_application_routes(&mut routes, address.is_some())?;
-            if routes.len() != count {
-                crate::native_application::timing::record(
-                    "locator",
-                    format_args!("publish generation={now} native-only=wire-budget"),
-                );
-            }
             if !routes.is_empty() {
                 sequence = now.max(
                     sequence
                         .checked_add(1)
-                        .context("discovery sequence overflow")?,
+                        .context("locator sequence exhausted")?,
                 );
-                let record_id = match address {
-                    Some(address) => uca_node_locator_id_v2(self.pins(), address)?,
-                    None => native_locator_id_v1(self.pins()),
+                // Sign the pinned NODE slot from the original routes before
+                // applying the smaller UCA body budget. Both reuse the same
+                // generation, expiry, owner and independently verified routes.
+                let mut pinned = None;
+                let record_id = if let Some(position) = address {
+                    let wire =
+                        self.service_pin_wire(identity, routes.clone(), now, expires, sequence)?;
+                    super::node_locator::fit_application_routes(&mut routes, true)?;
+                    crate::native_application::timing::record(
+                        "locator",
+                        format_args!(
+                            "publish generation={now} uca_routes={} pin_bytes={}",
+                            routes.len(),
+                            wire.len()
+                        ),
+                    );
+                    pinned = Some(Arc::new(wire));
+                    uca_node_locator_id_v2(self.pins(), position)?
+                } else {
+                    super::node_locator::fit_application_routes(&mut routes, false)?;
+                    native_locator_id_v1(self.pins())
                 };
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
-                let pinned = address
-                    .map(|_| self.service_pin_wire(identity, &record))
-                    .transpose()?
-                    .map(Arc::new);
                 let published = NativeMailboxEndpointV7::from_record(&record)?.map(|v| v.address);
                 let record = Arc::new(record);
                 for (index, seed) in self.seeds.iter().enumerate() {
@@ -2918,7 +2928,16 @@ mod tests {
                                 None,
                                 Some(&record),
                                 Some(&pool),
-                                Some((position, &publisher.service_pin_wire(&device, &record)?)),
+                                Some((
+                                    position,
+                                    &publisher.service_pin_wire(
+                                        &device,
+                                        record.endpoints.clone(),
+                                        record.issued_at_ms,
+                                        record.expires_at_ms,
+                                        record.sequence,
+                                    )?,
+                                )),
                                 None,
                                 None,
                             )
