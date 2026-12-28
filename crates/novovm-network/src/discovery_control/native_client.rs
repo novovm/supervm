@@ -16,6 +16,31 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
+type PairedLane<'s> = (
+    crate::carrier_stream::CarrierStreamV1<'s>,
+    crate::iroh_transport::IrohPathObserverV1,
+    crate::bound_session::peer_time::PendingPeerTimeV8,
+);
+
+/// A directory may supply a new UDP address while the original relay is
+/// still opening. Keep that exact invitation and its original deadline alive.
+type PendingOffer<'a, 's> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<(u64, PairedLane<'s>)>>> + Send + 'a>,
+>;
+
+fn same_paired_carrier(
+    record: &PeerSignedRelayRecordV1,
+    key: [u8; 32],
+    relays: &[String],
+) -> Result<bool> {
+    Ok(
+        NativeCarrierMailboxEndpointV8::from_record(record)?.is_some_and(|route| {
+            let addr = route.iroh.address;
+            addr.endpoint_key == key && addr.direct.is_empty() && addr.relays == relays
+        }),
+    )
+}
+
 // Only race read-only selections. Login belongs to the single winner.
 async fn paired_selection_or_directory<T>(
     offer: impl std::future::Future<Output = Result<Option<T>>>,
@@ -1996,11 +2021,33 @@ impl NativeLocatorDiscoveryV1 {
             crate::bound_session::peer_time::PendingPeerTimeV8,
         )>,
     )> {
+        let (record, lane, _) = self
+            .resolve_paired_routes_v1(scope, deadline, key, pin, identity, allow_direct_directory)
+            .await?;
+        Ok((record, lane))
+    }
+
+    /// Hand off the still-running invitation only for a verified dual route
+    /// to the same endpoint. No stale address, alternate key or application
+    /// request is reused. The consumer races this future with its UDP probe.
+    pub async fn resolve_paired_routes_v1<'a, 's: 'a>(
+        &'a self,
+        scope: &'s IrohScopeV1,
+        deadline: std::time::Instant,
+        key: [u8; 32],
+        pin: &'a [u8],
+        identity: &'a TransportIdentity,
+        allow_direct_directory: bool,
+    ) -> Result<(
+        PeerSignedRelayRecordV1,
+        Option<PairedLane<'s>>,
+        Option<PendingOffer<'a, 's>>,
+    )> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(!remaining.is_zero(), "paired service deadline");
         let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
         let budget = remaining.min(Duration::from_secs(8));
-        let paired = async {
+        let mut paired = Box::pin(async move {
             match tokio::time::timeout(budget, offer).await {
                 Ok(Ok((record, lane, observer, pending))) => {
                     Ok(Some((record, Some((lane, observer, pending)))))
@@ -2013,7 +2060,7 @@ impl NativeLocatorDiscoveryV1 {
                 }
                 _ => Ok(None),
             }
-        };
+        });
         let directory = async {
             scope.check_authority()?;
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2040,24 +2087,42 @@ impl NativeLocatorDiscoveryV1 {
             } else {
                 budget
             };
-        let selected = paired_selection_or_directory(paired, directory, delay, |(record, _)| {
-            if NativeMailboxEndpointV7::from_record(record)?.is_some() {
-                return Ok(false);
-            }
-            Ok(
-                NativeCarrierMailboxEndpointV8::from_record(record)?.is_some_and(|route| {
-                    let addr = route.iroh.address;
-                    addr.endpoint_key == key && addr.direct.is_empty() && addr.relays == self.relays
-                }),
-            )
-        })
-        .await?;
+        let mut retain = false;
+        let selected =
+            paired_selection_or_directory(&mut paired, directory, delay, |(record, _)| {
+                let same = same_paired_carrier(record, key, &self.relays)?;
+                retain = same && NativeMailboxEndpointV7::from_record(record)?.is_some();
+                Ok(same && !retain)
+            })
+            .await?;
         scope.check_authority()?;
         ensure!(
             std::time::Instant::now() < deadline && selected.0.expires_at_ms > now_ms()?,
             "expired paired selection"
         );
-        Ok(selected)
+        // The classifier only runs while the offer is pending. A timed-out
+        // or already consumed offer must never be polled a second time.
+        let pending: Option<PendingOffer<'a, 's>> = if retain {
+            Some(Box::pin(async move {
+                let result = paired.await?;
+                scope.check_authority()?;
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "paired selection expired"
+                );
+                let Some((invitation, Some(lane))) = result else {
+                    return Ok(None);
+                };
+                ensure!(
+                    invitation.expires_at_ms > now_ms()?,
+                    "expired paired invitation"
+                );
+                Ok(Some((invitation.expires_at_ms, lane)))
+            }))
+        } else {
+            None
+        };
+        Ok((selected.0, selected.1, pending))
     }
 
     async fn lookup_after_pairing_loss(
@@ -2256,6 +2321,38 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dual_route_can_finish_the_original_invitation_after_directory_returns() -> Result<()> {
+        let (deliver, receive) = tokio::sync::oneshot::channel();
+        let mut invitation = Box::pin(async { Ok(Some(receive.await?)) });
+        let mut in_flight = false;
+        let selected = paired_selection_or_directory(
+            &mut invitation,
+            async { Ok(11) },
+            Duration::ZERO,
+            |_| {
+                in_flight = true;
+                Ok(false)
+            },
+        )
+        .await?;
+        assert_eq!(selected, 11);
+        assert!(in_flight);
+        deliver.send(17).unwrap();
+        assert_eq!(invitation.await?, Some(17));
+
+        // A prior timeout must never return the completed future for reuse.
+        let immediate = paired_selection_or_directory(
+            async { Ok(None) },
+            async { Ok(5) },
+            Duration::ZERO,
+            |_| panic!("no offer in flight"),
+        )
+        .await?;
+        assert_eq!(immediate, 5);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paired_selection_skips_unneeded_lookup_and_preserves_rejection() {
@@ -3190,6 +3287,21 @@ mod tests {
         let (routes, until) =
             config.publication_routes(carrier.clone(), Some((public.clone(), 1500)), 1000)?;
         assert_eq!(routes.len(), 2);
+        let signer = TransportIdentity::from_bytes(&[11; 32]);
+        let record = sign_relay_record_v1(
+            &signer,
+            native_locator_id_v1(config.pins()),
+            routes,
+            1000,
+            until,
+            1,
+        )?;
+        let key = carrier.address.endpoint_key;
+        assert!(same_paired_carrier(&record, key, &config.relays)?);
+        let mut other = key;
+        other[0] ^= 1;
+        assert!(!same_paired_carrier(&record, other, &config.relays)?);
+        assert!(!same_paired_carrier(&record, key, &[])?);
         assert_eq!(
             until, 1500,
             "a directory lease must not extend the native observation"

@@ -1348,6 +1348,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none() && resolved.is_none());
                     let mut invited = false;
                     let mut selected = None;
+                    let mut pending_offer = None;
                     let record = if let Some((record, bytes)) = prior {
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
@@ -1358,7 +1359,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     } else {
                         let lookup = async {
                             if let Some(key) = contact {
-                                let result = discovery.resolve_paired_service_with_directory_v1(
+                                let result = discovery.resolve_paired_routes_v1(
                                     scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
                                     allow_direct_directory,
                                 ).await?;
@@ -1369,9 +1370,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             // A cold relay-only session has no direct alternative.
                             // Give it the same bounded recovery as a stale dial hint.
                             discovery.lookup_service(scope, &identity, &config.server_key,
-                                cached.is_some() || scope.is_relay_only()).await.map(|r| (r, None))
+                                cached.is_some() || scope.is_relay_only()).await.map(|r| (r, None, None))
                         };
-                        let (record, stream) = if cached.is_some() {
+                        let (record, stream, pending) = if cached.is_some() {
                             // The owner may resume on its last address before a fresh
                             // locator propagates. Race only transport work, never login
                             // or application IPC.
@@ -1379,7 +1380,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 match ready { Some(result) => result, None => probe.await }
                             };
                             match paired::race_route(probe, lookup, &paired_ready_signal,
-                                |(_, lane)| race_stale && lane.is_some()).await {
+                                |(_, lane, _)| race_stale && lane.is_some()).await {
                                 paired::Selected::Native(Ok((mut client, addr))) => {
                                     client.login(&config, config.uca.as_ref().context("native route requires UCA")?, &identity).await?;
                                     client.remember_authenticated_native(&config, identity.public_key(), addr);
@@ -1400,6 +1401,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             lookup.await
                         }.context(ClientFailureStage::Discovery)?;
                         selected = stream;
+                        pending_offer = pending;
                         invited = selected.is_some();
                         if !invited {
                             if let Some(path) = hint {
@@ -1439,9 +1441,18 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let direct = native.as_ref().map(|route| route.address).filter(|addr| {
                         probe_signed_route(*addr, cached, config.server_address, config.bind_address, has_backup)
                     });
-                    let relay_config = if !has_backup || scope.is_relay_only() {
+                    // An invitation timeout can leave the first relay socket in
+                    // backoff. A verified directory fallback can use a fresh
+                    // endpoint, but never replace an active offer or bypass an
+                    // explicitly bound physical connector.
+                    let fresh_relay = contact.is_some() && !invited && pending_offer.is_none()
+                        && !physical_only && has_backup;
+                    let relay_config = if !has_backup || (scope.is_relay_only() && !fresh_relay) {
                         None
                     } else {
+                        if fresh_relay {
+                            eprintln!("route-ms paired-rebind={}", started.elapsed().as_millis());
+                        }
                         Some(discovery.carrier_config()?.with_relay_only()?)
                     };
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
@@ -1456,8 +1467,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             let address = carrier_fallback_route(&config, &record)?;
                             ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                             eprintln!("route-ms carrier-dial={}", started.elapsed().as_millis());
+                            let mut expires = record.expires_at_ms;
+                            let selected = if let Some(offer) = pending_offer {
+                                eprintln!("route-ms paired-retained={}", started.elapsed().as_millis());
+                                match offer.await.context(paired::RejectedInvitation).context(ClientFailureStage::Discovery)? {
+                                    Some((until, lane)) => {
+                                        expires = expires.min(until);
+                                        Some(lane)
+                                    }
+                                    None => None,
+                                }
+                            } else { selected };
+                            ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
                             Ok(match selected {
-                                Some((stream, path, pending)) => (stream, path, Some(pending)),
+                                Some((stream, path, pending)) => (stream, path, Some(pending), expires),
                                 None => {
                                     let lane = carrier.connect_observed(&address, |progress| {
                                         use novovm_network::iroh_transport::IrohConnectProgressV1::*;
@@ -1473,14 +1496,17 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                         eprintln!("route-ms relay-{phase}={}", started.elapsed().as_millis());
                                     }).await.context(ClientFailureStage::Transport)?;
                                     let path = lane.path_observer();
-                                    (lane.into(), path, None)
+                                    (lane.into(), path, None, expires)
                                 }
                             })
                         };
                         let transport = paired::select_paths(probe, dial).await?;
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
                         let (stream, path, pending) = match transport {
-                            paired::TransportChoice::Carrier(stream) => stream,
+                            paired::TransportChoice::Carrier((stream, path, pending, expires)) => {
+                                ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
+                                (stream, path, pending)
+                            },
                             paired::TransportChoice::Native((mut client, addr)) => {
                                 eprintln!("ASAS B transport selected: native-udp");
                                 if config.uca.is_none() {

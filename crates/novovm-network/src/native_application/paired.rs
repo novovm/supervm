@@ -339,6 +339,11 @@ pub enum TransportChoice<N, C> {
     Carrier(C),
 }
 
+/// Distinguish a terminal invitation error from unavailable relay I/O.
+#[derive(Debug, thiserror::Error)]
+#[error("paired invitation rejected")]
+pub struct RejectedInvitation;
+
 pub async fn select_paths<N, C>(
     native: impl std::future::Future<Output = Result<Option<N>>>,
     carrier: impl std::future::Future<Output = Result<C>>,
@@ -350,9 +355,14 @@ pub async fn select_paths<N, C>(
             Some(path) => Ok(TransportChoice::Native(path)),
             None => carrier.await.map(TransportChoice::Carrier),
         },
-        stream = &mut carrier => match native.await? {
-            Some(path) => Ok(TransportChoice::Native(path)),
-            None => stream.map(TransportChoice::Carrier),
+        stream = &mut carrier => {
+            if stream.as_ref().is_err_and(|e| e.is::<RejectedInvitation>()) {
+                return stream.map(TransportChoice::Carrier);
+            }
+            match native.await? {
+                Some(path) => Ok(TransportChoice::Native(path)),
+                None => stream.map(TransportChoice::Carrier),
+            }
         },
     }
 }
@@ -990,6 +1000,15 @@ mod tests {
 
     #[tokio::test]
     async fn carrier_cannot_mask_denial_or_delay_a_native_winner() {
+        let rejected = select_paths::<(), ()>(
+            async {
+                tokio::task::yield_now().await;
+                Ok(Some(()))
+            },
+            async { Err(RejectedInvitation.into()) },
+        )
+        .await;
+        assert!(matches!(rejected, Err(e) if e.is::<RejectedInvitation>()));
         let denied = select_paths::<(), ()>(
             async {
                 tokio::task::yield_now().await;
