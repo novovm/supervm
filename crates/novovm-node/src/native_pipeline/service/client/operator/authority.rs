@@ -1,5 +1,8 @@
 //! Read-only private pipe over the original pinned-node native query client.
 use super::*;
+#[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
+#[path = "authority_cache.rs"]
+mod authority_cache;
 #[cfg(feature = "iroh-transport")]
 #[path = "authority_local.rs"]
 mod authority_local;
@@ -54,7 +57,7 @@ struct NumberPolicy {
     prove_from_followed_state: bool,
     #[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
     #[serde(skip)]
-    last_proof: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    proofs: std::sync::Mutex<authority_cache::ProofCache>,
     // Accept the old field so existing pinned profiles remain readable.
     #[serde(default, rename = "max_age_ms")]
     _legacy_max_age_ms: Option<std::num::NonZeroU64>,
@@ -177,15 +180,16 @@ impl NumberPolicy {
             {
                 // Cache only proof bytes. Verify the exact claim again on every use.
                 let key = serde_json::to_vec(&(number, &review, view.state_root))?;
-                let mut last = self
-                    .last_proof
+                let mut proofs = self
+                    .proofs
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proof cache unavailable"))?;
-                if let Some((_, bytes)) = last.as_ref().filter(|(old, _)| *old == key) {
-                    bytes.clone()
+                if let Some(bytes) = proofs.get(&key) {
+                    trace("number_proof_cached");
+                    bytes
                 } else {
                     let bytes = authority.prove_origin(&review, origin)?;
-                    *last = Some((key, bytes.clone()));
+                    proofs.insert(key, bytes.clone());
                     trace("number_proof_created");
                     bytes
                 }
