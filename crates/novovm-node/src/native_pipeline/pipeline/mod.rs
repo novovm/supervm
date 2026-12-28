@@ -670,6 +670,8 @@ struct Command {
 }
 
 enum DriverMessage {
+    #[cfg(feature = "iroh-transport")]
+    ScheduleB2(compute::B2Schedule),
     Batch(Command),
     Authenticate(authentication::AuthenticationCommand),
     Bind(authentication::BindCommand),
@@ -709,6 +711,40 @@ pub struct CandidatePipeline {
 }
 
 impl CandidatePipeline {
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn try_parent_capacity(
+        &self,
+        lane: &super::persistence::io::CapacityLane,
+        root: NodeHash,
+    ) -> Result<Option<IoTicket<u16>>> {
+        self.io
+            .as_ref()
+            .context("pipeline I/O missing")?
+            .try_b2_capacity(lane, root)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn schedule_b2(
+        &self,
+        runtime: &Arc<novovm_exec::AoemExecFacade>,
+        pin: &str,
+        depth: u16,
+    ) -> mpsc::Receiver<Result<()>> {
+        let (reply, receipt) = mpsc::channel();
+        if let (Some(sender), Some(worker)) = (&self.sender, &self.worker) {
+            let request = compute::B2Schedule {
+                runtime: Arc::clone(runtime),
+                pin: pin.to_owned(),
+                depth,
+                reply,
+            };
+            if sender.try_send(DriverMessage::ScheduleB2(request)).is_ok() {
+                worker.thread().unpark();
+            }
+        }
+        receipt
+    }
+
     pub(super) fn genesis_parent_timestamp_ms(&self) -> Option<u64> {
         self.business_schedule
             .as_ref()

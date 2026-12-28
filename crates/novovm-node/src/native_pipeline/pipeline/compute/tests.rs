@@ -22,6 +22,47 @@ use std::time::Instant;
 
 mod uca_reuse;
 
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires pinned full adaptive AOEM node library; no transaction"]
+fn real_b2_preload_reuses_resident_verifier_and_rejects_bad_capacity() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("missing test AOEM")?);
+    let pin = std::env::var("NOVOVM_B2_AOEM_SHA256")?.to_ascii_lowercase();
+    let (facade, _transport) =
+        novovm_relay::transport_identity::load_qualified_facade_and_verifier(&path, &pin)?;
+    novovm_exec::nov_payment_proof::NovPaymentProofSession::require_adaptive_runtime(&facade)?;
+    let runtime = Arc::new(facade);
+    let failed = AtomicBool::new(false);
+    let mut owner = None;
+    let mut schedule = |depth| -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        B2Schedule {
+            runtime: Arc::clone(&runtime),
+            pin: pin.clone(),
+            depth,
+            reply,
+        }
+        .dispatch(&mut owner, &failed);
+        rx.try_recv()?
+    };
+    assert!(schedule(9).is_err());
+    assert!(!failed.load(Ordering::Acquire));
+    let start = Instant::now();
+    schedule(16)?;
+    let scheduled = start.elapsed();
+    schedule(16)?;
+    // The synchronous readiness check is confined to this test. The owner
+    // handles real transactions without consulting the scheduling receipt.
+    let (_, _, verifier) = payment_verifier(&mut owner, runtime, pin)?;
+    verifier.prepare_b2_verifier(16)?;
+    eprintln!(
+        "B2 capacity 16 schedule={scheduled:?} through_prepare={:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
 pub(crate) fn policy() -> DirectNovFeePolicy {
     DirectNovFeePolicy {
         amount_fee_v3: None,

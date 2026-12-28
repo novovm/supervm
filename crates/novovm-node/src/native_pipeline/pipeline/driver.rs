@@ -165,9 +165,27 @@ impl Reply {
     }
 }
 
-impl From<DriverMessage> for Job {
-    fn from(message: DriverMessage) -> Self {
-        match message {
+impl Job {
+    fn receive(message: DriverMessage, jobs: &mut VecDeque<Self>, _compute: &ComputeOwner) {
+        if let Some(job) = Self::dispatch(
+            message,
+            #[cfg(feature = "iroh-transport")]
+            |request| _compute.schedule_b2(request),
+        ) {
+            enqueue(jobs, job);
+        }
+    }
+
+    fn dispatch(
+        message: DriverMessage,
+        #[cfg(feature = "iroh-transport")] schedule: impl FnOnce(compute::B2Schedule),
+    ) -> Option<Self> {
+        Some(match message {
+            #[cfg(feature = "iroh-transport")]
+            DriverMessage::ScheduleB2(request) => {
+                schedule(request);
+                return None;
+            }
             DriverMessage::Admission(command) => Self {
                 certified_replay: None,
                 capture: CaptureObservation::default(),
@@ -207,7 +225,7 @@ impl From<DriverMessage> for Job {
                 _permit: command.request.body.permit,
                 background: command.background,
             },
-        }
+        })
     }
 }
 
@@ -529,7 +547,7 @@ pub(super) fn run(
     while connected || !jobs.is_empty() {
         if jobs.is_empty() && connected {
             match receiver.recv() {
-                Ok(command) => enqueue(&mut jobs, command.into()),
+                Ok(command) => Job::receive(command, &mut jobs, compute),
                 Err(_) => {
                     connected = false;
                     continue;
@@ -540,7 +558,7 @@ pub(super) fn run(
         // request may coexist without occupying its current/background slots.
         while connected && jobs.len() < config.max_batches + 1 {
             match receiver.try_recv() {
-                Ok(command) => enqueue(&mut jobs, command.into()),
+                Ok(command) => Job::receive(command, &mut jobs, compute),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => connected = false,
             }

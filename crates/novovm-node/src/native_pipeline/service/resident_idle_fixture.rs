@@ -14,6 +14,8 @@ pub(crate) fn lifecycle(
     let _ = identity;
     rpc::RpcLifecycle::new(
         ResidentNode {
+            #[cfg(feature = "iroh-transport")]
+            b2_preload: Default::default(),
             application_store: Some(database),
             profile: config::ORIGINAL_PROFILE.into(),
             v14_node_startup: None,

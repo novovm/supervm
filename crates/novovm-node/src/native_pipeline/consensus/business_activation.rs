@@ -759,6 +759,22 @@ impl BusinessSchedule {
     }
 
     #[cfg(feature = "iroh-transport")]
+    pub(crate) fn adaptive_verifier(
+        &self,
+        position: Context,
+        parent: ParentPoint,
+        template: &BatchContext,
+    ) -> Option<(&std::sync::Arc<novovm_exec::AoemExecFacade>, &str)> {
+        let resident = self.b2.as_ref()?;
+        if self.genesis_payment_at(position.height)?.semantic_version != B2_CAPACITY_VERSION
+            || !self.matches(template, position, parent)
+        {
+            return None;
+        }
+        Some((&resident.facade, &resident.library_sha256))
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub(super) fn b2_request(
         &self,
         ctx: &BatchContext,

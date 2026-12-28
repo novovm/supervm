@@ -217,6 +217,8 @@ impl<T> ComputeTicket<T> {
 }
 
 enum Command {
+    #[cfg(feature = "iroh-transport")]
+    ScheduleB2(B2Schedule),
     Admission {
         queued: Option<Instant>,
         inputs: Vec<AdmissionInput>,
@@ -255,9 +257,37 @@ pub(crate) struct ComputeOwner {
     integer: Option<lanes::IntegerLane>,
 }
 
+#[cfg(feature = "iroh-transport")]
+pub(super) struct B2Schedule {
+    pub(super) runtime: Arc<novovm_exec::AoemExecFacade>,
+    pub(super) pin: String,
+    pub(super) depth: u16,
+    pub(super) reply: mpsc::Sender<Result<()>>,
+}
+
+#[cfg(feature = "iroh-transport")]
+impl B2Schedule {
+    fn dispatch(self, owner: &mut Option<PrivatePaymentVerifier>, failed: &AtomicBool) {
+        // Only enqueue public parameter work. Never transfer the session
+        // between threads or publish a verification result.
+        let result = lanes::checked(failed, || {
+            let (_, _, verifier) = payment_verifier(owner, self.runtime, self.pin)?;
+            verifier.schedule_b2_verifier(self.depth)
+        });
+        let _ = self.reply.send(result);
+    }
+}
+
 mod lanes;
 
 impl ComputeOwner {
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn schedule_b2(&self, request: B2Schedule) {
+        // A full queue drops the sender. The resident can retry without
+        // holding a candidate permit or waiting for this owner.
+        let _ = self.sender.try_send(Command::ScheduleB2(request));
+    }
+
     pub(crate) fn try_admit_signatures(
         &self,
         inputs: Vec<AdmissionInput>,
@@ -1039,6 +1069,18 @@ type PrivatePaymentVerifier = (
     novovm_exec::nov_payment_proof::NovPaymentProofSession,
 );
 
+fn payment_verifier(
+    owner: &mut Option<PrivatePaymentVerifier>,
+    facade: Arc<novovm_exec::AoemExecFacade>,
+    pin: String,
+) -> Result<&mut PrivatePaymentVerifier> {
+    if owner.as_ref().is_none_or(|(digest, _, _)| digest != &pin) {
+        let session = novovm_exec::nov_payment_proof::NovPaymentProofSession::new(&facade)?;
+        *owner = Some((pin, facade, session));
+    }
+    owner.as_mut().context("private NOV verifier unavailable")
+}
+
 fn execute(
     session: &mut ComputeSession,
     config: &ComputeConfig,
@@ -1055,19 +1097,11 @@ fn execute(
                 payments,
                 verification,
             } = *prepared;
-            if private_verifier
-                .as_ref()
-                .is_none_or(|(digest, _, _)| digest != &verification.library_sha256)
-            {
-                let verifier = novovm_exec::nov_payment_proof::NovPaymentProofSession::new(
-                    &verification.facade,
-                )?;
-                *private_verifier =
-                    Some((verification.library_sha256, verification.facade, verifier));
-            }
-            let (_, runtime, verifier) = private_verifier
-                .as_mut()
-                .context("private NOV verifier unavailable")?;
+            let (_, runtime, verifier) = payment_verifier(
+                private_verifier,
+                verification.facade,
+                verification.library_sha256,
+            )?;
             let executed =
                 payments.verify_and_stage_bound(input, verifier, &verification.rules, runtime)?;
             return Ok(ComputedCandidate {
@@ -1179,6 +1213,8 @@ fn run_owner(
     while let Ok(queued) = receiver.recv() {
         let command = queued.into_command();
         match command {
+            #[cfg(feature = "iroh-transport")]
+            Command::ScheduleB2(request) => request.dispatch(&mut private_verifier, failed),
             Command::Admission {
                 queued,
                 inputs,

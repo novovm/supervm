@@ -3,6 +3,8 @@
 #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
 pub mod abcd_witness;
 pub mod activation_replay;
+#[cfg(feature = "iroh-transport")]
+mod b2_preload;
 pub mod client;
 pub mod config;
 #[cfg(feature = "iroh-transport")]
@@ -71,6 +73,8 @@ pub enum StartMode {
 }
 
 pub struct ResidentNode {
+    #[cfg(feature = "iroh-transport")]
+    b2_preload: b2_preload::Preload,
     application_store: Option<std::path::PathBuf>,
     pub profile: String,
     v14_node_startup: Option<node_admission::V14NodeStartup>,
@@ -250,6 +254,8 @@ impl ResidentNode {
         );
         match result {
             Ok((controller, v14_device_authority)) => Ok(Self {
+                #[cfg(feature = "iroh-transport")]
+                b2_preload: Default::default(),
                 application_store: Some(config.database.clone()),
                 profile: config.profile.clone(),
                 v14_node_startup,
@@ -291,6 +297,10 @@ impl ResidentNode {
             crate::native_pipeline::profile::Phase::NativeAssembly,
         );
         self.controller.poll(&self.pipeline, now)?;
+        #[cfg(feature = "iroh-transport")]
+        if !self.controller.is_recovering() {
+            self.poll_b2_preload();
+        }
         if let Some(authority) = &mut self.v14_device_authority {
             if !self.controller.is_recovering() {
                 authority.poll(&self.pipeline, self.controller.parent())?;

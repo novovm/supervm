@@ -51,6 +51,15 @@ fn ordinary_admissions_precede_background_without_reordering_ordinary_jobs() {
     assert_eq!(order(&jobs), [1, 2, 3, 9]);
 }
 
+fn expect_job(message: DriverMessage) -> Job {
+    Job::dispatch(
+        message,
+        #[cfg(feature = "iroh-transport")]
+        |_| panic!("unexpected B2 scheduling hint"),
+    )
+    .expect("expected a pipeline job")
+}
+
 #[test]
 fn typed_signature_admission_never_takes_current_candidate_scheduling_priority() {
     let config = crate::native_pipeline::pipeline::tests::config("unused-admission-order".into());
@@ -61,7 +70,7 @@ fn typed_signature_admission_never_takes_current_candidate_scheduling_priority()
     else {
         panic!("expected signature admission")
     };
-    let mut ingress = Job::from(receiver.try_recv().unwrap());
+    let mut ingress = expect_job(receiver.try_recv().unwrap());
     assert!(matches!(ingress.stage, Stage::Admission(_)));
     assert!(ingress._permit.ingress);
     assert!(!ingress._permit.background);
@@ -154,7 +163,7 @@ fn bound_job(marker: u8, background: bool) -> (Job, Arc<Mutex<Usage>>) {
         reply,
         background,
     };
-    let mut job = Job::from(DriverMessage::Bind(command));
+    let mut job = expect_job(DriverMessage::Bind(command));
     assert!(matches!(job.stage, Stage::Bind(_)));
     assert!(job.candidate_id.is_none());
     assert_eq!(Arc::as_ptr(&job._permit), original);
