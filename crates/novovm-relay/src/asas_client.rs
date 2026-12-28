@@ -121,6 +121,11 @@ pub struct ClientUcaV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uca_number: Option<String>,
 }
+fn physical_udp_only() -> bool {
+    cfg!(windows)
+        && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 impl ClientConfigV1 {
     fn fallback_config(
         &self,
@@ -137,6 +142,24 @@ impl ClientConfigV1 {
             config.with_relay_only()
         } else {
             Ok(config)
+        }
+    }
+
+    // Directory queries may use a pinned direct contact even if every seed
+    // also advertises a relay. A paired invitation still needs a relay-only
+    // service scope and races its own independent directory lookup.
+    fn directory_config(
+        &self,
+        discovery: &NativeLocatorDiscoveryV1,
+        physical_only: bool,
+    ) -> Result<novovm_network::iroh_transport::IrohConfigV1> {
+        if !self.carrier_relay_only
+            && !physical_only
+            && discovery.seeds.iter().any(|s| !s.contact.direct.is_empty())
+        {
+            discovery.carrier_config()
+        } else {
+            self.fallback_config(discovery)
         }
     }
 
@@ -168,7 +191,7 @@ impl ClientConfigV1 {
             .discovery
             .clone()
             .context("directory profile required")?;
-        let carrier = self.fallback_config(&discovery)?;
+        let carrier = self.directory_config(&discovery, physical_udp_only())?;
         Self::signed_directory_candidates(discovery, self.identity()?, position, carrier).await
     }
 
@@ -1200,20 +1223,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     });
     #[cfg(windows)]
     let mut connector = None;
-    let allow_direct_directory = !config.carrier_relay_only
-        && !(cfg!(windows)
-            && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
-                == Some(std::ffi::OsStr::new("1")));
+    let physical_only = physical_udp_only();
+    let allow_direct_directory = !config.carrier_relay_only && !physical_only;
     let endpoint = {
         let bind = async {
             // A first contact has no paired invitation. Keep the installed
             // directory's direct routes alongside its approved relay. The
             // service fallback below still binds its own relay-only carrier.
-            let direct_directory = paired.is_none()
-                && allow_direct_directory
-                && discovery.seeds.iter().any(|s| !s.contact.direct.is_empty());
-            let settings = if direct_directory {
-                discovery.carrier_config()?
+            let settings = if paired.is_none() {
+                config.directory_config(discovery, physical_only)?
             } else {
                 config.fallback_config(discovery)?
             };
@@ -3574,12 +3592,34 @@ mod tests {
         automatic.carrier_fallback = true;
         let relay = automatic.fallback_config(automatic.discovery.as_ref().unwrap())?;
         assert!(relay.with_bind_address("127.0.0.1:0".parse()?).is_err());
+        let mut mixed = automatic.discovery.clone().unwrap();
+        mixed.seeds[0]
+            .contact
+            .direct
+            .push("127.0.0.1:12345".parse()?);
+        let bind = "127.0.0.1:0".parse()?;
+        assert!(automatic
+            .directory_config(&mixed, false)?
+            .with_bind_address(bind)
+            .is_ok());
+        assert!(automatic
+            .directory_config(&mixed, true)?
+            .with_bind_address(bind)
+            .is_err());
+        assert!(automatic
+            .fallback_config(&mixed)?
+            .with_bind_address(bind)
+            .is_err());
         let mut restricted = config.clone();
         restricted.carrier_relay_only = true;
         restricted.carrier_fallback = false;
         assert!(restricted.validate().is_err());
         restricted.carrier_fallback = true;
         restricted.validate()?;
+        assert!(restricted
+            .directory_config(&mixed, false)?
+            .with_bind_address(bind)
+            .is_err());
         let carrier = restricted.fallback_config(restricted.discovery.as_ref().unwrap())?;
         assert!(carrier.with_bind_address("127.0.0.1:0".parse()?).is_err());
         let contact = &mut restricted.discovery.as_mut().unwrap().seeds[0].contact;
