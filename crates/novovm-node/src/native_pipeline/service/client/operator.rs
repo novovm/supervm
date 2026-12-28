@@ -713,7 +713,7 @@ fn auto_select_read_source(config: &ClientConfig, operation: &Operation) -> bool
         })
 }
 
-/// Deliver one retained B2 payment or delegation over the same pinned connection
+/// Deliver one retained B2 payment over the same pinned connection
 /// used to check the proposer. The caller verifies the certified parent and
 /// active business rules independently, and reserves delivery inside `prepare`.
 /// Once reserved, an error must be reconciled against the original, never retried.
@@ -756,7 +756,7 @@ pub fn deliver_b2_once(
         &config.genesis,
         Some((parent.height, parent.block_hash, parent.state_root)),
     )?;
-    // Preserve the exact bytes checked above, including the controller signature.
+    // Preserve the exact bytes checked above, including the private authorization proof.
     let prepared = client.prepare_input(|scope| super::Message::Transactions {
         scope,
         raw_transactions: vec![raw],

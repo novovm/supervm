@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 mod k13;
 mod reward;
 mod wallet;
-pub use k13::{B2DelegationPaths, NovK13WalletApproval};
+pub use k13::{B2ControllerApproval, NovK13WalletApproval};
 pub use reward::NovRewardSession;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
@@ -106,7 +106,7 @@ fn supports_path8(caps: &serde_json::Value) -> bool {
 }
 
 fn supports_adaptive(caps: &serde_json::Value) -> bool {
-    supports_path8(caps) && caps["compute_zk_nov_payment_b2_adaptive_v1"].as_bool() == Some(true)
+    supports_path8(caps) && caps["compute_zk_nov_payment_b2_atomic_v1"].as_bool() == Some(true)
 }
 
 #[test]
@@ -119,8 +119,11 @@ fn path8_requires_the_full_verification_lane() {
     });
     assert!(supports_path8(&caps));
     assert!(!supports_adaptive(&caps));
+    let mut retired = caps.clone();
+    retired["compute_zk_nov_payment_b2_adaptive_v1"] = true.into();
+    assert!(!supports_adaptive(&retired));
     let mut adaptive = caps.clone();
-    adaptive["compute_zk_nov_payment_b2_adaptive_v1"] = true.into();
+    adaptive["compute_zk_nov_payment_b2_atomic_v1"] = true.into();
     assert!(supports_adaptive(&adaptive));
     for key in adaptive.as_object().unwrap().keys() {
         let mut missing = adaptive.clone();

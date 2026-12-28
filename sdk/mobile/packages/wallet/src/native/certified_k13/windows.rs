@@ -5,7 +5,6 @@ use crate::enrollment_reward::{check_private_path, read_protected_packet, store_
 use novovm_node::native_pipeline::consensus::business_activation::GenesisB2;
 use novovm_protocol::{private_nov_b2 as b2, uca_spend::spend_key_ref_v1};
 use novovm_relay::purpose_keys::{load_mldsa, PurposeKeyMaterialV3, PurposeV1};
-use rand::{rngs::OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +26,7 @@ pub struct RetainedPayment {
     pub receipt: [u8; 32],
 }
 
-/// The host retains the exact source and asks the owner for each approval.
+/// The host retains the exact source and asks the owner once per payment.
 /// Neither operation opens a transport or submits a transaction.
 pub struct EnrolledPayment<'a> {
     pub wallet: &'a InstalledEnrollment<'a>,
@@ -79,8 +78,7 @@ impl EnrolledPayment<'_> {
         use crate::SignedNovViewingKey;
         use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
         let owner = self.wallet;
-        // Resolve again after delegation. The new grant may have changed the
-        // public tree capacity, while the note and delegated key stay identical.
+        // Resolve the certified tier before constructing either signature.
         let rules = state.verified_b2_rules(self.genesis, self.certificate)?;
         let profile: (_, &dyn PaymentAuthority) = (&rules, self.certificate);
         ensure!(owner.identity_status()?.1, "missing identity delivery");
@@ -160,54 +158,14 @@ impl EnrolledPayment<'_> {
         })
     }
 
-    pub fn delegate(
-        &self,
-        state: &mut InstalledNovRecipientState,
-        approve: impl FnOnce(&AssetSpendIntentV3, &[u8; 32], u128) -> Result<()>,
-    ) -> Result<b2::NoteGrant> {
-        self.review(state, |state, runtime, prepared| {
-            delegate_reviewed_note(self.wallet.directory, state, runtime, prepared, approve)
-        })
-    }
-
-    /// A read-back must not mark the packet sent if the route is unavailable.
-    pub fn review_grant_delivery(
-        &self,
-        state: &mut InstalledNovRecipientState,
-        reviewed_sha256: [u8; 32],
-        reviewed_receipt: [u8; 32],
-    ) -> Result<ReviewedDelivery> {
-        self.review(state, |state, runtime, prepared| {
-            let keys = Keys::open(self.wallet.directory, runtime, &prepared, false)?;
-            let grant = keys.unsent_grant(state, runtime, &prepared)?;
-            let intent = prepared.intent;
-            let raw = grant
-                .encode(intent.chain_id, &intent.genesis)
-                .map_err(anyhow::Error::msg)?;
-            ensure!(
-                <[u8; 32]>::from(Sha256::digest(&raw)) == reviewed_sha256
-                    && grant
-                        .issuer_message(intent.chain_id, &intent.genesis)
-                        .map_err(anyhow::Error::msg)?
-                        == reviewed_receipt,
-                "different reviewed B2 grant"
-            );
-            Ok(ReviewedDelivery {
-                parent: state.verified_payment_parent(&prepared.public)?,
-                marker: keys.slot.with_extension("grant-delivery"),
-                binding: reviewed_sha256,
-                body: Zeroizing::new(raw),
-            })
-        })
-    }
-
     pub fn export(
         &self,
         state: &mut InstalledNovRecipientState,
         sessions: PrivatePaymentProofSessions<'_>,
         approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        Ok(self.export_and_retain(state, sessions, approve)?.0)
+        let (mut ready, _) = self.export_and_retain(state, sessions, approve)?;
+        Ok(std::mem::take(&mut *ready.body))
     }
 
     /// Export exactly once, returning only the local reference and identifiers.
@@ -218,17 +176,18 @@ impl EnrolledPayment<'_> {
         sessions: PrivatePaymentProofSessions<'_>,
         approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
     ) -> Result<RetainedPayment> {
-        let (mut raw, retained) = self.export_and_retain(state, sessions, approve)?;
-        raw.zeroize();
+        let (_, retained) = self.export_and_retain(state, sessions, approve)?;
         Ok(retained)
     }
 
-    fn export_and_retain(
+    /// Return the same independently verified, durably sealed bytes for direct
+    /// delivery. No second construction or proof verification in this process.
+    pub fn export_and_retain(
         &self,
         state: &mut InstalledNovRecipientState,
         sessions: PrivatePaymentProofSessions<'_>,
         approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
-    ) -> Result<(Vec<u8>, RetainedPayment)> {
+    ) -> Result<(ReviewedDelivery, RetainedPayment)> {
         self.review(state, |state, runtime, prepared| {
             let review = self.delivery_review(&prepared)?;
             let (slot, raw, parent) = export_to_slot(
@@ -257,7 +216,15 @@ impl EnrolledPayment<'_> {
                 payment.receipt,
             )?;
             reserve_once(&slot.with_extension("payment-review"), &seal)?;
-            Ok((raw, payment))
+            Ok((
+                ReviewedDelivery {
+                    parent,
+                    marker: slot.with_extension("payment-delivery"),
+                    binding: seal,
+                    body: Zeroizing::new(raw),
+                },
+                payment,
+            ))
         })
     }
 
@@ -268,7 +235,7 @@ impl EnrolledPayment<'_> {
             anyhow::bail!("expected one input")
         };
         let mut review = Sha256::new()
-            .chain_update(grant_review(prepared)?)
+            .chain_update(payment_review(prepared)?)
             .chain_update(b2_wallet_capacity(prepared.profile.0)?.to_be_bytes())
             .chain_update(spent.output.note_commitment)
             .chain_update(self.max_fee.to_be_bytes())
@@ -320,7 +287,6 @@ impl EnrolledPayment<'_> {
                     == seal,
                 "different approved B2 payment"
             );
-            keys.retained_grant(runtime, &prepared, false)?;
             let raw = read_protected_packet(&keys.slot.with_extension("payment"))?;
             ensure!(
                 <[u8; 32]>::from(Sha256::digest(&*raw)) == reviewed_packet_sha256,
@@ -348,14 +314,6 @@ impl EnrolledPayment<'_> {
                 read_protected_packet(&keys.slot.with_extension("statement"))?.as_slice() == signed,
                 "wrong B2 one-time reservation"
             );
-            state.read_b2_grant_path(
-                &tx.public,
-                prepared.intent,
-                &prepared.witness.payment.consumed[0].output.note_commitment,
-                &spend_key_ref_v1(&keys.public)?,
-                &keys.salt,
-                prepared.profile,
-            )?;
             let depth = b2_wallet_capacity(rules)?;
             ensure!(
                 state
@@ -380,10 +338,8 @@ const PAYMENT_RECORDS: [&str; 4] = ["statement", "payment", "payment-review", "p
 struct Keys {
     controller: PurposeKeyMaterialV3,
     public: Public,
-    salt: Zeroizing<[u8; 32]>,
     secret: Zeroizing<Vec<u8>>,
     slot: PathBuf,
-    created: bool,
 }
 
 impl Keys {
@@ -427,8 +383,11 @@ impl Keys {
             .finalize();
         let slot = dir.join(format!("b2-{id:x}.sealed"));
         check_private_path(&slot)?;
-        let created = create && !slot.try_exists()?;
-        let raw = if created {
+        let raw = if create {
+            ensure!(
+                !slot.try_exists()?,
+                "B2 note already reserved; reconcile the original"
+            );
             for ext in ["grant", "grant-delivery"]
                 .into_iter()
                 .chain(PAYMENT_RECORDS)
@@ -439,11 +398,9 @@ impl Keys {
             }
             let pair = runtime.generate_keypair()?;
             let mut bytes = Zeroizing::new(Vec::with_capacity(
-                64 + pair.public_key.len() + pair.expanded_secret_key.len(),
+                32 + pair.public_key.len() + pair.expanded_secret_key.len(),
             ));
             bytes.extend_from_slice(&id);
-            bytes.resize(64, 0);
-            OsRng.try_fill_bytes(&mut bytes[32..64])?;
             bytes.extend_from_slice(&pair.public_key);
             bytes.extend_from_slice(&pair.expanded_secret_key);
             let saved = store_windows(&slot, &bytes)?;
@@ -452,89 +409,20 @@ impl Keys {
         } else {
             read_protected_packet(&slot)?
         };
-        let end = 64 + MLDSA65_PUBLIC_KEY_BYTES;
+        let end = 32 + MLDSA65_PUBLIC_KEY_BYTES;
         ensure!(
             raw.len() == end + novovm_relay::purpose_keys::VALIDATOR_SECRET_BYTES
                 && raw[..32] == id[..],
             "wrong B2 note or authority"
         );
-        let public: Public = raw[64..end].try_into()?;
+        let public: Public = raw[32..end].try_into()?;
         ensure!(public != *pk, "controller cannot delegate to itself");
         Ok(Self {
             controller,
             public,
-            salt: Zeroizing::new(raw[32..64].try_into()?),
             secret: Zeroizing::new(raw[end..].to_vec()),
             slot,
-            created,
         })
-    }
-
-    fn retained_grant(
-        &self,
-        runtime: &MldsaRuntime,
-        prepared: &PreparedOfflinePayment<'_>,
-        same_review: bool,
-    ) -> Result<b2::NoteGrant> {
-        let record = read_protected_packet(&self.slot.with_extension("grant"))?;
-        ensure!(
-            record.len() == b2::NoteGrant::WIRE_BYTES + 32,
-            "invalid protected B2 grant"
-        );
-        let (raw, review) = record.split_at(b2::NoteGrant::WIRE_BYTES);
-        if same_review {
-            ensure!(review == grant_review(prepared)?, "B2 grant review changed");
-        }
-        let intent = prepared.intent;
-        let grant = b2::NoteGrant::decode(raw, intent.chain_id, &intent.genesis)
-            .map_err(anyhow::Error::msg)?;
-        let [note] = prepared.witness.payment.consumed else {
-            anyhow::bail!("expected one input")
-        };
-        let key = b2::grant_key(
-            intent,
-            &note.output.note_commitment,
-            &spend_key_ref_v1(&self.public)?,
-            &self.salt,
-        )
-        .map_err(anyhow::Error::msg)?;
-        ensure!(
-            grant.payer.as_slice() == intent.payer.as_slice()
-                && grant.epoch == intent.authorization_epoch
-                && grant.controller == *self.controller()?
-                && grant.key() == key,
-            "protected B2 grant belongs to another owner or note"
-        );
-        runtime.verify(
-            &grant.controller,
-            &b2::grant_value(intent, &key),
-            b2::APPROVAL_CONTEXT,
-            &grant.signature,
-        )?;
-        Ok(grant)
-    }
-
-    fn unsent_grant(
-        &self,
-        resolver: &mut InstalledNovRecipientState,
-        runtime: &MldsaRuntime,
-        prepared: &PreparedOfflinePayment<'_>,
-    ) -> Result<b2::NoteGrant> {
-        for ext in ["grant-delivery"].into_iter().chain(PAYMENT_RECORDS) {
-            let path = self.slot.with_extension(ext);
-            check_private_path(&path)?;
-            ensure!(!path.try_exists()?, "B2 grant already reserved or spent");
-        }
-        let grant = self.retained_grant(runtime, prepared, true)?;
-        resolver.require_new_b2_grant(
-            &prepared.public,
-            prepared.intent,
-            &prepared.witness.payment.consumed[0].output.note_commitment,
-            &spend_key_ref_v1(&self.public)?,
-            &self.salt,
-            prepared.profile,
-        )?;
-        Ok(grant)
     }
 
     fn controller(&self) -> Result<&Public> {
@@ -570,9 +458,8 @@ fn sign(
     Ok(bytes.as_slice().try_into()?)
 }
 
-// The grant itself authorizes a note, not an amount. Bind its local handoff
-// to the original review, excluding the randomized future payment outputs.
-fn grant_review(prepared: &PreparedOfflinePayment<'_>) -> Result<[u8; 32]> {
+// Bind the immutable approval to its parent, amount, and recipient.
+fn payment_review(prepared: &PreparedOfflinePayment<'_>) -> Result<[u8; 32]> {
     Ok(Sha256::new()
         .chain_update(prepared.public.anchor_block_hash)
         .chain_update(prepared.public.anchor_state_root)
@@ -590,7 +477,6 @@ fn payment_seal(
     packet: [u8; 32],
     receipt: [u8; 32],
 ) -> Result<[u8; 32]> {
-    let grant = read_protected_packet(&slot.with_extension("grant"))?;
     let statement = read_protected_packet(&slot.with_extension("statement"))?;
     Ok(Sha256::new()
         .chain_update(review)
@@ -598,7 +484,6 @@ fn payment_seal(
         .chain_update(parent.state_version.to_be_bytes())
         .chain_update(parent.decision_hash)
         .chain_update(parent.receipt_batch_commitment)
-        .chain_update(Sha256::digest(&*grant))
         .chain_update(Sha256::digest(&*statement))
         .chain_update(packet)
         .chain_update(receipt)
@@ -625,61 +510,7 @@ fn reserve_once(path: &Path, message: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The owner must approve the full note delegation separately from the later spend.
-/// No signing bytes or private material are accepted from the host.
-pub fn delegate_reviewed_note(
-    dir: &Path,
-    resolver: &mut InstalledNovRecipientState,
-    runtime: &MldsaRuntime,
-    prepared: PreparedOfflinePayment<'_>,
-    approve: impl FnOnce(&AssetSpendIntentV3, &[u8; 32], u128) -> Result<()>,
-) -> Result<b2::NoteGrant> {
-    let [note] = prepared.witness.payment.consumed else {
-        anyhow::bail!("expected one input")
-    };
-    resolver.verify_private_spend_profile(
-        &prepared.public,
-        prepared.profile.0,
-        prepared.profile.1,
-    )?;
-    approve(
-        prepared.intent,
-        &note.output.note_commitment,
-        note.opening.amount,
-    )?;
-    let keys = Keys::open(dir, runtime, &prepared, true)?;
-    if !keys.created {
-        // A previous process could have stopped between signing and sealing.
-        // Never sign again when its exact original is missing or unverifiable.
-        return keys.unsent_grant(resolver, runtime, &prepared);
-    }
-    let review = grant_review(&prepared)?;
-    let intent = prepared.intent;
-    let grant = sign_note_grant(
-        resolver,
-        runtime,
-        prepared,
-        keys.controller()?,
-        &keys.public,
-        &keys.salt,
-        |p, c, m| keys.authorize(runtime, p, c, m),
-    )?;
-    let mut record = Zeroizing::new(
-        grant
-            .encode(intent.chain_id, &intent.genesis)
-            .map_err(anyhow::Error::msg)?,
-    );
-    record.extend_from_slice(&review);
-    let saved = store_windows(&keys.slot.with_extension("grant"), &record)?;
-    ensure!(
-        saved.as_slice() == record.as_slice(),
-        "retained B2 grant conflict"
-    );
-    Ok(grant)
-}
-
-/// Rebuild the review on the finalized grant parent. Never provision a replacement
-/// key during spending. Reserve the exact statement before releasing a signature.
+/// Reserve one protected key and one statement for this exact payment.
 pub fn export_reviewed_payment(
     dir: &Path,
     resolver: &mut InstalledNovRecipientState,
@@ -700,12 +531,9 @@ fn export_to_slot(
     approve: impl FnOnce(&AssetSpendIntentV3, &PrivateNovPublicInputsV1) -> Result<()>,
 ) -> Result<(PathBuf, Vec<u8>, ReviewedParent)> {
     let depth = b2_wallet_capacity(prepared.profile.0)?;
-    sessions.prover.require_b2_prover_for_depth(depth)?;
     sessions.verifier.require_b2_depth(depth)?;
-    if b2::is_adaptive_depth(depth) {
-        sessions.prover.prepare_b2_prover(depth)?;
-        sessions.verifier.prepare_b2_verifier(depth)?;
-    }
+    sessions.prover.prepare_b2_prover(depth)?;
+    sessions.verifier.prepare_b2_verifier(depth)?;
     resolver.verify_private_spend_profile(
         &prepared.public,
         prepared.profile.0,
@@ -713,39 +541,35 @@ fn export_to_slot(
     )?;
     let parent = resolver.verified_payment_parent(&prepared.public)?;
     approve(prepared.intent, &prepared.public)?;
-    let keys = Keys::open(dir, runtime, &prepared, false)?;
-    // Spending requires a new certified parent. Recheck the same key and
-    // issuer here, then require its authenticated grant path before signing.
-    keys.retained_grant(runtime, &prepared, false)?;
-    // Keep the exact wire body next to the one-time reservation. A restart
-    // must recover that packet instead of producing a new randomized proof.
-    for ext in PAYMENT_RECORDS {
-        let path = keys.slot.with_extension(ext);
-        check_private_path(&path)?;
-        ensure!(
-            !path.try_exists()?,
-            "B2 payment already reserved or retained"
-        );
-    }
+    let keys = Keys::open(dir, runtime, &prepared, true)?;
     let retained = keys.slot.with_extension("payment");
     let statement = keys.slot.with_extension("statement");
-    let raw = export_with_delegation(
+    let raw = export_prepared(
         resolver,
         sessions,
         runtime,
         prepared,
         keys.controller()?,
         &keys.public,
-        |p, c, m| keys.authorize(runtime, p, c, m),
+        |p, c, m| {
+            ensure!(
+                c == b2::PAYMENT_CONTEXT && m.len() == 96,
+                "unexpected controller approval"
+            );
+            reserve_once(&statement, m)?;
+            keys.authorize(runtime, p, c, m)
+        },
         |p, c, m| {
             ensure!(
                 p == &keys.public && c == b2::SPEND_CONTEXT,
                 "unexpected B2 signing purpose"
             );
-            reserve_once(&statement, m)?;
+            ensure!(
+                read_protected_packet(&statement)?.as_slice() == m,
+                "B2 signed payment statement changed"
+            );
             sign(runtime, p, &keys.secret, c, m)
         },
-        Some(&keys.salt),
     )?;
     let saved = store_windows(&retained, &raw)?;
     ensure!(saved.as_slice() == raw, "retained B2 payment conflict");

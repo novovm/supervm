@@ -50,8 +50,8 @@ struct Contact {
 struct Delivery {
     client: PathBuf,
     client_sha256: Hash,
-    packet_sha256: Hash,
-    receipt: Hash,
+    packet_sha256: Option<Hash>,
+    receipt: Option<Hash>,
 }
 
 #[derive(Deserialize)]
@@ -90,13 +90,16 @@ pub(super) fn check_action(input: &Input) -> Result<()> {
         return Ok(());
     }
     let req = input.payment.as_ref().context("missing payment")?;
-    let deliver = matches!(action, "b2-submit-grant" | "b2-submit-payment");
-    ensure!(
-        deliver || matches!(action, "b2-grant" | "b2-payment" | "b2-review"),
-        "invalid B2 action"
-    );
+    let deliver = matches!(action, "b2-pay" | "b2-submit-payment");
+    ensure!(deliver || action == "b2-review", "invalid B2 action");
     ensure!(
         deliver == req.delivery.is_some()
+            && req.delivery.as_ref().is_none_or(|route| {
+                let resume = action == "b2-submit-payment";
+                route.client.is_absolute()
+                    && route.packet_sha256.is_some() == resume
+                    && route.receipt.is_some() == resume
+            })
             && (req.reward_sha256.is_some() ^ input.received.is_some())
             && req.manifest.is_absolute()
             && (input.activation.is_some() || (action == "b2-review" && input.received.is_none())),
@@ -124,23 +127,20 @@ impl Received {
 }
 
 // Interactive local approval. Never accept a confirmation over JSON stdin.
-fn confirm(
-    action: &str,
-    sender: &str,
-    number: &str,
-    intent: &AssetSpendIntentV3,
-    delegation: Option<(&Hash, u128)>,
-) -> Result<()> {
+fn confirm(sender: &str, number: &str, intent: &AssetSpendIntentV3) -> Result<()> {
     let mut out = std::fs::OpenOptions::new().write(true).open("CONOUT$")?;
     let mut console = BufReader::new(std::fs::File::open("CONIN$")?);
     let show = |n: u128| format!("{}.{:09}", n / 1_000_000_000, n % 1_000_000_000);
-    if let Some((note, value)) = delegation {
-        writeln!(out, "Input commitment {:02x?}", note)?;
-        writeln!(out,"Authorize the one-time spending key for the entire {} NOV input. Payment requires separate approval.",show(value))?;
-    }
-    writeln!(out,"{action} | chain {} | UCA {sender} -> {number} | {} NOV | fee {} NOV | height {} | epoch {}",
-        intent.chain_id,show(intent.amount),show(intent.max_fee),intent.not_before_height,intent.authorization_epoch)?;
-    let expected = format!("{action} {number} {}", show(intent.amount));
+    writeln!(
+        out,
+        "PAY | chain {} | UCA {sender} -> {number} | {} NOV | fee cap {} NOV | height {} | epoch {}",
+        intent.chain_id,
+        show(intent.amount),
+        show(intent.max_fee),
+        intent.not_before_height,
+        intent.authorization_epoch
+    )?;
+    let expected = format!("PAY {number} {}", show(intent.amount));
     writeln!(out, "Type {expected} to confirm, or Enter to cancel.")?;
     out.flush()?;
     let mut response = String::new();
@@ -388,31 +388,8 @@ pub(super) fn run(
 
     let sender = &identity.number;
     match input.action.as_str() {
-        "b2-grant" => {
-            let grant = plan.delegate(&mut state, |intent, note, value| {
-                ensure!(
-                    parent.height.checked_add(1) == Some(intent.not_before_height),
-                    "parent changed"
-                );
-                confirm(
-                    "DELEGATE",
-                    sender,
-                    &dest.number,
-                    intent,
-                    Some((note, value)),
-                )
-            })?;
-            let raw = grant
-                .encode(at.chain_id, &at.genesis)
-                .map_err(anyhow::Error::msg)?;
-            let digest: Hash = Sha256::digest(&raw).into();
-            let receipt = grant
-                .issuer_message(at.chain_id, &at.genesis)
-                .map_err(anyhow::Error::msg)?;
-            check_parent(&mut state)?;
-            Ok(json!({"packet_sha256":digest,"receipt":receipt,"parent":parent,"submitted":false}))
-        }
-        "b2-payment" => {
+        "b2-pay" => {
+            let route = req.delivery.as_ref().context("missing payment route")?;
             let mut prover = state.b2_proof_session()?;
             let mut verifier = state.b2_proof_session()?;
             let sessions = PrivatePaymentProofSessions {
@@ -420,33 +397,38 @@ pub(super) fn run(
                 verifier: &mut verifier,
             };
             let mut approved = None;
-            let payment = plan.export_retained(&mut state, sessions, |intent, public| {
-                ensure!(
-                    public.anchor_height == parent.height
-                        && public.anchor_block_hash == parent.block_hash
-                        && public.anchor_state_root == parent.state_root,
-                    "payment parent changed"
-                );
-                confirm("PAY", sender, &dest.number, intent, None)?;
-                approved = Some(Instant::now());
-                Ok(())
-            })?;
+            let (ready, payment) =
+                plan.export_and_retain(&mut state, sessions, |intent, public| {
+                    ensure!(
+                        public.anchor_height == parent.height
+                            && public.anchor_block_hash == parent.block_hash
+                            && public.anchor_state_root == parent.state_root,
+                        "payment parent changed"
+                    );
+                    confirm(sender, &dest.number, intent)?;
+                    approved = Some(Instant::now());
+                    Ok(())
+                })?;
             ensure!(payment.parent == parent, "retained parent changed");
+            let seal_ms = approved.context("missing approval")?.elapsed().as_millis();
+            let delivery = deliver_b2_once(&route.client, route.client_sha256, &parent, || {
+                ready.reserve(&mut state, &parent)
+            })?;
             Ok(
                 json!({"packet_sha256":payment.packet_sha256,"receipt":payment.receipt,"parent":parent,
-                "retained_payment":payment.path,"submitted":false,
-                "approval_to_seal_ms":approved.context("missing approval")?.elapsed().as_millis()}),
+                "retained_payment":payment.path,"delivery":delivery,
+                "approval_to_seal_ms":seal_ms,"elapsed_ms":started.elapsed().as_millis()}),
             )
         }
-        "b2-submit-grant" | "b2-submit-payment" => {
+        "b2-submit-payment" => {
             let route = req.delivery.as_ref().context("missing route")?;
             ensure!(route.client.is_absolute(), "invalid route");
             state.verified_b2_rules(&genesis, cert)?;
-            let approved = if input.action == "b2-submit-grant" {
-                plan.review_grant_delivery(&mut state, route.packet_sha256, route.receipt)?
-            } else {
-                plan.review_payment_delivery(&mut state, route.packet_sha256, route.receipt)?
-            };
+            let approved = plan.review_payment_delivery(
+                &mut state,
+                route.packet_sha256.context("missing packet digest")?,
+                route.receipt.context("missing receipt")?,
+            )?;
             deliver_b2_once(&route.client, route.client_sha256, &parent, || {
                 approved.reserve(&mut state, &parent)
             })

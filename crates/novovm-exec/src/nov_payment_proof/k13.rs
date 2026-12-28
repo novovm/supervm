@@ -35,22 +35,25 @@ pub struct NovK13WalletApproval<'a> {
     pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
-pub struct B2DelegationPaths<'a> {
+pub struct B2ControllerApproval<'a> {
     /// Public circuit capacity derived from the authenticated parent, never
     /// the actual branch count of a wallet path.
     pub depth: u16,
     pub recovery: Option<[u8; 32]>,
     pub length: &'a [Option<NovWalletPathBranch>],
     pub page: &'a [Option<NovWalletPathBranch>],
-    pub salt: &'a [u8; 32],
-    pub grant: &'a [Option<NovWalletPathBranch>],
+    pub controller: &'a [u8; MLDSA65_PUBLIC_KEY_BYTES],
+    pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
-impl B2DelegationPaths<'_> {
-    /// Validate all three remaining paths before the one-time key is used.
+impl B2ControllerApproval<'_> {
+    /// Validate both remaining paths before the one-time key is used.
     pub fn check_paths(&self) -> Result<()> {
-        check_b2_proving_depth(self.depth)?;
-        for path in [self.length, self.page, self.grant] {
+        ensure!(
+            b2::is_adaptive_depth(self.depth),
+            "atomic B2 requires an authenticated capacity"
+        );
+        for path in [self.length, self.page] {
             checked_branch_count(path, self.depth)?;
         }
         Ok(())
@@ -212,7 +215,7 @@ impl NovPaymentProofSession {
         self.require_b2_adaptive()?;
         self.prepare_b2_lane(
             depth,
-            b"AONP0002",
+            b"AONP0003",
             101,
             SEMANTIC,
             "novovm-nov-payment-b2-prepare-verifier",
@@ -224,7 +227,7 @@ impl NovPaymentProofSession {
         self.require_b2_adaptive()?;
         self.prepare_b2_lane(
             depth,
-            b"AONS0002",
+            b"AONS0003",
             101,
             SEMANTIC,
             "novovm-nov-payment-b2-schedule-verifier",
@@ -236,7 +239,7 @@ impl NovPaymentProofSession {
         self.require_b2_prover_for_depth(depth)?;
         self.prepare_b2_lane(
             depth,
-            b"AONP0002",
+            b"AONP0003",
             102,
             PROVE_SEMANTIC,
             "novovm-nov-payment-b2-prepare-prover",
@@ -337,7 +340,7 @@ impl NovPaymentProofSession {
         approval: &NovK13WalletApproval<'_>,
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
-        delegated: Option<&B2DelegationPaths<'_>>,
+        delegated: Option<&B2ControllerApproval<'_>>,
     ) -> Result<Vec<u8>> {
         let limit = if let Some(paths) = delegated {
             self.require_b2_prover_for_depth(paths.depth)?;
@@ -364,10 +367,13 @@ impl NovPaymentProofSession {
             },
         )?;
 
-        // Four path prefixes, up to 256 (bit, sibling) pairs each. Reserve
-        // before copying secrets so growth cannot leave an unwiped allocation.
+        // Reserve before copying secrets. The controller key and signature
+        // are witness-only, never part of the public envelope.
         let mut witness = Zeroizing::new(Vec::with_capacity(
-            1672 + private_nov_k13::RECIPIENT_BYTES + 4 * (2 + usize::from(limit) * 33),
+            1672 + private_nov_k13::RECIPIENT_BYTES
+                + 3 * (2 + usize::from(limit) * 33)
+                + MLDSA65_PUBLIC_KEY_BYTES
+                + MLDSA65_SIGNATURE_BYTES,
         ));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
@@ -391,8 +397,13 @@ impl NovPaymentProofSession {
             }
             encode_path(&mut witness, limit, paths.length)?;
             encode_path(&mut witness, limit, paths.page)?;
-            witness.extend(paths.salt);
-            encode_path(&mut witness, limit, paths.grant)?;
+            ensure!(
+                novovm_protocol::uca_spend::spend_key_ref_v1(paths.controller)?
+                    == intent.spend_key_ref,
+                "B2 authorized controller mismatch"
+            );
+            witness.extend_from_slice(paths.controller);
+            witness.extend_from_slice(paths.signature);
         } else {
             witness.extend([0; 36]);
         }
@@ -708,18 +719,18 @@ fn b2_delegation_rejects_mixed_width_and_invalid_branch_order() {
     let mut path = [None; 16];
     path[0] = branch(255);
     path[1] = branch(0);
-    let mut paths = B2DelegationPaths {
+    let mut paths = B2ControllerApproval {
         depth: 16,
         length: &path,
         page: &path,
-        grant: &path,
+        controller: &[1; MLDSA65_PUBLIC_KEY_BYTES],
         recovery: None,
-        salt: &[1; 32],
+        signature: &[2; MLDSA65_SIGNATURE_BYTES],
     };
     paths.check_paths().unwrap();
-    paths.grant = &path[..8];
+    paths.length = &path[..8];
     assert!(paths.check_paths().is_err());
-    paths.grant = &path;
+    paths.length = &path;
     paths.depth = 9;
     assert!(paths.check_paths().is_err());
     paths.depth = 16;

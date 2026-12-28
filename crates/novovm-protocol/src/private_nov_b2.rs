@@ -8,12 +8,13 @@ pub const PROOF_BYTES: usize = 28_736;
 /// K16 adds one IPA round with two compressed points.
 pub const PATH8_PROOF_BYTES: usize = PROOF_BYTES + 2 * 32;
 
-/// All four B2 paths share one public capacity. Each bit position can occur
+/// All three B2 paths share one public capacity. Each bit position can occur
 /// at most once on a path through the 256-bit Patricia tree.
 pub const ADAPTIVE_DEPTHS: [u16; 5] = [16, 32, 64, 128, 256];
 pub const ADAPTIVE_MAX_DEPTH: u16 = 256;
-pub const ADAPTIVE_FRAME: &[u8; 8] = b"AONB0002";
-pub const ADAPTIVE_FAMILY: &[u8] = b"NOV/Halo2-B2/UCA32/Patricia-distinct-bits/IPA-Pasta/v1";
+pub const ADAPTIVE_FRAME: &[u8; 8] = b"AONB0003";
+pub const ADAPTIVE_FAMILY: &[u8] =
+    b"NOV/Halo2-B2/UCA32/Patricia-distinct-bits/IPA-Pasta/ML-DSA-65/atomic/v1";
 
 /// Count distinct branch positions reachable under the certified parent.
 /// Neither a private path nor a receipt may select this tier.
@@ -27,15 +28,20 @@ pub fn is_adaptive_depth(depth: u16) -> bool {
     ADAPTIVE_DEPTHS.contains(&depth)
 }
 
+/// Each tier has a different VK, even when two tiers use the same IPA domain.
+pub fn atomic_domain_k(depth: u16) -> Option<u8> {
+    match depth {
+        16 => Some(19),
+        32 | 64 | 128 | 256 => Some(20),
+        _ => None,
+    }
+}
+
 pub fn proof_bytes_for_depth(depth: u16) -> Option<usize> {
     match depth {
         5 => Some(PROOF_BYTES),
         MAX_PATH_DEPTH => Some(PATH8_PROOF_BYTES),
-        // K17 through K21, two compressed IPA points per extra round.
-        _ => ADAPTIVE_DEPTHS
-            .iter()
-            .position(|&d| d == depth)
-            .map(|i| PATH8_PROOF_BYTES + (i + 1) * 64),
+        _ => atomic_domain_k(depth).map(|k| 60_928 + usize::from(k - 19) * 64),
     }
 }
 
@@ -61,7 +67,7 @@ fn b2_public_capacity_covers_every_branch_count_and_binds_width() {
     }
     for (d, bytes) in ADAPTIVE_DEPTHS
         .into_iter()
-        .zip([28_864, 28_928, 28_992, 29_056, 29_120])
+        .zip([60_928, 60_992, 60_992, 60_992, 60_992])
     {
         assert_eq!(proof_bytes_for_depth(d), Some(bytes));
         assert!(valid_receipt_width(bytes));
@@ -69,6 +75,8 @@ fn b2_public_capacity_covers_every_branch_count_and_binds_width() {
     }
     assert_eq!(proof_bytes_for_depth(9), None);
 }
+/// Private controller approval of the exact payment, policy and one-time key.
+pub const PAYMENT_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-payment/v1";
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const APPROVAL_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-delegation/v1";
 pub const ENVELOPE: &[u8] = b"NVXAUTH1";

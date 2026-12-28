@@ -302,34 +302,6 @@ impl NativeApplicationClient {
         })
     }
 
-    /// Match the wallet's reviewed domain before allocating a transport sequence.
-    pub fn prepare_note_grant_for(
-        &mut self,
-        chain: u64,
-        genesis: &[u8; 32],
-        grant: &novovm_protocol::private_nov_b2::NoteGrant,
-    ) -> Result<PreparedApplicationInput> {
-        ensure!(
-            chain == self.domain.chain_id && genesis == &self.domain.genesis,
-            "B2 grant does not match the client domain"
-        );
-        self.prepare_note_grant(grant)
-    }
-
-    /// Prepare only for the installed domain. Transport acknowledgement is not finality.
-    pub fn prepare_note_grant(
-        &mut self,
-        grant: &novovm_protocol::private_nov_b2::NoteGrant,
-    ) -> Result<PreparedApplicationInput> {
-        let raw = grant
-            .encode(self.domain.chain_id, &self.domain.genesis)
-            .map_err(anyhow::Error::msg)?;
-        self.prepare_input(|scope| Message::Transactions {
-            scope,
-            raw_transactions: vec![raw],
-        })
-    }
-
     /// Purpose-bound application commands over the existing authenticated input
     /// channel. Delivery acknowledges custody only, never grant publication.
     pub fn prepare_application_grants(
@@ -543,7 +515,7 @@ fn b2_payment_batch_preserves_one_anchor_and_one_delivery() -> Result<()> {
     use crate::native_pipeline::consensus::native::{check_b2_input, tests};
     use novovm_protocol::{
         private_nov::{recovery_digest, PrivateNovOutputV1, PrivateNovPublicInputsV1},
-        private_nov_b2::{Authorization, NoteGrant, PROOF_BYTES},
+        private_nov_b2::{proof_bytes_for_depth, Authorization, NoteGrant},
         uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
     };
 
@@ -571,10 +543,11 @@ fn b2_payment_batch_preserves_one_anchor_and_one_delivery() -> Result<()> {
         1,
         Instant::now(),
     )?;
+    let receipt = vec![0; proof_bytes_for_depth(256).unwrap()];
     let proof = Authorization {
         public_key: &[1; MLDSA65_PUBLIC_KEY_BYTES],
         signature: &[0; MLDSA65_SIGNATURE_BYTES],
-        receipt: &[0; PROOF_BYTES],
+        receipt: &receipt,
     }
     .encode()
     .map_err(anyhow::Error::msg)?;
@@ -612,6 +585,7 @@ fn b2_payment_batch_preserves_one_anchor_and_one_delivery() -> Result<()> {
     }
     .encode(chain, &genesis)
     .map_err(anyhow::Error::msg)?;
+    assert!(check_b2_input(std::slice::from_ref(&grant), chain, &genesis, None).is_err());
     let batch = vec![first.clone(), second.clone()];
     assert!(check_b2_input(&batch, chain, &genesis, Some((6, [4; 32], [9; 32]))).is_err());
     for invalid in [

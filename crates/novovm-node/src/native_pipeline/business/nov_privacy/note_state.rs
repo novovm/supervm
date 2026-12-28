@@ -169,7 +169,8 @@ impl<'a> PrivateNovPaymentRules<'a> {
             digest.update(b2::ADAPTIVE_FAMILY);
             // The original effect binds all fee, asset and output rules. Bind
             // every permitted geometry and its canonical receipt width once.
-            for (k, depth) in (17u8..).zip(b2::ADAPTIVE_DEPTHS) {
+            for depth in b2::ADAPTIVE_DEPTHS {
+                let k = b2::atomic_domain_k(depth).context("missing B2 domain")?;
                 digest.update([k]);
                 digest.update(depth.to_be_bytes());
                 let bytes = b2::proof_bytes_for_depth(depth).context("incomplete B2 suite")?;
@@ -180,7 +181,11 @@ impl<'a> PrivateNovPaymentRules<'a> {
         }
         self.effect_contract = digest
             .chain_update(b2::SPEND_CONTEXT)
-            .chain_update(b2::APPROVAL_CONTEXT)
+            .chain_update(if self.adaptive_b2() {
+                b2::PAYMENT_CONTEXT
+            } else {
+                b2::APPROVAL_CONTEXT
+            })
             .finalize()
             .into();
         self.delegated_b2 = true;
@@ -199,7 +204,7 @@ impl<'a> PrivateNovPaymentRules<'a> {
         self.capacity != Capacity::Fixed
     }
 
-    /// Resolved depth for all four private paths, including the delegation.
+    /// Certified capacity of each private membership path.
     pub fn b2_capacity(&self) -> Option<u16> {
         (self.delegated_b2 && self.capacity != Capacity::Unresolved)
             .then(|| self.geometry.input_path_depths[0])
@@ -650,9 +655,12 @@ struct PlannedPayment {
 }
 
 impl PrivateNovBatchStatePlan {
-    /// Only the authenticated parent selects the tier. Grant-only plans have
-    /// no payment proofs. AOEM still verifies each original payment in full.
+    /// Only the authenticated parent selects the tier. A V17 batch must carry payments.
     pub(crate) fn check_b2_receipt_widths(&self, depth: u16) -> Result<()> {
+        ensure!(
+            !self.payments.is_empty() || !b2::is_adaptive_depth(depth),
+            "standalone B2 authorization is retired"
+        );
         let expected = b2::proof_bytes_for_depth(depth).context("invalid B2 capacity")?;
         ensure!(
             self.payments
@@ -809,9 +817,10 @@ impl PrivateNovBatchStatePlan {
         );
         if self.payments.is_empty() {
             ensure!(delegated_b2, "grant requires certified B2 rules");
-            if matches!(geometry.input_path_depths, [depth] if b2::is_adaptive_depth(*depth)) {
-                verifier.require_b2_adaptive()?;
-            }
+            ensure!(
+                matches!(geometry.input_path_depths, [5] | [b2::MAX_PATH_DEPTH]),
+                "standalone B2 authorization is retired"
+            );
             let rows = input
                 .plan()
                 .raw_transactions_if_materialized()
@@ -1090,8 +1099,7 @@ mod tests {
             payments: Vec::new(),
             writes: Vec::new(),
         };
-        // A grant-only plan has no receipt widths to constrain.
-        plan.check_b2_receipt_widths(16)?;
+        assert!(plan.check_b2_receipt_widths(16).is_err());
         for depth in [16, 32] {
             let width = b2::proof_bytes_for_depth(depth).unwrap();
             assert!(b2::valid_receipt_width(width));

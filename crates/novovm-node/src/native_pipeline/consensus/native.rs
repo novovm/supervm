@@ -53,46 +53,38 @@ pub(crate) fn check_b2_input(
     let Some(first) = rows.first() else {
         anyhow::bail!("empty B2 body")
     };
-    let grants = b2::NoteGrant::tagged(first);
+    anyhow::ensure!(
+        !b2::NoteGrant::tagged(first),
+        "standalone B2 authorization is retired"
+    );
     let mut first_receipt = None;
     for row in rows {
-        if grants {
-            let grant = b2::NoteGrant::decode(row, chain, genesis).map_err(anyhow::Error::msg)?;
-            if first_receipt.is_none() {
-                first_receipt = Some(
-                    grant
-                        .issuer_message(chain, genesis)
-                        .map_err(anyhow::Error::msg)?,
-                );
-            }
-        } else {
-            let tx = PrivateNovTransactionV1::decode(
-                row,
-                crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes,
-            )?;
-            let payment = &tx.public;
-            // Before the proposer checks the real head, all rows must still
-            // agree on a single anchor. Never rebase a signed payment.
-            let anchor = (
-                payment.anchor_height,
-                payment.anchor_block_hash,
-                payment.anchor_state_root,
-            );
-            anyhow::ensure!(
-                payment.chain_id == chain
-                    && &payment.genesis == genesis
-                    && *parent.get_or_insert(anchor) == anchor,
-                "B2 domain or parent mismatch"
-            );
-            if first_receipt.is_none() {
-                first_receipt = Some(payment.digest()?);
-            }
-            let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                b2::valid_receipt_width(auth.receipt.len()),
-                "invalid B2 proof size"
-            );
+        let tx = PrivateNovTransactionV1::decode(
+            row,
+            crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes,
+        )?;
+        let payment = &tx.public;
+        // Before the proposer checks the real head, all rows must still
+        // agree on a single anchor. Never rebase a signed payment.
+        let anchor = (
+            payment.anchor_height,
+            payment.anchor_block_hash,
+            payment.anchor_state_root,
+        );
+        anyhow::ensure!(
+            payment.chain_id == chain
+                && &payment.genesis == genesis
+                && *parent.get_or_insert(anchor) == anchor,
+            "B2 domain or parent mismatch"
+        );
+        if first_receipt.is_none() {
+            first_receipt = Some(payment.digest()?);
         }
+        let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            b2::valid_receipt_width(auth.receipt.len()),
+            "invalid B2 proof size"
+        );
     }
     first_receipt.ok_or_else(|| anyhow::anyhow!("missing B2 receipt digest"))
 }
