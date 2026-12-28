@@ -409,6 +409,7 @@ impl NativeLocatorSeedV1 {
 #[derive(Clone)]
 pub(crate) struct ListenerObservers {
     local: SocketAddr,
+    pub(crate) pinned: Vec<(String, Vec<u8>, SocketAddr)>,
     probe_versions: Arc<Mutex<std::collections::BTreeMap<Vec<u8>, u64>>>,
     pub(crate) authority: Option<Arc<UcaLocatorAuthorityV2>>,
     entries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, ObserverLease>>>,
@@ -428,6 +429,7 @@ impl ListenerObservers {
         Self {
             local,
             authority: None,
+            pinned: Vec::new(),
             probe_versions: Default::default(),
             entries: Default::default(),
         }
@@ -473,9 +475,27 @@ impl ListenerObservers {
     // Called only after an authenticated seed has returned its own verified
     // carrier-only locator. The hint cannot be used for traffic or referrals.
     async fn probe_seed(&self, seed: &NativeLocatorSeedV1, expires: u64) -> Result<()> {
-        let (Some((number, address)), Some(check)) = (&seed.observer_probe, &self.authority) else {
+        let Some((number, address)) = &seed.observer_probe else {
             return Ok(());
         };
+        self.probe_device(number, &seed.transport_key, address, expires)
+            .await
+    }
+
+    async fn probe_device(
+        &self,
+        number: &str,
+        key: &[u8],
+        address: &SocketAddr,
+        expires: u64,
+    ) -> Result<()> {
+        let Some(check) = &self.authority else {
+            return Ok(());
+        };
+        ensure!(
+            key.len() == MLDSA65_PUBLIC_KEY_BYTES && key.iter().any(|b| *b != 0),
+            "invalid probe key"
+        );
         ensure!(
             address.is_ipv4() == self.local.is_ipv4()
                 && address.ip() != self.local.ip()
@@ -484,7 +504,7 @@ impl ListenerObservers {
         );
         let id =
             ProofPositionV2::identity(novovm_protocol::uca_number::parse_identity_number(number)?);
-        check(id, seed.transport_key.clone()).await?;
+        check(id, key.to_vec()).await?;
         let now = now_ms()?;
         let lifetime = expires.saturating_sub(now).min(30_000);
         ensure!(lifetime > 0, "expired bootstrap hint");
@@ -492,13 +512,13 @@ impl ListenerObservers {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("observer lock"))?;
-        if entries.get(&seed.transport_key).is_some_and(|entry| {
+        if entries.get(key).is_some_and(|entry| {
             !entry.probe_only && entry.expires > now && entry.deadline > Instant::now()
         }) {
             return Ok(());
         }
         entries.insert(
-            seed.transport_key.clone(),
+            key.to_vec(),
             ObserverLease {
                 probe_only: true,
                 position: Some(id),
@@ -572,6 +592,28 @@ impl ListenerObservers {
                 }
             }
         }
+
+        // Independent pins can bootstrap an observation without a live directory
+        // lease. Only use them for signed challenges on the listener socket.
+        for (number, key, addr) in &self.pinned {
+            let Ok(now) = now_ms() else { return };
+            let fresh = self.entries.lock().is_ok_and(|entries| {
+                entries.get(key).is_some_and(|e| {
+                    e.expires > now + 10_000
+                        && e.deadline > Instant::now() + Duration::from_secs(10)
+                })
+            });
+            if !fresh {
+                let ok = self
+                    .probe_device(number, key, addr, now.saturating_add(30_000))
+                    .await
+                    .is_ok();
+                crate::native_application::timing::record(
+                    "observer",
+                    format_args!("pinned_grant={ok} sources={}", self.sources(true).len()),
+                );
+            }
+        }
     }
 
     fn insert(
@@ -635,9 +677,9 @@ impl ListenerObservers {
         // A carrier refresh must not erase a newer, independently signed
         // probe before its replacement has passed verification.
         if address.is_none()
-            && entries
-                .get(&key)
-                .is_some_and(|e| e.probe_only && e.sequence > 0)
+            && entries.get(&key).is_some_and(|e| {
+                e.probe_only && (e.sequence > 0 || self.pinned.iter().any(|(_, k, _)| k == &key))
+            })
         {
             return Ok("no-native");
         }
@@ -2428,6 +2470,31 @@ mod tests {
         let first = seed(31, "101230", "8.8.8.8:31055".parse()?);
         let second = seed(32, "101230", "1.1.1.1:31055".parse()?);
         let expires = now_ms()? + 10_000;
+        pool.pinned = vec![
+            (
+                "101230".into(),
+                first.transport_key.clone(),
+                first.observer_probe.as_ref().unwrap().1,
+            ),
+            (
+                "101231".into(),
+                second.transport_key.clone(),
+                second.observer_probe.as_ref().unwrap().1,
+            ),
+        ];
+        pool.refresh_grants().await;
+        assert!(pool.sources(true).is_empty());
+        pool.authority = Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        pool.refresh_grants().await;
+        assert_eq!(pool.sources(true).len(), 2);
+        assert!(pool.peers().is_empty());
+        pool.authority = Some(Arc::new(|_, _| {
+            Box::pin(async { anyhow::bail!("revoked") })
+        }));
+        pool.refresh_grants().await;
+        assert!(pool.sources(true).is_empty());
+        pool.pinned.clear();
+        pool.authority = None;
         pool.probe_seed(&first, expires).await?;
         assert!(pool.sources(true).is_empty());
         pool.authority = Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));

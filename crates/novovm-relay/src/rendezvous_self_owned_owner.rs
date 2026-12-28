@@ -1467,6 +1467,12 @@ impl Owner {
             if let Some((pins, authority)) = observer_authority {
                 if pins == approved.pins() {
                     listener = listener.with_observation_authority_v2(authority);
+                    let path = config.root.join("asas-observation-probes.json");
+                    if path.try_exists()? {
+                        listener = listener.with_pinned_observation_probes(serde_json::from_slice(
+                            &read_bounded(&path, 32 * 1024)?,
+                        )?)?;
+                    }
                 }
             }
             Some(listener)

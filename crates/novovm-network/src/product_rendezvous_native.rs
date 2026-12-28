@@ -810,6 +810,36 @@ impl NativeMailboxListenerV7 {
         self
     }
 
+    /// Owner-approved hints for independent observation only. Do not expose
+    /// these as service addresses or replace a signed locator.
+    pub fn with_pinned_observation_probes(
+        mut self,
+        pins: [(String, Vec<u8>, std::net::SocketAddr); 2],
+    ) -> Result<Self> {
+        let pool = self
+            .observers
+            .as_mut()
+            .context("missing observation pool")?;
+        ensure!(
+            pool.authority.is_some()
+                && pins[0].0 != pins[1].0
+                && pins[0].1 != pins[1].1
+                && pins[0].2.ip() != pins[1].2.ip(),
+            "independent authorized probes required"
+        );
+        for (number, key, addr) in &pins {
+            novovm_protocol::uca_number::parse_identity_number(number)?;
+            ensure!(
+                key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES
+                    && key.iter().any(|b| *b != 0)
+                    && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr),
+                "invalid pinned observation hint"
+            );
+        }
+        pool.pinned = pins.into();
+        Ok(self)
+    }
+
     /// Give the existing application listener a certified logical address. The
     /// directory checks this very device's current grant before indexing it.
     pub fn with_uca_application_discovery(
