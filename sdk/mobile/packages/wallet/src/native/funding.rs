@@ -466,10 +466,18 @@ pub fn recover_existing_archive_slot(
     recover_archive_output(resolver, local, &at, &packet, output)
 }
 
+/// Select exactly one source. An unavailable archive never selects another file.
+#[derive(Clone, Copy)]
+pub enum IncomeSource<'a> {
+    Archive(&'a std::path::Path),
+    #[cfg(all(windows, feature = "windows-b2"))]
+    RetainedPayment(&'a std::path::Path),
+}
+
 /// Exact source selected by the receiver. The hash covers the signed NVNPAY01
 /// bytes, not the public input digest, transport acknowledgement or note ID.
 pub struct ReviewedIncome<'a> {
-    pub archive: &'a std::path::Path,
+    pub source: IncomeSource<'a>,
     pub parent: &'a ReviewedParent,
     pub signed_packet_sha256: [u8; 32],
     pub transaction: usize,
@@ -493,14 +501,41 @@ impl ReviewedIncome<'_> {
             "invalid B2 income selection"
         );
         let at = checked_existing_view(resolver, verifier, local)?;
-        let (_, packet) = resolver.read_reviewed_private_payment_packet(
-            self.archive,
-            self.parent,
-            self.signed_packet_sha256,
-            self.transaction,
-            profile,
-            PacketBudget::default(),
-        )?;
+        let budget = PacketBudget::default();
+        let packet = match self.source {
+            IncomeSource::Archive(path) => {
+                let (_, packet) = resolver.read_reviewed_private_payment_packet(
+                    path,
+                    self.parent,
+                    self.signed_packet_sha256,
+                    self.transaction,
+                    profile,
+                    budget,
+                )?;
+                Zeroizing::new(packet)
+            }
+            #[cfg(all(windows, feature = "windows-b2"))]
+            IncomeSource::RetainedPayment(path) => {
+                ensure!(
+                    path.extension().is_some_and(|ext| ext == "payment"),
+                    "expected a protected B2 payment file"
+                );
+                let packet = crate::enrollment_reward::read_protected_packet(path)?;
+                ensure!(
+                    PrivateNovTransactionV1::has_wire_tag(&packet),
+                    "invalid protected B2 payment"
+                );
+                resolver.verify_retained_private_payment(
+                    &packet,
+                    self.parent,
+                    self.signed_packet_sha256,
+                    self.transaction,
+                    profile,
+                    budget,
+                )?;
+                packet
+            }
+        };
         let holding = recover_archive_output(resolver, local, &at, &packet, self.output)?;
         ensure!(
             holding.note.opening().amount == self.expected_atoms,

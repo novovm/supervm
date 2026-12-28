@@ -6,7 +6,10 @@ use super::{
     InstalledNovRecipientState, NovPaymentProofSession, PacketBudget, ParentPoint,
     PaymentAuthority, PrivateNovPaymentRules, StorageDomain,
 };
-use crate::native_pipeline::business::nov_privacy::note_state::verify_persisted_payment;
+use crate::native_pipeline::{
+    business::nov_privacy::note_state::{verify_persisted_payment, PrivateNovBatchStatePlan},
+    persistence::PreparedCandidate,
+};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
@@ -234,14 +237,11 @@ impl InstalledNovRecipientState {
         selected.context("archive header unavailable")
     }
 
-    fn replay_archive(
+    fn payment_header(
         &mut self,
-        archive_path: &Path,
-        (height, index): (u64, Option<usize>),
+        height: u64,
         (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
-        packet_budget: PacketBudget,
-        review: Option<(&ParentPoint, &[[u8; 32]])>,
-    ) -> Result<(ParentPoint, Vec<u8>)> {
+    ) -> Result<(ParentPoint, super::finalized_header::VerifiedHeader)> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         check_height(
@@ -257,9 +257,77 @@ impl InstalledNovRecipientState {
         let (previous, header) = self.archive_header(height)?;
         ensure!(
             is_payment_profile(header.execution_context())
-                && header.execution_context().effect_contract == rules.effect_contract(),
+                && super::committed_business_rules(header.execution_context())
+                    == super::private_payment_business_rules(rules, self.protocol_commitment),
             "certified block uses a different payment profile"
         );
+        Ok((previous, header))
+    }
+
+    /// A retained signed payment can supply the complete body of a one-row
+    /// block. Rebuild that candidate from the certified parent, without a
+    /// voting store, an archive service, or a new transaction submission.
+    pub fn verify_retained_private_payment(
+        &mut self,
+        raw: &[u8],
+        reviewed: &ParentPoint,
+        expected_hash: [u8; 32],
+        index: usize,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        budget: PacketBudget,
+    ) -> Result<ParentPoint> {
+        use novovm_protocol::private_nov::PrivateNovTransactionV1;
+        let (rules, _) = profile;
+        ensure!(
+            index == 0 && rules.requires_b2_grant() && raw.len() <= budget.max_transaction_bytes,
+            "expected a single retained B2 payment"
+        );
+        let height = reviewed
+            .height
+            .checked_add(1)
+            .context("payment height exhausted")?;
+        let (parent, header) = self.payment_header(height, profile)?;
+        // Require whole-block coverage, even though the receiver selects row 0.
+        let _ = selection(None, header.transaction_count(), Some(&[expected_hash]))?;
+        check_review(
+            &parent,
+            self.runtime.sha256_v1(raw)?,
+            reviewed,
+            expected_hash,
+        )?;
+        let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
+        let canonical = payment.encode(budget.max_transaction_bytes)?;
+        ensure!(canonical == raw, "noncanonical retained payment");
+        let context = *header.execution_context();
+        let (payments, plan) =
+            PrivateNovBatchStatePlan::new(context, vec![canonical], budget.plan())?;
+        header.bind_execution_plan(&plan)?;
+        let input = plan.capture(&self.nodes, payment_capture_budget(budget))?;
+        let executed = payments.verify_and_stage_bound(
+            input,
+            &mut NovPaymentProofSession::new(&self.runtime)?,
+            &rules.bind_execution(context)?,
+            &self.runtime,
+        )?;
+        let candidate = PreparedCandidate::from_private_payment_executed(&executed, budget)?;
+        header.check_replayed_candidate(&candidate)?;
+        let at = header.point();
+        verify_persisted_payment(&self.nodes, at.state_root, &payment)?;
+        if self.tip.state_root != at.state_root {
+            verify_persisted_payment(&self.nodes, self.tip.state_root, &payment)?;
+        }
+        Ok(at)
+    }
+
+    fn replay_archive(
+        &mut self,
+        archive_path: &Path,
+        (height, index): (u64, Option<usize>),
+        (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        packet_budget: PacketBudget,
+        review: Option<(&ParentPoint, &[[u8; 32]])>,
+    ) -> Result<(ParentPoint, Vec<u8>)> {
+        let (previous, header) = self.payment_header(height, (rules, activation))?;
         let indices = selection(
             index,
             header.transaction_count(),
@@ -320,14 +388,18 @@ impl InstalledNovRecipientState {
             &mut NovPaymentProofSession::new(&self.runtime)?,
             rules,
             packet_budget,
-            CaptureBudget {
-                keys: packet_budget.max_access_keys,
-                nodes: packet_budget.max_nodes,
-                bytes: packet_budget.max_bytes,
-            },
+            payment_capture_budget(packet_budget),
         )?;
         candidate.verify_persisted_writes(&store, packet_budget)?;
         Ok((header.point(), selected))
+    }
+}
+
+fn payment_capture_budget(packet: PacketBudget) -> CaptureBudget {
+    CaptureBudget {
+        keys: packet.max_access_keys,
+        nodes: packet.max_nodes,
+        bytes: packet.max_bytes,
     }
 }
 
@@ -338,6 +410,8 @@ mod tests {
     #[test]
     fn payment_archive_batch_requires_exact_coverage() {
         let hashes = [[1; 32], [2; 32]];
+        assert_eq!(super::selection(None, 1, Some(&hashes[..1])).unwrap(), 0..1);
+        assert!(super::selection(None, 2, Some(&hashes[..1])).is_err());
         assert_eq!(super::selection(None, 2, Some(&hashes)).unwrap(), 0..2);
         assert!(super::selection(None, 3, Some(&hashes)).is_err());
         assert!(super::selection(None, 1, Some(&hashes)).is_err());

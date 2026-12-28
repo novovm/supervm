@@ -90,7 +90,8 @@ struct Input {
 #[serde(deny_unknown_fields)]
 struct Received {
     manifest: std::path::PathBuf,
-    archive: std::path::PathBuf,
+    archive: Option<std::path::PathBuf>,
+    retained_payment: Option<std::path::PathBuf>,
     parent: novovm_wallet::native::ReviewedParent,
     signed_packet_sha256: [u8; 32],
     transaction: usize,
@@ -367,13 +368,17 @@ fn run() -> anyhow::Result<serde_json::Value> {
                         consensus::business_activation::GenesisB2,
                         service::config::uca_genesis::UcaGenesisManifestV2,
                     };
-                    use novovm_wallet::native::funding::ReviewedIncome;
+                    use novovm_wallet::native::funding::{IncomeSource, ReviewedIncome};
                     let src = input.received.as_ref().context("missing payment source")?;
                     let certificate = activation.as_ref().context("missing payment certificate")?;
-                    ensure!(
-                        src.manifest.is_absolute() && src.archive.is_absolute(),
-                        "invalid payment path"
-                    );
+                    ensure!(src.manifest.is_absolute(), "invalid payment manifest path");
+                    let source = match (src.archive.as_deref(), src.retained_payment.as_deref()) {
+                        (Some(path), None) if path.is_absolute() => IncomeSource::Archive(path),
+                        (None, Some(path)) if path.is_absolute() => {
+                            IncomeSource::RetainedPayment(path)
+                        }
+                        _ => anyhow::bail!("expected exactly one absolute payment source"),
+                    };
                     let genesis =
                         GenesisB2::from_manifest(&UcaGenesisManifestV2::read_file(&src.manifest)?)?;
                     let rules = state.verified_path8_rules(&genesis, certificate)?;
@@ -384,7 +389,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                         local.credential.claim,
                     )?;
                     ReviewedIncome {
-                        archive: &src.archive,
+                        source,
                         parent: &src.parent,
                         signed_packet_sha256: src.signed_packet_sha256,
                         transaction: src.transaction,

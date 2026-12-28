@@ -325,7 +325,12 @@ pub fn export_reviewed_payment(
     )?;
     approve(prepared.intent, &prepared.public)?;
     let keys = Keys::open(dir, runtime, &prepared, false)?;
-    export_with_delegation(
+    // Keep the exact wire body next to the one-time reservation. A restart
+    // must recover that packet instead of producing a new randomized proof.
+    let retained = keys.slot.with_extension("payment");
+    check_private_path(&retained)?;
+    ensure!(!retained.try_exists()?, "B2 payment already retained");
+    let raw = export_with_delegation(
         resolver,
         sessions,
         runtime,
@@ -347,5 +352,8 @@ pub fn export_reviewed_payment(
             sign(runtime, p, &keys.secret, c, m)
         },
         Some(&keys.salt),
-    )
+    )?;
+    let saved = store_windows(&retained, &raw)?;
+    ensure!(saved.as_slice() == raw, "retained B2 payment conflict");
+    Ok(raw)
 }
