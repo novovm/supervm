@@ -783,6 +783,7 @@ async fn run(
     };
     tokio::pin!(native);
     let mut listener = scope.inbound_listener()?;
+    let trace = std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").is_some();
     let mut rotate_at = now + STORE_ROTATE - REFRESH;
     let mut rotate_by = now + STORE_ROTATE;
     let mut next = now;
@@ -899,7 +900,12 @@ async fn run(
                 sessions.push(Box::pin(async move {
                     // Keep setup in this session across timer/address wakes. A
                     // store rotation may have occurred while TLS was pending.
-                    let Ok(stream) = setup.await else { return };
+                    let Ok(stream) = setup.await else {
+                        if trace {
+                            eprintln!("directory inbound setup failed");
+                        }
+                        return;
+                    };
                     let mut stream: CarrierStreamV1<'_> = stream.into();
                     if matches!(
                         tokio::time::timeout(Duration::from_secs(3), stream.read_frame()).await,
@@ -907,6 +913,8 @@ async fn run(
                     ) {
                         let store = current_store.borrow().clone();
                         let _ = serve_with_uca(stream, identity, pins, store, authority.as_deref()).await;
+                    } else if trace {
+                        eprintln!("directory inbound entry unavailable");
                     }
                 }));
             }

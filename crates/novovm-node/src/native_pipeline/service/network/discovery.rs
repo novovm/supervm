@@ -1776,13 +1776,19 @@ async fn serve_directory_stream(
     authority: Option<&UcaLocatorAuthorityV2>,
     policy: ServicePeerPolicyV1<'_>,
 ) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let trace = std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").is_some();
+    let started = Instant::now();
+    let mut stage = "entry";
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
         let (mut channel, _) = authenticate_structured_service_client_observed(
             &mut stream,
             &identity,
             policy,
             &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            &mut |step, _| {
+                stage = step.as_str();
+                Ok(())
+            },
         )
         .await?;
         let instance = store
@@ -1790,6 +1796,7 @@ async fn serve_directory_stream(
             .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?
             .instance();
         select(&mut stream, &mut channel, pins, Some(instance)).await?;
+        stage = "domain_selected";
         serve_authenticated_node_locators_with_uca_v2(
             &mut stream,
             channel,
@@ -1799,9 +1806,22 @@ async fn serve_directory_stream(
             authority,
         )
         .await?;
+        stage = "served";
         Ok(())
     })
-    .await?
+    .await;
+    if trace {
+        let outcome = match &result {
+            Ok(Ok(())) => "complete",
+            Ok(Err(_)) => "failed",
+            Err(_) => "deadline",
+        };
+        eprintln!(
+            "directory inbound {outcome} last={stage} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+    result?
 }
 pub(super) fn resident_locator_authority(
     queries: query_carrier::Ingress,

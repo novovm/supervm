@@ -25,7 +25,7 @@ members = [
 ]
 # Retain post-isolation components as an independently tested implementation
 # source, not a second default product or an unreviewed legacy dependency.
-exclude = ["legacy/supervm-20261002", "runtime", "proofs/native-auth", "vendor/iroh", "vendor/simple-dns", "vendor/netdev", "vendor/netwatch"]
+exclude = ["legacy/supervm-20261002", "runtime", "proofs/native-auth", "vendor/iroh", "vendor/simple-dns", "vendor/netdev", "vendor/netwatch", "vendor/n0-watcher"]
 resolver = "2"
 
 # Keep the post-isolation release arithmetic checks when restoring assembly.
@@ -49,6 +49,8 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
+# Retire address change registrations with their listeners.
+n0-watcher = { path = "vendor/n0-watcher" }
 # Keep WMI route observation without unused chrono date conversions.
 netwatch = { path = "vendor/netwatch" }
 # Passive Windows gateway metadata; see vendor/netdev/NOVOVM_PATCH.md.
