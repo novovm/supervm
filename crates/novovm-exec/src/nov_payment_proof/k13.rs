@@ -207,6 +207,72 @@ impl NovPaymentProofSession {
         Ok(())
     }
 
+    /// Prepare the verifier in this session. No statement is verified here.
+    pub fn prepare_b2_verifier(&mut self, depth: u16) -> Result<()> {
+        self.require_b2_adaptive()?;
+        self.prepare_b2_lane(
+            depth,
+            b"AONP0002",
+            101,
+            SEMANTIC,
+            "novovm-nov-payment-b2-prepare-verifier",
+        )
+    }
+
+    /// Node prefetch only. Acknowledges scheduling, not readiness or proof validity.
+    pub fn schedule_b2_verifier(&mut self, depth: u16) -> Result<()> {
+        self.require_b2_adaptive()?;
+        self.prepare_b2_lane(
+            depth,
+            b"AONS0002",
+            101,
+            SEMANTIC,
+            "novovm-nov-payment-b2-schedule-verifier",
+        )
+    }
+
+    /// Prepare the wallet proving key before reserving the one-time signer.
+    pub fn prepare_b2_prover(&mut self, depth: u16) -> Result<()> {
+        self.require_b2_prover_for_depth(depth)?;
+        self.prepare_b2_lane(
+            depth,
+            b"AONP0002",
+            102,
+            PROVE_SEMANTIC,
+            "novovm-nov-payment-b2-prepare-prover",
+        )
+    }
+
+    fn prepare_b2_lane(
+        &mut self,
+        depth: u16,
+        magic: &[u8; 8],
+        opcode: u8,
+        semantic: &[u8],
+        result_id: &str,
+    ) -> Result<()> {
+        ensure!(
+            b2::is_adaptive_depth(depth),
+            "invalid B2 preparation capacity"
+        );
+        ensure!(self.b2_prepare, "AOEM B2 preparation unavailable");
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("NOV B2 sequence exhausted")?;
+        let capacity = depth.to_be_bytes();
+        let mut frame = [0u8; 18];
+        frame[..8].copy_from_slice(magic);
+        frame[8..16].copy_from_slice(&self.sequence.to_le_bytes());
+        frame[16..].copy_from_slice(&capacity);
+        let reply = self.dispatch_payment(opcode, semantic, result_id, &frame, capacity.len())?;
+        ensure!(
+            reply.as_slice() == capacity,
+            "AOEM B2 preparation capacity mismatch"
+        );
+        Ok(())
+    }
+
     pub fn check_b2_wallet_shape(
         intent: &AssetSpendIntentV3,
         one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],

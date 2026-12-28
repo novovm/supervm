@@ -490,6 +490,19 @@ impl InstalledNovRecipientState {
         read_private_nov_input_paths(&self.nodes, public, consumed)
     }
 
+    /// Read-only readiness check. It cannot authorize a spend or substitute
+    /// for validating the activation certificate at this same parent.
+    pub fn b2_parent_capacity(&mut self) -> Result<(ParentPoint, u16)> {
+        self.refresh()?;
+        state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
+        let depth = self.branch_index.capacity(
+            &self.nodes,
+            self.tip.state_root,
+            PacketBudget::default().max_bytes,
+        )?;
+        Ok((self.tip, depth))
+    }
+
     /// Open an independent session on the exact runtime already authenticated
     /// by this installed profile. The caller must still check prover capability
     /// and bind the certified parent before creating a proof.

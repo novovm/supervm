@@ -45,6 +45,7 @@ pub struct NovPaymentProofSession {
     k13_prover: bool,
     b2_path8: bool,
     b2_adaptive: bool,
+    b2_prepare: bool,
     b2_prover: bool,
     k13_runtime: std::sync::Arc<crate::AoemDyn>,
     k13_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
@@ -170,6 +171,8 @@ impl NovPaymentProofSession {
             k13_prover,
             b2_path8: supports_path8(&capabilities),
             b2_adaptive: supports_adaptive(&capabilities),
+            b2_prepare: capabilities["compute_zk_nov_payment_b2_prepare_v1"].as_bool()
+                == Some(true),
             b2_prover: capabilities["compute_zk_nov_payment_prove_v1"].as_bool() == Some(true)
                 && capabilities["compute_zk_nov_payment_prove_v1_opcode"].as_u64() == Some(102)
                 && capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()

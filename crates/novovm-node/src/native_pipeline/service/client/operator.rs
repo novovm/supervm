@@ -713,6 +713,63 @@ fn auto_select_read_source(config: &ClientConfig, operation: &Operation) -> bool
         })
 }
 
+/// Deliver one retained B2 payment or delegation over the same pinned connection
+/// used to check the proposer. The caller verifies the certified parent and
+/// active business rules independently, and reserves delivery inside `prepare`.
+/// Once reserved, an error must be reconciled against the original, never retried.
+#[cfg(feature = "iroh-transport")]
+pub fn deliver_b2_once(
+    config_path: &Path,
+    config_sha256: [u8; 32],
+    parent: &crate::native_pipeline::consensus::statement::ParentPoint,
+    prepare: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Value> {
+    use crate::native_pipeline::consensus::native::check_b2_input;
+    use sha2::{Digest, Sha256};
+
+    let config_path = config_path.canonicalize()?;
+    let bytes = read_bounded(&config_path, MAX_CLIENT_CONFIG_BYTES)?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    ensure!(digest == config_sha256, "B2 client configuration changed");
+    let config: ClientConfig = serde_json::from_slice(&bytes)?;
+    let (identity, domain) = config.identity(config_path.parent().context("config directory")?)?;
+    let local_key = identity.public_key().to_vec();
+    let mut client = config.connect(identity, domain)?;
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(config.timeout_ms);
+    let Answer::Status(status) = authority::query(&mut client, Query::Status, deadline)? else {
+        anyhow::bail!("B2 proposer status unavailable")
+    };
+    let session = client
+        .link
+        .session_id(0)
+        .context("B2 session unavailable")?;
+    ensure!(
+        config.matches_b2_proposer(&local_key, parent, &status)?,
+        "B2 route does not match the certified parent and current proposer"
+    );
+    ensure!(Instant::now() < deadline, "B2 route check expired");
+    let raw = prepare()?;
+    let receipt = check_b2_input(
+        std::slice::from_ref(&raw),
+        config.chain_id,
+        &config.genesis,
+        Some((parent.height, parent.block_hash, parent.state_root)),
+    )?;
+    // Preserve the exact bytes checked above, including the controller signature.
+    let prepared = client.prepare_input(|scope| super::Message::Transactions {
+        scope,
+        raw_transactions: vec![raw],
+    })?;
+    let result = deliver_prepared(&mut client, &prepared, 1, deadline, Some(session))?;
+    Ok(json!({
+        "scope":"native_sdk_operator_v1", "chain_id":config.chain_id,
+        "genesis":config.genesis, "protocol":config.protocol, "node":config.node,
+        "parent_height":parent.height, "round":status.round, "receipt_key":receipt,
+        "elapsed_ms":started.elapsed().as_millis(), "result":result
+    }))
+}
+
 fn run_connected(
     config: &ClientConfig,
     identity: TransportIdentity,
@@ -772,32 +829,7 @@ fn run_connected(
                 SignedInput::Application(raw) => (client.prepare_application_grants(vec![raw])?, 1),
                 SignedInput::Registration(raw) => (client.prepare_uca_registration(raw)?, 1),
             };
-            let mut sent = false;
-            loop {
-                let now = Instant::now();
-                ensure!(
-                    now < deadline,
-                    "native delivery deadline; business outcome UNKNOWN; retain signed input"
-                );
-                let report = client.poll(wall_ms()?, now, 64)?;
-                if let Some(done) = report
-                    .completed
-                    .iter()
-                    .find(|d| d.body.id() == prepared.id())
-                {
-                    ensure!(
-                        done.state == ObjectSendState::Delivered,
-                        "native delivery {:?}; business outcome UNKNOWN; retain signed input",
-                        done.state
-                    );
-                    break json!({"kind":"transport_delivery_only", "object_id":prepared.id(),
-                        "rows":rows, "finalized":false, "retain_signed_input":true});
-                }
-                if !sent {
-                    sent = client.try_send(&prepared, now)?;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            deliver_prepared(&mut client, &prepared, rows, deadline, None)?
         }
     };
     Ok(
@@ -805,6 +837,47 @@ fn run_connected(
         "genesis":config.genesis, "protocol":config.protocol, "node":config.node,
         "elapsed_ms":started.elapsed().as_millis(), "result":result}),
     )
+}
+
+fn deliver_prepared(
+    client: &mut NativeApplicationClient,
+    prepared: &super::PreparedApplicationInput,
+    rows: usize,
+    deadline: Instant,
+    session: Option<[u8; 16]>,
+) -> Result<Value> {
+    let mut sent = false;
+    loop {
+        let now = Instant::now();
+        ensure!(
+            now < deadline,
+            "native delivery deadline; business outcome UNKNOWN; retain signed input"
+        );
+        let report = client.poll(wall_ms()?, now, 64)?;
+        ensure!(
+            session.is_none() || client.link.session_id(0) == session,
+            "B2 session changed; business outcome UNKNOWN; retain signed input"
+        );
+        if let Some(done) = report
+            .completed
+            .iter()
+            .find(|d| d.body.id() == prepared.id())
+        {
+            ensure!(
+                done.state == ObjectSendState::Delivered,
+                "native delivery {:?}; business outcome UNKNOWN; retain signed input",
+                done.state
+            );
+            return Ok(
+                json!({"kind":"transport_delivery_only", "object_id":prepared.id(),
+                "rows":rows, "finalized":false, "retain_signed_input":true}),
+            );
+        }
+        if !sent {
+            sent = client.try_send(prepared, now)?;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(test)]

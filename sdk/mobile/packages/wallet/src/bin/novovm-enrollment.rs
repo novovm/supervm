@@ -3,6 +3,10 @@
 #[path = "novovm-enrollment/node.rs"]
 mod node;
 
+#[cfg(all(windows, feature = "windows-b2"))]
+#[path = "novovm-enrollment/b2.rs"]
+mod b2;
+
 #[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
     std::process::exit(1)
@@ -80,6 +84,8 @@ struct Input {
     activation: Option<String>,
     #[cfg(all(windows, feature = "windows-b2"))]
     received: Option<Received>,
+    #[cfg(all(windows, feature = "windows-b2"))]
+    payment: Option<b2::Request>,
     node_enrollment: Option<node::NodeEnrollment>,
 }
 
@@ -114,11 +120,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
     ensure!(bytes.len() <= 131072, "oversized input");
     let input: Input = serde_json::from_slice(&bytes)?;
     #[cfg(all(windows, feature = "windows-b2"))]
-    ensure!(
-        input.received.is_some() == (input.action == "received-inventory")
-            && (input.received.is_none() || input.node_enrollment.is_none()),
-        "invalid payment inventory request"
-    );
+    b2::check_action(&input)?;
     #[cfg(target_os = "linux")]
     ensure!(
         novovm_protocol::nov_network::ISOLATED_V4 && input.node_enrollment.is_some(),
@@ -271,6 +273,14 @@ fn run() -> anyhow::Result<serde_json::Value> {
         reviewed_request: &raw,
         view: &view,
     };
+    #[cfg(all(windows, feature = "windows-b2"))]
+    if input.action.starts_with("b2-") {
+        ensure!(
+            identity_retained && sent && sealed,
+            "missing original delivery"
+        );
+        return b2::run(&input, &owner, activation.as_ref());
+    }
     #[cfg(windows)]
     if reward_action.is_some() || received_inventory {
         // A delivery marker alone cannot authorize settlement. Bind the original
@@ -370,17 +380,10 @@ fn run() -> anyhow::Result<serde_json::Value> {
                         consensus::business_activation::GenesisB2,
                         service::config::uca_genesis::UcaGenesisManifestV2,
                     };
-                    use novovm_wallet::native::funding::{IncomeSource, ReviewedIncome};
+
                     let src = input.received.as_ref().context("missing payment source")?;
                     let certificate = activation.as_ref().context("missing payment certificate")?;
                     ensure!(src.manifest.is_absolute(), "invalid payment manifest path");
-                    let source = match (src.archive.as_deref(), src.retained_payment.as_deref()) {
-                        (Some(path), None) if path.is_absolute() => IncomeSource::Archive(path),
-                        (None, Some(path)) if path.is_absolute() => {
-                            IncomeSource::RetainedPayment(path)
-                        }
-                        _ => anyhow::bail!("expected exactly one absolute payment source"),
-                    };
                     let genesis =
                         GenesisB2::from_manifest(&UcaGenesisManifestV2::read_file(&src.manifest)?)?;
                     let rules = state.verified_b2_rules(&genesis, certificate)?;
@@ -390,15 +393,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
                         at.state_root,
                         local.credential.claim,
                     )?;
-                    let received = ReviewedIncome {
-                        source,
-                        parent: &src.parent,
-                        signed_packet_sha256: src.signed_packet_sha256,
-                        transaction: src.transaction,
-                        output: src.output,
-                        expected_atoms: src.expected_atoms.parse()?,
-                    }
-                    .recover(
+                    let received = src.income()?.recover(
                         &mut state,
                         &verifier,
                         &local,
