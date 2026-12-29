@@ -116,3 +116,11 @@ C 报告 09:26:43.891 已验 H27。A 使用原设备、新目标原档、R22 随
 09:29:12 写入的目标 locator 中，IPv6 地址前八字节及全长 SHA-256 前缀、同一端点端口均与 C 的对照值相符。A 物理 WLAN 在线，IPv6 绑定为 False，IPv6Connectivity=NoTraffic，无首选全局 IPv6、无可用同前缀地址、无 IPv6 默认路由。R22 ASAS 客户端路径对应的 Public 入站规则为 UDP 和 TCP Allow，未见该程序显式 Block。无系统改动。
 
 仅能确认公告包含目标，不能证明报文已发往该地址。目标两次成功登录均记录 temporary/preferred 和 relay，空闲有 stable/preferred 探测。早前脱敏输出未保留数字计数。桌面原日志的六条 UDP 计数均早于目标授权，不能归入本次新服务，未另发探测。
+
+### R24 静态核验与 R22 同版客户端补测 · 2026-12-29 UTC
+
+R24 独立解压，ZIP SHA-256 64cd5cc6b505b5b23457ac8b8b95eb427da880a759951ead0d7c141f9f214fa5，1053 件逐件与包内字节匹配。ASAS 客户端 309c1e1e、发现配置 5adfa924、原生客户端 100da3d3 与 R22 相同。工作台 connectAccount 在提供空会话回调且旧会话有消息、目标变化时先调回调。未启动 R24 桌面，未验证回调实效。
+
+09:37:17 原设备目标 scope 仍为 H27 revision 1 已授权。物理 WLAN 与 C 同 IPv4 子网，邻居 Reachable。现役节点使用此接口，未切换 IPv6 绑定。
+
+R22 同版原生只读健康检查。09:37:28.793 首连 9344 ms 登录、10266 ms 就绪。空闲 50 秒关闭 IPC，退出后 1 秒再开，09:38:31.175 重连 9828 ms 登录、10765 ms 就绪。两次均选 relay。两次首探 temporary/preferred 均为 sent=0 received=0 rejected=0 unknownSource=0 receiveErrors=0 sendErrors=1 challenge=false，空闲期 stable/preferred 也见相同错误。未记录系统错误码，不据此归因防火墙。未发模型消息或重新授权。
