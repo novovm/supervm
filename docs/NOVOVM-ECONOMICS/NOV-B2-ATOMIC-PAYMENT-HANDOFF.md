@@ -21,7 +21,23 @@
 - UCA 统一组织 Windows 和 Linux 同源构建、运行库实载、三席审批及四机切换。旧提案和旧票全部停用。保留现行 V16，不锁高度。先核四端安装候选、当时父头、三席新证书与首笔受理条件。证书在原钱包独立复验后才可对实际付款作一次确认。每笔付款按实际提议席投递，日常交易不需要人工三席审批。
 - 首笔终局后由收款钱包验证完整原件、终局头和收款输出 0，第二笔仅使用该实收。独立核验付款前后的原子写集、找零、费用、四席终局和冷重开拒绝重复消费。当前没有这两笔的终局回执，未切换、未签投。禁止用旧库耗时、规划测试或报价冒充实付。
 
-### 2026-12-29 本轮计划 · 付款回执丢失后只读恢复
+### 2026-12-29 Windows 节点库 · 待 UCA 统一切换
+
+- [AOEM 684ee918](https://github.com/AOEM-Core/AOEM/commit/684ee91811dcb58c69b6302386059d4bb4741cb1) 仅更新节点 FullMax 打包配方、实载要求及说明。此前默认配方直接启用 `k13-uca32`，缺少 `nov-b2-path8`，打包通过仍不能验新版控制钥付款。新配方沿既有特性连带启用 UCA32，要求实际导出动态控制钥验证、参数预备、帧支持和 101，拒绝钱包出证与退役支付路由。未改钱包电路、协议或创世。
+- C 本机 Windows x64 候选目录 `D:/DevCache/AOEM/fullmax-candidates/windows/20261229-173430`。源干净，原生构建退出 0，9 项打包回归通过。实载 90 个导出符号、6 个插件文件，C 宿主调用通过，独立复查 28 项清单通过。SHA-256 如下。
+
+| 整包内文件 | SHA-256 |
+|---|---|
+| `CHECKSUMS.sha256` | `2c865d7d575b84f6c2e51df2f38d9f72121f46da2ec81940870ea3fcf2aecae8` |
+| `manifest.json` | `e5f592652e9f420748c766a4029faeac5c4b2427d152ca92f8ab0d05d0a4067f` |
+| `core/bin/aoem_ffi.dll` | `bfaf84ddedec2e7004c057e4cb0952f6fd1fa1916f1a4c695a81a1b15eb3128e` |
+
+- 真实核心的 Classic 构造与验真、旧隐私执行、通用 zkVM、钱包出证均关闭。共享引擎依赖仍含旧通用组件，NOV 不调用。该包 `uca_vesta_cuda_msm_compiled=false`，不得用于要求该加速的验收。未做各机 GPU 适配或付款证明验收，`nov_payment_release_approved=false`。
+- 原 7 张公开参数核对后，用 SUPERVM `NovPaymentProofSession` 对该核心按本机 H24 的 16 档实调。调度 103 µs，含调度首次就绪 3,829,491 µs，同会话再次准备 456 µs。仅参数准备，非交易或验真耗时。
+- 请 UCA 沿统一部署职责检查 Windows 与 Linux 实件和各机能力。旧五层验证节点不可单换本库，禁止复用旧证书或提前锁高。需同版本节点和 CLI、实际认证父头、三席独立签验及四席切换后再做实付。请仅通过 Git 回传版本、公开摘要和验收状态。
+- [SUPERVM c3635cea 完整 CI](https://github.com/novovm/supervm/actions/runs/52448886326) 未通过。支付两文件本机格式通过。[格式差异](https://github.com/novovm/supervm/actions/runs/52448886326/job/162250171660) 涉及 relay 的 `asas_client.rs`、`rendezvous_self_owned_owner.rs`。[Rust 检查](https://github.com/novovm/supervm/actions/runs/52448886326/job/162250172204) 另有 NUAP H1 超时。[恢复](https://github.com/novovm/supervm/actions/runs/52448886326/job/162250172263) 有六项直接资产分配被拒和就绪节点退出。[Linux](https://github.com/novovm/supervm/actions/runs/52448886326/job/162250172419) 与 [Windows](https://github.com/novovm/supervm/actions/runs/52448886326/job/162250172528) 的 H0 步骤未能拉取 AOEM。请各归属模块处理，保留正式校验与原验收范围。
+
+### 2026-12-29 Windows 原钱包 · 付款回执丢失后只读恢复
 
 `b2-pay` 在投递成功后才返回原件摘要、回执键和完整父头。进程在本地封存后退出或应答丢失时，原有 `.payment-review` 仅有单向摘要。保留同一份 DPAPI 审核记录和独占写入，增加恢复原件所需的字段。报价给出本地记录标识。原持钥用户可按标识只读核对并取回原件引用，禁止在此入口签署、自动重发或把投递标记算成终局。收款及找零继续通过 `received-inventory` 独立验证原件、认证头、状态写入和实收金额。此次仅改 Windows 钱包，不变更共识、激活、计算或网络格式。
 
