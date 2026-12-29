@@ -21,6 +21,23 @@
 - UCA 统一组织 Windows 和 Linux 同源构建、运行库实载、三席审批及四机切换。旧提案和旧票全部停用。保留现行 V16，不锁高度。先核四端安装候选、当时父头、三席新证书与首笔受理条件。证书在原钱包独立复验后才可对实际付款作一次确认。每笔付款按实际提议席投递，日常交易不需要人工三席审批。
 - 首笔终局后由收款钱包验证完整原件、终局头和收款输出 0，第二笔仅使用该实收。独立核验付款前后的原子写集、找零、费用、四席终局和冷重开拒绝重复消费。当前没有这两笔的终局回执，未切换、未签投。禁止用旧库耗时、规划测试或报价冒充实付。
 
+### 2026-12-29 控制钥付款 Linux 节点候选与跨平台复算
+
+C 机目录 `D:/DevCache/NOVOVM/B2-controller/linux-x64/459c68a4`。仅交付下表三个压缩文件及 `SHA256SUMS`、`GZ-SHA256SUMS` 和 `AOEM-SHA256SUMS`。原用户数据、节点配置、预审输入和签名均未装入。解压到独立候选目录，按本机受保护运行身份配置文件权限，保留现役原库。
+
+| 文件 | 字节 | SHA256 |
+|---|---:|---|
+| `novovm-node.gz` | 24155422 | `59296662be9aee4301f6b8645f33246fb59c274ec6b51a1f1b542b648ac8cdac` |
+| `novovmctl.gz` | 20284449 | `de2f87a3bd86a732b4cbd55b18cf7da2175f0aa0a0815b051d81e4aa1c0d648d` |
+| `aoem-684ee918-linux-x64.tar.gz` | 176927808 | `bbfdd306a61af20c57035f4240b788603036f1f0d2c0aa2d82602ed97ddc4c25` |
+| `novovm-node` | 70990200 | `7b2ced603f69cc6fa1bcafb332b52f9d7bedc0d1a2c6a2a47794971d319d34f4` |
+| `novovmctl` | 59696064 | `be2603a7b24cde7558a0e68f10a4fb9d008274ab4e01c2064154b57638ecece2` |
+| `core/bin/libaoem_ffi.so` | 172594272 | `ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9` |
+
+- 在 C 机 Ubuntu 24.04 WSL 使用 `459c68a4c992dfc95a21cf1eea39cae17cbf7765`、Rust 1.100.1、`--locked --offline --release --target x86_64-unknown-linux-gnu --features iroh-transport`，编译 4 分 49 秒。两份 gzip 均解流比对通过。节点与 CLI 的 GLIBC 最高引用分别为 2.38 和 2.39，和上次 Linux 交付件相同。仍需目标机实载。
+- AOEM `684ee91811dcb58c69b6302386059d4bb4741cb1` Linux FullMax 原脚本构建，源码干净，90 个导出、6 个插件及原生计算检查通过。28 项校验清单 SHA256 为 `1e32e80b0423705620c723da8a546555f3c99d11ff6a1f18bb044058573701e5`。整包解流核对含清单共 29 件。实载控制钥、预载、验真 101 均可用，节点出证关闭，旧支付六个入口关闭。Vesta CUDA 编译标志为真，未验目标 GPU。`nov_payment_release_approved=false`。
+- 同一 H24 认证头、V16 前驱与公开参数，Linux 正式 CLI 离线预审 584 ms，退出 0。回执 SHA256 为 `2a9cb77fd98aabc0ad52132b91ba0691e8e9997eb480a74d4a9de08352ce2228`。与下文 Windows 的 `prepare.data` 全字段相同。两次均在 C 机，独立审批席数不增加。
+- 交 UCA 端按实时父头及原审批职责复核。仅当 H24 仍为当前头且各席复算完全一致，才可使用下文未签摘要。原钱包验新证书和实际付款前不投递。未签投、未切换，无交易 ID、四机付款终局或冷重启防双花结果。
 ### 2026-12-29 控制钥付款 Windows 节点候选
 
 按原分工，UCA 端统一安排各席独立验收、审批和切换。本轮只交候选。C 机目录 `D:/DevCache/NOVOVM/B2-controller/windows-x64/459c68a4`。这里的 ZIP 只含以下两个 EXE，须另取下文的节点 FullMax `684ee918`，不得用钱包 DLL。原用户材料、运行配置和日志均未装入 ZIP。
@@ -33,7 +50,7 @@
 
 - 已逐件解流对照，外置 `SHA256SUMS` 的 SHA256 为 `61f16eca9c73b0e43f53d11540457a99cd5f39d246f9f9ca3cc5bd5916dc5efb`。SUPERVM `459c68a4c992dfc95a21cf1eea39cae17cbf7765`，tree `511476b5590caeb2c4267032a9dbd3fcc6b952a2`，锁文件 SHA256 `7e4f7415d5e52f8316b1868199236693431321102c3f15372ce59b8189ff0a2e`。MSVC x64 Rust 1.100.1，Release、locked、offline、`iroh-transport`。节点标准构建。仅 CLI 使用 `cargo rustc` 追加 `-C link-arg=/STACK:33554432` 对齐之前离线复验的栈大小，已读 PE 核对。原节点编译警告仍在。
 - H24 未变时，新 CLI 使用原认证头与前驱只读预审耗时 1,022 ms。回执 SHA256 `bef725b7fca7585c6c3df98cea0f54b9931db5085d33c5276ae07190f9c10c6e`，与下文 1 MiB 栈 CLI 的输出仅 `timestamp_unix_ms` 不同。未签摘要仍为 `0dadb4c6297b99e403e1131179ffe5382b8c0e4fe207c152c65f4b1679431c68`。仅限该父头，跨平台复算应对照提案正文。
-- 当前未取得同高度隔离数据库副本，未启动该节点、复验分离库、签投或操作现役。仍需 Linux 同源结果、各席硬件和原库恢复证据、同父三席证书及独立验真。取得可用证书并完成原钱包复核后，由 UCA 统一切换。
+- 当前未取得同高度隔离数据库副本，未启动该节点、复验分离库、签投或操作现役。Linux 同源结果见上文。仍需各席硬件和原库恢复证据、同父三席证书及独立验真。取得可用证书并完成原钱包复核后，由 UCA 统一切换。
 
 ### 2026-12-29 钱包输入归属检查
 
