@@ -321,12 +321,15 @@ impl InstalledUcaAuthority {
         review: &UcaAuthorityReviewV1,
         header: &[u8],
     ) -> Result<(UcaAuthorityStatementV1, AcceptedHead)> {
-        let accepted = self.certified_head(
-            review.claim.domain(),
-            review.height,
-            review.evidence_policy(),
-            header,
-        )?;
+        let domain = review.claim.domain();
+        let policy = review.evidence_policy();
+        let accepted = if matches!(review.claim, UcaAuthorityClaimV1::DeviceGrant { .. })
+            && matches!(policy, EvidencePolicy::Current(None))
+        {
+            self.certified_grant_head(domain, review.height, header)?
+        } else {
+            self.certified_head(domain, review.height, policy, header)?
+        };
         let point = accepted.point;
         Ok((
             UcaAuthorityStatementV1 {
@@ -338,6 +341,37 @@ impl InstalledUcaAuthority {
             },
             accepted,
         ))
+    }
+
+    /// Reuse only the independently verified parent held by this reader.
+    /// A repeat device check at the same tip still authenticates the supplied
+    /// header and matches it to the latest local proof before and after use.
+    /// A new height always takes the full certification path, including the
+    /// prior high-water mark. No grant, age decision or login is cached here.
+    fn certified_grant_head(
+        &self,
+        domain: (u64, [u8; 32]),
+        height: NonZeroU64,
+        header: &[u8],
+    ) -> Result<AcceptedHead> {
+        let policy = EvidencePolicy::Current(None);
+        let Some(last) = self.last_accepted.filter(|h| h.point.height == height.get()) else {
+            return self.certified_head(domain, height, policy, header);
+        };
+        ensure!(
+            domain == self.domain,
+            "UCA proof claim differs from the installed chain"
+        );
+        let verified = self.verifier.verify_header(header, &last.parent)?;
+        ensure!(
+            verified.point() == last.point,
+            "UCA proof conflicts with a previously accepted finalized head"
+        );
+        if let Some(pin) = self.minimum {
+            pin.check(last.point)?;
+        }
+        self.confirm_fresh_head(last, policy, header)?;
+        Ok(last)
     }
 
     fn certified_head(
@@ -619,12 +653,8 @@ impl InstalledUcaAuthority {
         let height = self.latest_cached_height()?;
         let header = self.local_header(height)?;
         let policy = EvidencePolicy::Current(None);
-        let certified = self.certified_head(
-            (selector.chain_id, selector.genesis),
-            height,
-            policy,
-            &header,
-        )?;
+        let certified =
+            self.certified_grant_head((selector.chain_id, selector.genesis), height, &header)?;
         let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
         let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
             &source,
@@ -913,6 +943,38 @@ mod tests {
     use super::*;
     use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires an installed profile and its independently synchronized finalized history"]
+    fn repeated_grant_head_reauthenticates_the_current_proof() -> Result<()> {
+        let profile = PathBuf::from(std::env::var("NOVOVM_UCA_APP_PROFILE")?);
+        let pin = std::env::var("NOVOVM_UCA_APP_PROFILE_SHA256")?;
+        let state = PathBuf::from(std::env::var("NOVOVM_UCA_APP_STATE_DIR")?);
+        let mut reader = InstalledUcaAuthority::open_with_state_dir(&profile, &pin, &state)?;
+        let height = reader.latest_cached_height()?;
+        let mut header = reader.local_header(height)?;
+        let domain = reader.domain;
+        let first = reader.certified_grant_head(domain, height, &header)?;
+        reader.last_accepted = Some(first);
+        let repeated = reader.certified_grant_head(domain, height, &header)?;
+        assert_eq!(first.point, repeated.point);
+        assert_eq!(first.parent, repeated.parent);
+        let mut wrong = domain;
+        wrong.1[0] ^= 1;
+        assert!(reader.certified_grant_head(wrong, height, &header).is_err());
+        if let Some(prior) = NonZeroU64::new(first.parent.height) {
+            let old = reader.local_header(prior)?;
+            assert!(reader.certified_grant_head(domain, prior, &old).is_err());
+            assert!(reader.certified_grant_head(domain, height, &old).is_err());
+        }
+        *header.last_mut().context("missing header")? ^= 1;
+        assert!(reader.certified_grant_head(domain, height, &header).is_err());
+        assert_eq!(
+            reader.authenticated_grant_block_hash(),
+            Some(first.point.block_hash)
+        );
+        Ok(())
+    }
 
     #[test]
     fn novonet_application_admission_uses_the_owner_scope_and_bound_device() -> Result<()> {

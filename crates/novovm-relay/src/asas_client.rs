@@ -1067,10 +1067,20 @@ type MeasuredBinding = (
     novovm_network::novorudp::stun::Handoff,
 );
 
-async fn measure_binding(
-    bind: SocketAddr,
-    mapping: &std::sync::OnceLock<(SocketAddr, Instant)>,
-) -> Option<MeasuredBinding> {
+// Unset means STUN is still pending. A completed measurement may have
+// returned no route, e.g. on an outbound TCP-only network.
+type BindingReport = std::sync::OnceLock<Option<(SocketAddr, Instant)>>;
+
+fn carrier_health_offer(queued: bool, report: Option<&BindingReport>) -> (Option<SocketAddr>, bool) {
+    let completed = report.and_then(BindingReport::get);
+    let address = completed
+        .and_then(Option::as_ref)
+        .filter(|(_, at)| at.elapsed() < paired::PRIVATE_TTL)
+        .map(|(addr, _)| *addr);
+    (address, queued && completed.is_some())
+}
+
+async fn measure_binding(bind: SocketAddr) -> Option<MeasuredBinding> {
     if bind.port() != 0 || (bind.is_ipv6() && !bind.ip().is_unspecified()) {
         return None;
     }
@@ -1091,7 +1101,6 @@ async fn measure_binding(
     }
     let (addr, handoff) = result?;
     let at = Instant::now();
-    mapping.set((addr, at)).ok()?;
     Some((socket, addr, at, handoff))
 }
 
@@ -1669,12 +1678,41 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 }
                             })
                         };
-                        let transport = paired::select_paths(probe, dial).await?;
+                        // Once a signed lane is available, overlap the V8 *transport*
+                        // handshake with the outstanding UDP probe. The shared
+                        // selector still finishes challenged UDP and propagates
+                        // denial. Only the chosen transport may start a UCA login.
+                        let mapping = BindingReport::new();
+                        let measure = async {
+                            let result = measure_binding(config.bind_address).await;
+                            let _ = mapping.set(result.as_ref().map(|(_, addr, at, _)| (*addr, *at)));
+                            result
+                        };
+                        tokio::pin!(measure);
+                        let mut measured = None;
+                        let prepare = async {
+                            let (stream, path, pending, expires) = dial.await?;
+                            ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
+                            eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
+                            let auth = ClientOwnerV1::connect_carrier(&config, &identity, stream, pending);
+                            tokio::pin!(auth);
+                            let client = tokio::select! {
+                                biased;
+                                binding = &mut measure, if config.uca.is_some() => {
+                                    measured = Some(binding);
+                                    auth.await?
+                                }
+                                result = &mut auth => result?,
+                            };
+                            eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
+                            Ok((client, path, expires))
+                        };
+                        let transport = paired::select_paths(probe, prepare).await?;
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        let (stream, path, pending) = match transport {
-                            paired::TransportChoice::Carrier((stream, path, pending, expires)) => {
+                        let (mut client, path) = match transport {
+                            paired::TransportChoice::Carrier((client, path, expires)) => {
                                 ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
-                                (stream, path, pending)
+                                (client, path)
                             },
                             paired::TransportChoice::Native((mut client, addr)) => {
                                 eprintln!("ASAS B transport selected: native-udp");
@@ -1693,17 +1731,12 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     .await.context(ClientFailureStage::Stdio);
                             }
                         };
-                        eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                         let mut moved = None;
                         let mut stdin = BufReader::new(tokio::io::stdin());
                         let mut startup = Startup::default();
-                        // The fresh signed service selection is already verified. Measure
-                        // the one physical socket while establishing the bound channel;
-                        // never wait for STUN, disclose a grant, or start a second login.
-                        let mapping = std::sync::OnceLock::new();
+                        // Continue the very same pending socket measurement. An
+                        // exhausted measurement (including None) is never polled twice.
                         let connect = async {
-                            let mut client = ClientOwnerV1::connect_carrier(&config, &identity, stream, pending).await?;
-                            eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                             if let Some(uca) = &config.uca {
                                 startup.announce();
                                 startup.health = client.login_with_mapping(&config, uca, &identity, Some(&mapping),
@@ -1715,9 +1748,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             tokio::pin!(connect);
                             tokio::select! {
                                 biased;
-                                candidate = measure_binding(config.bind_address, &mapping), if config.uca.is_some() =>
+                                candidate = &mut measure, if config.uca.is_some() && measured.is_none() =>
                                     (connect.await?, candidate),
-                                result = &mut connect => (result?, None),
+                                result = &mut connect => (result?, measured.flatten()),
                             }
                         };
                         if config.uca.is_some() {
@@ -2158,7 +2191,7 @@ impl<'a> ClientOwnerV1<'a> {
         config: &ClientConfigV1,
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
-        mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
+        mapping: Option<&BindingReport>,
         stdin: Option<&mut (dyn tokio::io::AsyncBufRead + Unpin + Send)>,
         path: LoginPath,
     ) -> Result<Option<Value>> {
@@ -2221,15 +2254,13 @@ impl<'a> ClientOwnerV1<'a> {
         let signature = key
             .sign(&bytes, CONTEXT)
             .context(ClientFailureStage::ProofSigning)?;
-        let mapping = mapping
-            .and_then(|slot| slot.get())
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
-            .map(|(addr, _)| *addr);
+        let (mapping, carrier_health) = carrier_health_offer(initial, mapping);
         let mut input = json!({"signature64":STANDARD.encode(signature)});
-        // If STUN is still pending, keep the normal capability exchange so
-        // that its late result can still be offered on the same socket.
+        // A finished, unsuccessful STUN probe cannot contribute a later
+        // address. Serve the queued read-only health request in this reply.
+        // If still pending, preserve the later exchange on the same socket.
         let initial_catalog = initial && catalog_offered;
-        let initial = initial_catalog || fixed_subscription || (initial && mapping.is_some());
+        let initial = initial_catalog || fixed_subscription || carrier_health;
         if initial {
             input["initialHealth"] = if initial_catalog {
                 NATIVE_CATALOG_V2
@@ -3680,6 +3711,23 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[test]
+    fn relay_health_skips_a_round_trip_only_for_a_completed_binding_and_queued_read() {
+        let report = BindingReport::new();
+        assert_eq!(carrier_health_offer(true, None), (None, false));
+        assert_eq!(carrier_health_offer(true, Some(&report)), (None, false));
+        report.set(None).unwrap();
+        assert_eq!(carrier_health_offer(false, Some(&report)), (None, false));
+        assert_eq!(carrier_health_offer(true, Some(&report)), (None, true));
+
+        let addr: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        let fresh = BindingReport::from(Some((addr, Instant::now())));
+        assert_eq!(carrier_health_offer(true, Some(&fresh)), (Some(addr), true));
+        assert_eq!(carrier_health_offer(false, Some(&fresh)), (Some(addr), false));
+        let old = BindingReport::from(Some((addr, Instant::now() - paired::PRIVATE_TTL)));
+        assert_eq!(carrier_health_offer(true, Some(&old)), (None, true));
+    }
 
     #[test]
     fn native_expiry_skips_drain_only_on_an_idle_subscription() {
