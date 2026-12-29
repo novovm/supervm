@@ -2,7 +2,9 @@
 
 **V17 五端部署交接**　3012600 已签发 Windows 和 Linux 双平台包。见 [原始终局头、C 机暂存件、原生激活输入及回执要求](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md)。UCA 端统一复核当前父状态，协调 A、B、C、D 四个验证者切换，并分别核验 [B、G 原发现与跟链服务](NOVOVM_RELEASE_VERIFICATION.md#b-and-g-read-services) 的实载版本和最新认证头，原签发摘要以 `8b83a3f9` 开头。
 
-**B/G 定向回执**　[原发布工具](NOVOVM_RELEASE_VERIFICATION.md#b-and-g-read-services) 的 `verify-discovery` 可从已安装读者分别核实两个服务。C 原读者已恢复 B 直连，G 单独使用原中继时等候认证应答超时。请部署端按 [12 月 29 日 16:45 UTC 的原始时间窗](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md) 对照 G 入站及回程。两端均须保留原身份，逐端确认。V17 沿用原签发，由 UCA 端统一核对当前父头、归集原生确认和切换。
+**2026-12-29 17:35 UTC 双目录回执**　[签发版客户端](NOVOVM_RELEASE_VERIFICATION.md#b-and-g-read-services) 从 C 经原中继分别认证 B、G，各收 4 条签名公告。17:41 UTC 同一配置下 B 直连成功，G 未完成认证。G 应答仍不稳定，尚无直连证据。请按 [本轮时间和摘要](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md) 核对两端入站、回程及实际运行版本。原 H27 仍匹配，待 UCA 部署端按同一认证父头交付 V17 生效证书及五端实载回执。保留原身份。
+
+**全网平权**　遵循[平权协议](NOVONET_TRANSPORT_POLICY_V1.md)。任何节点都应能独立验证。四机名单只用于当前自营联调，不能当成生产参与规则。L1–L4 不决定投票资格。应分别验收任意设备的完整执行、同一已认证状态下自动确定参与者和防重复计票。不得手工把 G 追加到创世名单。下文四机数量和固定密钥均限对应一轮。
 
 首次登记的新规则、公共 SDK 责任和跨端验收见 [UCA 首次原子登记与跨端交接](UCA_ATOMIC_ENROLLMENT_HANDOFF.md)。本文其余开户说明记录现行 V1 链路。
 
