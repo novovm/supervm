@@ -361,6 +361,12 @@ fn expired_idle_is_skippable_without_replaying_changes_or_resetting_dial_budget(
 const RESPONSE: &[u8; 8] = b"NVAPP01S";
 const REJECTED: &[u8; 8] = b"NVAPP01E";
 
+/// A response from the bound peer with the matching session and sequence.
+/// This never carries the rejection payload and never grants retry permission.
+#[derive(Debug, thiserror::Error)]
+#[error("application request rejected; inspect original task, no replay")]
+pub struct NativeApplicationRejected;
+
 #[derive(Clone)]
 pub struct AuthenticatedApplicationPeerV1 {
     id: String,
@@ -1447,10 +1453,10 @@ impl NativeApplicationClientV1 {
             "application response peer mismatch"
         );
         let (kind, payload) = decode(body, self.binding.session, pending.sequence)?;
-        ensure!(
-            &kind == RESPONSE,
-            "application request rejected; inspect original task, no replay"
-        );
+        if &kind == REJECTED {
+            return Err(NativeApplicationRejected.into());
+        }
+        ensure!(&kind == RESPONSE, "unexpected application response kind");
         self.pending.take();
         Ok(payload)
     }

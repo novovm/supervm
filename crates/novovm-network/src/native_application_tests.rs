@@ -446,9 +446,10 @@ async fn spoofed_body_cannot_replace_transport_principal_or_retry_rejected_call(
         br#"{"peerId":"another authorized node","operation":"submit"}"#,
         Instant::now(),
     )?;
-    assert!(receive(&mut a, &mut b, &mut route, &mut client)
+    let rejected = receive(&mut a, &mut b, &mut route, &mut client)
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(rejected.is::<NativeApplicationRejected>());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(client.begin(b"retry", Instant::now()).is_err());
     Ok(())

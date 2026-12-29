@@ -89,6 +89,56 @@ pub fn public_failure_stage(error: &anyhow::Error) -> String {
         .map(ToString::to_string)
         .unwrap_or_else(|| "unknown".into())
 }
+
+// Only classify typed errors. A peer or child process cannot choose the
+// diagnostic by supplying matching text. The original error still propagates.
+fn connection_outcome(error: &anyhow::Error) -> &'static str {
+    use novovm_network::bound_session::BoundSessionError;
+    use novovm_network::iroh_transport::{
+        iroh_stream_failure_kind_v1, IrohConnectionFailureKindV1 as Cause,
+        IrohStreamFailureKindV1::*,
+    };
+    use novovm_network::native_application::NativeApplicationRejected;
+    match error.downcast_ref::<BoundSessionError>() {
+        Some(BoundSessionError::Transport(cause)) => match iroh_stream_failure_kind_v1(cause) {
+            Some(Connection(cause)) => match cause {
+                Cause::Timeout => "connection_timeout",
+                Cause::Reset => "connection_reset",
+                Cause::RemoteGracefulClose => "remote_closed",
+                Cause::RemoteApplicationClose => "remote_app_closed",
+                Cause::Protocol => "connection_protocol",
+                Cause::Authentication => "connection_auth",
+                Cause::LocalClosed => "local_closed",
+                Cause::LocalRejected => "local_rejected",
+                Cause::ResourceExhausted => "resources_exhausted",
+                Cause::OtherConnect => "connection_lost",
+            },
+            Some(FinishedEarly) => "early_fin",
+            Some(Reset) => "reset",
+            Some(Stopped) => "stopped",
+            Some(Closed) => "closed",
+            Some(ZeroRttRejected) => "zero_rtt_rejected",
+            None => "channel_io",
+        },
+        Some(BoundSessionError::Authentication(_)) => "channel_auth",
+        Some(BoundSessionError::Local(_)) => "channel_local",
+        None if error.is::<NativeApplicationRejected>() => "peer_rejected",
+        None if error.is::<tokio::time::error::Elapsed>() => "deadline",
+        None if error.is::<std::io::Error>() => "io",
+        None => "unclassified",
+    }
+}
+
+fn trace_connection_failure(error: &anyhow::Error) {
+    if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if let Some(last) = error.downcast_ref::<paired::CarrierHandshakeProgress>() {
+            let stage = last.0.map_or("stream_selected", |stage| stage.as_str());
+            eprintln!("ASAS carrier progress {stage}");
+        }
+        eprintln!("ASAS connection outcome {}", connection_outcome(error));
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfigV1 {
@@ -1875,6 +1925,7 @@ impl<'a> ClientOwnerV1<'a> {
             domain(),
         )
         .await
+        .inspect_err(trace_connection_failure)
         .context(ClientFailureStage::Transport)?;
         Ok(Self {
             link,
@@ -2081,7 +2132,9 @@ impl<'a> ClientOwnerV1<'a> {
             }
         };
         let (challenge, catalog_offered): (LoginChallengeV1, bool) = startup_challenge(
-            reply.context(ClientFailureStage::LoginBegin)?,
+            reply
+                .inspect_err(trace_connection_failure)
+                .context(ClientFailureStage::LoginBegin)?,
             request_catalog,
         )
         .context(ClientFailureStage::ChallengeDecode)?;
@@ -4072,6 +4125,26 @@ mod tests {
         assert!(!challenge_fresh_at(now, upper + 1));
         assert!(!challenge_fresh_at(now, now));
         assert!(!challenge_fresh_at(now, now - 1));
+    }
+
+    #[test]
+    fn connection_outcomes_are_typed_and_do_not_expose_failure_details() {
+        use novovm_network::bound_session::BoundSessionError;
+        use novovm_network::native_application::NativeApplicationRejected;
+        let private = || anyhow::anyhow!("peer_rejected channel_auth private profile");
+        assert_eq!(connection_outcome(&private()), "unclassified");
+        let peer = anyhow::Error::new(NativeApplicationRejected).context("private");
+        assert_eq!(connection_outcome(&peer), "peer_rejected");
+        for (error, label) in [
+            (BoundSessionError::Authentication(private()), "channel_auth"),
+            (BoundSessionError::Transport(private()), "channel_io"),
+            (BoundSessionError::Local(private()), "channel_local"),
+        ] {
+            let err = anyhow::Error::new(error)
+                .context(paired::CarrierHandshakeProgress(None))
+                .context("private");
+            assert_eq!(connection_outcome(&err), label);
+        }
     }
 
     #[test]

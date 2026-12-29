@@ -85,6 +85,11 @@ pub fn renewed_private_expiry(
 
 type Transport<'a> = (NativeObjectLink, NativeApplicationClientV1, Readiness<'a>);
 
+/// Local progress only. A completed write does not prove peer receipt.
+#[derive(Debug, thiserror::Error)]
+#[error("last observed carrier handshake stage: {0:?}")]
+pub struct CarrierHandshakeProgress(pub Option<crate::bound_session::BoundSessionStage>);
+
 /// The peer-time handshake continues the selected stream under its original
 /// deadline. A failure cannot silently select another identity or carrier.
 pub async fn open_carrier<'a>(
@@ -95,6 +100,11 @@ pub async fn open_carrier<'a>(
     stream_id: u64,
     domain: [u8; 32],
 ) -> Result<Transport<'a>> {
+    let mut last = None;
+    let mut observe = |stage: crate::bound_session::BoundSessionStage, _: &'static str| {
+        last = Some(stage);
+        Ok(())
+    };
     let (channel, _) = if let Some(selection) = pending {
         crate::bound_session::peer_time::finish_mailbox_native_v8(
             &mut stream,
@@ -102,7 +112,7 @@ pub async fn open_carrier<'a>(
             pin.to_vec(),
             selection,
             &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            &mut observe,
         )
         .await
     } else {
@@ -112,10 +122,11 @@ pub async fn open_carrier<'a>(
             pin.to_vec(),
             Instant::now() + DEADLINE,
             &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            &mut observe,
         )
         .await
     }
+    .with_context(|| CarrierHandshakeProgress(last))
     .context("carrier transport authentication failed")?;
     let (endpoint, pump) = ScopedCarrierPump::attach(stream, channel, vec![stream_id]).await?;
     let mut link = NativeObjectLink::new(
