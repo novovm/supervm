@@ -29,3 +29,11 @@
 未找到能归属当前 R8 进程的登录或失败阶段日志。现存较早的 2feb48d3 诊断显示 12 月 27 日 UTC 03:11:02.661 asas-connected，05:11:59.640 asas-promoted 至 UDP，05:53:14.235 asas-exit。均早于当前进程，不能据此认定 R8 的断开原因，也无法确认 A 端出现 carrier-stream 后认证失败。
 
 R21 与 R22 均保留。沿用启动前暂停条件，未操作原窗口、账号或聊天，未主动连接或发送消息。两版桌面首连、模型列表就绪、恢复、真实问答与换网均未测。
+
+### A 端开发环境与历史认证核查 · 2026-12-29 02:49 UTC
+
+本次未发起实网 CLI 查询。A 端 Windows 项目的 target 和 target-gate 未找到本地自编的 novovm-asas-client.exe。runtime-rebuild 的 novovm-relay、novovm-network 和 iroh 最近构建目录时间在 12 月 12–15 日，未核到 R21 或 423c0f44 双传输特性的可复用增量产物。项目盘仅余约 157 MiB，未进行大构建。未用下载件、安装件或其他平台的身份替代。
+
+423c0f44 的 crates/novovm-relay/src/asas_client.rs 在认证路径调用 remember_authenticated_native，并有 save_locator、save_hint 写入路径。只读 capabilities 的业务语义不能保证登录过程不落盘。未确认可在不改变原档的条件下使用原配对，故保留原进程与用户数据。
+
+现有 2feb48d3 诊断的脱敏补证（12 月 27 日 UTC）：03:11:02.661 已记录 carrier-stream authenticated，03:12:03.148 与 05:11:59.640 分别记录 UDP authenticated 并提升为主路径。12 月 29 日 02:49 UTC 未发现活动 ASAS 客户端进程或更新的对应阶段日志。没有 A 端本轮 login_begin 失败、443 认证结果或模型列表就绪时间的实测证据。R21、R22 均未启动。
