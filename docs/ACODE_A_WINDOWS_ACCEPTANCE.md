@@ -108,3 +108,11 @@ C 报告 09:26:43.891 已验 H27。A 使用原设备、新目标原档、R22 随
 两次均为 authorized-carrier-fallback，路径 relay，返回 serverNodeId，正常退出 0。第一轮开始登录至首个回复耗时 14922 ms，不能仅从客户端归因为证明计算。就绪后空闲 50 秒，主动关闭本次 IPC，退出后等 1 秒再启同档。第二轮命中签名缓存。没有观察到原生 UDP 被选中，未证明同网 UDP 不可用。此处测量独立客户端重连，不代表桌面自动恢复。
 
 09:29:08.263 随包 DesktopWorkbench 独立空目录创建新空会话，connectAccount 使用同一已验 ref。目录验签 833 ms，载体回退连接 11590 ms，11626 ms 会话 connected=true，模型列表 1 项，ref 摘要一致，消息数 0。随后正常关闭测试工作台。未变更原默认服务与聊天，未签投、未发模型请求。三次均通过功能验证，均超过 3 秒目标。
+
+### R22 可见窗口与 IPv6 核查 · 2026-12-29 09:31–09:33 UTC
+
+实际原账户窗口仍为 Not connected。Configure manually 默认旧服务，Saved services 另有 Find by UCA 和 Saved Remote · UCA not verified。当前连接页没有创建空会话的入口。未再次点击 Connect，未导入、迁移旧会话或修改默认项。需在连接前提供空会话入口，或在 newSessionRequired 时允许新建独立空会话并复用已授权 ref。上轮工作台成功不等于当前窗口已连。
+
+09:29:12 写入的目标 locator 中，IPv6 地址前八字节及全长 SHA-256 前缀、同一端点端口均与 C 的对照值相符。A 物理 WLAN 在线，IPv6 绑定为 False，IPv6Connectivity=NoTraffic，无首选全局 IPv6、无可用同前缀地址、无 IPv6 默认路由。R22 ASAS 客户端路径对应的 Public 入站规则为 UDP 和 TCP Allow，未见该程序显式 Block。无系统改动。
+
+仅能确认公告包含目标，不能证明报文已发往该地址。目标两次成功登录均记录 temporary/preferred 和 relay，空闲有 stable/preferred 探测。早前脱敏输出未保留数字计数。桌面原日志的六条 UDP 计数均早于目标授权，不能归入本次新服务，未另发探测。
