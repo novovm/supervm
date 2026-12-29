@@ -6,7 +6,6 @@ use anyhow::ensure;
 use novovm_exec::{nov_payment_proof::NovWalletInputPath, pq_signature::MldsaRuntime};
 use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
 use novovm_protocol::private_nov::PrivateNovNoteWitnessV1;
-use zeroize::Zeroize;
 
 /// Opaque: only the local directory and current controller checks can create it.
 pub struct CertifiedRecipientNote {
@@ -336,39 +335,16 @@ fn verify_input(
     witness: &LocalPrivateNovWitness<'_>,
     controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
 ) -> Result<()> {
-    let payment = witness.payment;
     ensure!(
         novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
             == intent.spend_key_ref,
         "wrong controller key"
     );
-    let spent = &payment.consumed[0];
-    let key = witness.viewing_key.nullifier_key(
-        public.chain_id,
-        &public.genesis,
-        &spent.opening.owner,
-    )?;
     ensure!(
-        payment.input_nullifier_keys == [&*key],
-        "NOV nullifier key mismatch"
+        witness.payment.consumed.len() == 1,
+        "expected one NOV input"
     );
-    let mut recovered = crate::recover_private_note(
-        public.chain_id,
-        &public.genesis,
-        &spent.opening.owner,
-        witness.viewing_key,
-        &spent.output,
-        spent.recovery_ciphertext,
-    )?;
-    let matches = recovered.owner == spent.opening.owner
-        && recovered.amount == spent.opening.amount
-        && recovered.blinding == spent.opening.blinding
-        && recovered.nullifier_key_commitment == spent.opening.nullifier_key_commitment;
-    recovered.amount.zeroize();
-    recovered.blinding.zeroize();
-    recovered.nullifier_key_commitment.zeroize();
-    ensure!(matches, "NOV recovered input differs from approved opening");
-    Ok(())
+    witness.verify_input_custody(public.chain_id, &public.genesis)
 }
 
 /// One controller signs the exact B2 payment. The node verifies that signature
