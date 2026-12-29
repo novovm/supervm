@@ -16,6 +16,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
+const PAIRED_OFFER_BUDGET: Duration = Duration::from_secs(8);
+
 type PairedLane<'s> = (
     crate::carrier_stream::CarrierStreamV1<'s>,
     crate::iroh_transport::IrohPathObserverV1,
@@ -28,17 +30,36 @@ type PendingOffer<'a, 's> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Option<(u64, PairedLane<'s>)>>> + Send + 'a>,
 >;
 
-fn same_paired_carrier(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairedDirectoryAction {
+    UseDirectory,
+    WaitForOffer,
+    RaceNative,
+}
+
+fn paired_directory_action(
     record: &PeerSignedRelayRecordV1,
     key: [u8; 32],
     relays: &[String],
-) -> Result<bool> {
-    Ok(
-        NativeCarrierMailboxEndpointV8::from_record(record)?.is_some_and(|route| {
-            let addr = route.iroh.address;
-            addr.endpoint_key == key && addr.direct.is_empty() && addr.relays == relays
-        }),
-    )
+) -> Result<PairedDirectoryAction> {
+    let native = NativeMailboxEndpointV7::from_record(record)?.is_some();
+    if let Some(route) = NativeCarrierMailboxEndpointV8::from_record(record)? {
+        let addr = route.iroh.address;
+        if addr.endpoint_key != key || !addr.direct.is_empty() || addr.relays != relays {
+            return Ok(PairedDirectoryAction::UseDirectory);
+        }
+        if !native {
+            return Ok(PairedDirectoryAction::WaitForOffer);
+        }
+    }
+    // fit_application_routes can remove the entire carrier entry. A UDP-only
+    // record grants no relay route, but it must not cancel the independent
+    // request for a fresh, signed invitation from the already paired owner.
+    Ok(if native {
+        PairedDirectoryAction::RaceNative
+    } else {
+        PairedDirectoryAction::UseDirectory
+    })
 }
 
 // Only race read-only selections. Login belongs to the single winner.
@@ -2027,9 +2048,37 @@ impl NativeLocatorDiscoveryV1 {
         Ok((record, lane))
     }
 
-    /// Hand off the still-running invitation only for a verified dual route
-    /// to the same endpoint. No stale address, alternate key or application
-    /// request is reused. The consumer races this future with its UDP probe.
+    /// A cached native-only locator can skip directory lookup, but cannot
+    /// authorize relay use. Request a fresh signed offer on the original
+    /// pairing, with the same transport-only timeout as a directory race.
+    pub async fn bounded_paired_invitation_v1<'s>(
+        &self,
+        scope: &'s IrohScopeV1,
+        deadline: std::time::Instant,
+        key: [u8; 32],
+        pin: &[u8],
+        identity: &TransportIdentity,
+    ) -> Result<Option<(PeerSignedRelayRecordV1, PairedLane<'s>)>> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "paired service deadline");
+        let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
+        match tokio::time::timeout(remaining.min(PAIRED_OFFER_BUDGET), offer).await {
+            Ok(Ok((record, lane, observer, pending))) => {
+                Ok(Some((record, (lane, observer, pending))))
+            }
+            Ok(Err(error))
+                if !error.is::<crate::iroh_transport::IrohConnectUnavailableV1>()
+                    && !is_service_transport_failure(&error) =>
+            {
+                Err(error)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Keep the in-flight invitation while probing a verified native route
+    /// unless the record names a different carrier. The offer must independently
+    /// verify the original endpoint, service key, relay policy and expiry.
     pub async fn resolve_paired_routes_v1<'a, 's: 'a>(
         &'a self,
         scope: &'s IrohScopeV1,
@@ -2045,21 +2094,12 @@ impl NativeLocatorDiscoveryV1 {
     )> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(!remaining.is_zero(), "paired service deadline");
-        let offer = self.request_paired_invitation_v1(scope, deadline, key, pin, identity);
-        let budget = remaining.min(Duration::from_secs(8));
+        let offer = self.bounded_paired_invitation_v1(scope, deadline, key, pin, identity);
+        let budget = remaining.min(PAIRED_OFFER_BUDGET);
         let mut paired = Box::pin(async move {
-            match tokio::time::timeout(budget, offer).await {
-                Ok(Ok((record, lane, observer, pending))) => {
-                    Ok(Some((record, Some((lane, observer, pending)))))
-                }
-                Ok(Err(error))
-                    if !error.is::<crate::iroh_transport::IrohConnectUnavailableV1>()
-                        && !is_service_transport_failure(&error) =>
-                {
-                    Err(error)
-                }
-                _ => Ok(None),
-            }
+            offer
+                .await
+                .map(|result| result.map(|(record, lane)| (record, Some(lane))))
         });
         let directory = async {
             scope.check_authority()?;
@@ -2090,9 +2130,9 @@ impl NativeLocatorDiscoveryV1 {
         let mut retain = false;
         let selected =
             paired_selection_or_directory(&mut paired, directory, delay, |(record, _)| {
-                let same = same_paired_carrier(record, key, &self.relays)?;
-                retain = same && NativeMailboxEndpointV7::from_record(record)?.is_some();
-                Ok(same && !retain)
+                let action = paired_directory_action(record, key, &self.relays)?;
+                retain = action == PairedDirectoryAction::RaceNative;
+                Ok(action == PairedDirectoryAction::WaitForOffer)
             })
             .await?;
         scope.check_authority()?;
@@ -2321,6 +2361,65 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compact_directory_keeps_pending_offer_when_ipv6_is_unreachable() -> Result<()> {
+        use crate::native_application::paired::{select_paths, TransportChoice};
+        let config = pinned_discovery_fixture()?;
+        let key = config.seeds[0].contact.endpoint_key;
+        let signer = TransportIdentity::from_bytes(&[11; 32]);
+        let udp = NativeMailboxEndpointV7 {
+            address: "[2606:4700:4700::1111]:60316".parse()?,
+            max_connections: 4,
+            max_bytes_per_minute: 67108864,
+        };
+        let record = sign_relay_record_v1(
+            &signer,
+            native_locator_id_v1(config.pins()),
+            vec![udp.endpoint()?],
+            1000,
+            1500,
+            1,
+        )?;
+        let wire = encode_node_locator_v1(&record, config.pins())?;
+        let record =
+            decode_node_locator_v1(&wire, signer.public_key(), config.pins(), 1100, &signer)?;
+        config.validate_service_routes(&record)?;
+        assert!(NativeCarrierMailboxEndpointV8::from_record(&record)?.is_none());
+
+        // Resolve the signed UDP record first, then fail the transport probe.
+        // There is no socket or application login in this scheduling test.
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut offer = Box::pin(async { Ok(Some(receive.await?)) });
+        let mut retain = false;
+        let selected = paired_selection_or_directory(
+            &mut offer,
+            async { Ok((record, None::<u8>)) },
+            Duration::ZERO,
+            |(record, _)| {
+                let action = paired_directory_action(record, key, &config.relays)?;
+                retain = action == PairedDirectoryAction::RaceNative;
+                Ok(action == PairedDirectoryAction::WaitForOffer)
+            },
+        );
+        let (record, lane) = tokio::time::timeout(Duration::from_secs(1), selected).await??;
+        assert!(retain && lane.is_none());
+        let winner = select_paths(
+            async {
+                assert!(send.send((record, Some(7))).is_ok());
+                Ok(None::<()>)
+            },
+            async {
+                offer
+                    .await?
+                    .and_then(|(_, lane)| lane)
+                    .context("lost offer")
+            },
+        )
+        .await?;
+        assert!(matches!(winner, TransportChoice::Carrier(7)));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dual_route_can_finish_the_original_invitation_after_directory_returns() -> Result<()> {
@@ -3297,11 +3396,38 @@ mod tests {
             1,
         )?;
         let key = carrier.address.endpoint_key;
-        assert!(same_paired_carrier(&record, key, &config.relays)?);
+        use PairedDirectoryAction::{RaceNative, UseDirectory, WaitForOffer};
+        assert_eq!(
+            paired_directory_action(&record, key, &config.relays)?,
+            RaceNative
+        );
         let mut other = key;
         other[0] ^= 1;
-        assert!(!same_paired_carrier(&record, other, &config.relays)?);
-        assert!(!same_paired_carrier(&record, key, &[])?);
+        assert_eq!(
+            paired_directory_action(&record, other, &config.relays)?,
+            UseDirectory
+        );
+        assert_eq!(paired_directory_action(&record, key, &[])?, UseDirectory);
+        for endpoint in &record.endpoints {
+            let action = if endpoint.transport == crate::product_directory::RelayTransportV1::Udp {
+                RaceNative
+            } else {
+                WaitForOffer
+            };
+            let single = sign_relay_record_v1(
+                &signer,
+                native_locator_id_v1(config.pins()),
+                vec![endpoint.clone()],
+                1000,
+                until,
+                2,
+            )?;
+            config.validate_service_routes(&single)?;
+            assert_eq!(
+                paired_directory_action(&single, key, &config.relays)?,
+                action
+            );
+        }
         assert_eq!(
             until, 1500,
             "a directory lease must not extend the native observation"

@@ -704,6 +704,30 @@ fn probe_signed_route(
                 || (manual.is_none() && address.is_ipv4() && bind.port() == 0)))
 }
 
+// The key comes from the separately verified pairing, never from a UDP
+// address. Only a cache hit skips the live directory/invitation race.
+fn cached_native_pair(
+    config: &ClientConfigV1,
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+    paired: Option<[u8; 32]>,
+    cached: bool,
+    relay_only: bool,
+) -> Result<Option<[u8; 32]>> {
+    use novovm_network::product_service_lease::{
+        NativeCarrierMailboxEndpointV8, NativeMailboxEndpointV7,
+    };
+    if cached
+        && relay_only
+        && config.carrier_fallback
+        && paired.is_some()
+        && NativeMailboxEndpointV7::from_record(record)?.is_some()
+        && NativeCarrierMailboxEndpointV8::from_record(record)?.is_none()
+    {
+        return Ok(paired);
+    }
+    Ok(None)
+}
+
 fn carrier_fallback_route(
     config: &ClientConfigV1,
     record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
@@ -1542,6 +1566,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         })
                     } else { None };
                     let current_pair = pairing_update.as_ref().map(|(_,_,key)| *key).or(paired);
+                    let cached_locator = consumed.is_some();
                     let restore_hint = || {
                         if let Some((path, bytes, _)) = pairing_update {
                             save_hint(path, &bytes);
@@ -1559,7 +1584,14 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = if invited { None } else { novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)? };
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
-                    let has_backup = carrier_fallback_route(&config, &record).is_ok();
+                    let signed_carrier = carrier_fallback_route(&config, &record);
+                    // A compact locator can omit 443. Only a separately verified
+                    // live invitation can supply that lane. A failed directory
+                    // race must never start a second invitation.
+                    let cached_pair = cached_native_pair(
+                        &config, &record, current_pair, cached_locator, scope.is_relay_only(),
+                    )?;
+                    let has_backup = signed_carrier.is_ok() || pending_offer.is_some() || cached_pair.is_some();
                     let direct = native.as_ref().map(|route| route.address).filter(|addr| {
                         probe_signed_route(*addr, cached, config.server_address, config.bind_address, has_backup)
                     });
@@ -1569,7 +1601,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     // explicitly bound physical connector.
                     let fresh_relay = contact.is_some() && !invited && pending_offer.is_none()
                         && !physical_only && has_backup;
-                    let relay_config = if !has_backup || (scope.is_relay_only() && !fresh_relay) {
+                    let relay_config = if signed_carrier.is_err() || (scope.is_relay_only() && !fresh_relay) {
                         None
                     } else {
                         if fresh_relay {
@@ -1586,7 +1618,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 .await?.map(|client| (client, addr)))
                         };
                         let dial = async {
-                            let address = carrier_fallback_route(&config, &record)?;
+                            ensure!(config.carrier_fallback, ClientFailureStage::NativeUnavailable);
                             ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                             eprintln!("route-ms carrier-dial={}", started.elapsed().as_millis());
                             let mut expires = record.expires_at_ms;
@@ -1599,11 +1631,26 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     }
                                     None => None,
                                 }
-                            } else { selected };
+                            } else if let Some(key) = cached_pair {
+                                eprintln!("route-ms paired-cache={}", started.elapsed().as_millis());
+                                let fresh = discovery.bounded_paired_invitation_v1(
+                                    scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
+                                ).await.context(paired::RejectedInvitation).context(ClientFailureStage::Discovery)?;
+                                fresh.map(|(invitation, lane)| {
+                                    expires = expires.min(invitation.expires_at_ms);
+                                    lane
+                                })
+                            } else {
+                                // An already-selected lane must still carry its
+                                // own verified service record.
+                                if selected.is_some() { carrier_fallback_route(&config, &record)?; }
+                                selected
+                            };
                             ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
                             Ok(match selected {
                                 Some((stream, path, pending)) => (stream, path, Some(pending), expires),
                                 None => {
+                                    let address = signed_carrier?;
                                     let lane = carrier.connect_observed(&address, |progress| {
                                         use novovm_network::iroh_transport::IrohConnectProgressV1::*;
                                         let phase = match progress {
@@ -4541,6 +4588,30 @@ mod tests {
             .err()
             .expect("no carrier declared");
         assert_eq!(public_failure_stage(&missing), "discovery");
+        let paired = Some(carrier.iroh.address.endpoint_key);
+        assert_eq!(
+            cached_native_pair(&config, &native_only, paired, true, true)?,
+            paired
+        );
+        for (pair, cached, relay_only) in [
+            (None, true, true),
+            (paired, false, true),
+            (paired, true, false),
+        ] {
+            assert_eq!(
+                cached_native_pair(&config, &native_only, pair, cached, relay_only)?,
+                None
+            );
+        }
+        assert_eq!(
+            cached_native_pair(&config, &revoked, paired, true, true)?,
+            None
+        );
+        config.carrier_fallback = false;
+        assert_eq!(
+            cached_native_pair(&config, &native_only, paired, true, true)?,
+            None
+        );
         Ok(())
     }
     #[tokio::test(flavor = "current_thread")]
