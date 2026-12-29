@@ -22,7 +22,8 @@ use crate::native_pipeline::{
     },
     consensus::{
         business_activation::{
-            private_payment_business_rules, rules as committed_business_rules, PaymentAuthority,
+            private_payment_business_rules, rules as committed_business_rules,
+            BusinessActivationConfig, PaymentAuthority, B2_CAPACITY_VERSION,
         },
         proposal_time,
         statement::finalized_header,
@@ -38,7 +39,9 @@ use crate::native_pipeline::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use novovm_consensus::round_bft::wire::activation::{BusinessActivation, BusinessRules};
+use novovm_consensus::round_bft::wire::activation::{
+    ActivationApproval, BusinessActivation, BusinessRules,
+};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_protocol::{
     native_query::AccountId,
@@ -343,6 +346,15 @@ fn private_payment_proposal_context(
 mod payment_archive;
 mod uca32_pins;
 
+// Retain just the last certified step and the first adaptive payment step.
+// Both the resident and historical paths require a verified QC and checkpoint.
+#[derive(Clone)]
+struct CertifiedStep {
+    parent: ParentPoint,
+    previous: Option<BusinessRules>,
+    header: Arc<finalized_header::VerifiedHeader>,
+}
+
 /// A retained read-only state client. Candidate writes require an explicitly
 /// supplied native execution pipeline.
 pub struct InstalledNovRecipientState {
@@ -358,11 +370,9 @@ pub struct InstalledNovRecipientState {
     library_sha256: String,
     anchor: ParentPoint,
     tip: ParentPoint,
-    tip_execution: Option<BatchContext>,
-    // Rebuilt from the verified prefix on every open. A later registration
-    // header alone does not describe which payment rule is in force.
-    upgraded_payment_seen: bool,
-    approved_payment_activation: Option<BusinessActivation>,
+    latest: Option<CertifiedStep>,
+    first_adaptive: Option<CertifiedStep>,
+    approved_payment_activation: Option<(ParentPoint, BusinessActivation, Vec<ActivationApproval>)>,
 }
 
 /// The controller authorization as it appears at the certified cache head.
@@ -417,8 +427,8 @@ impl InstalledNovRecipientState {
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
             anchor,
             tip: anchor,
-            tip_execution: None,
-            upgraded_payment_seen: false,
+            latest: None,
+            first_adaptive: None,
             approved_payment_activation: None,
         };
         // Check the complete local chain on startup, including gaps. Later
@@ -444,13 +454,27 @@ impl InstalledNovRecipientState {
         if let Some(minimum) = self.minimum {
             minimum.check(tip)?;
         }
-        let context = header.execution_context();
-        self.upgraded_payment_seen |= is_payment_profile(context)
-            && context.semantic_version
-                == crate::native_pipeline::consensus::business_activation::B2_CAPACITY_VERSION;
-        self.tip_execution = Some(*context);
+        let step = CertifiedStep {
+            parent: self.tip,
+            previous: self.tip_execution().as_ref().map(committed_business_rules),
+            header: Arc::new(header),
+        };
+        let context = step.header.execution_context();
+        if self.first_adaptive.is_none()
+            && is_payment_profile(context)
+            && context.semantic_version == B2_CAPACITY_VERSION
+        {
+            self.first_adaptive = Some(step.clone());
+        }
+        self.latest = Some(step);
         self.tip = tip;
         Ok(())
+    }
+
+    fn tip_execution(&self) -> Option<BatchContext> {
+        self.latest
+            .as_ref()
+            .map(|step| *step.header.execution_context())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -679,7 +703,7 @@ impl InstalledNovRecipientState {
 
     fn require_current_payment_profile(&self, rules: &PrivateNovPaymentRules<'_>) -> Result<()> {
         ensure!(
-            !rules.uses_path8() && (!self.upgraded_payment_seen || rules.adaptive_b2()),
+            !rules.uses_path8() && (self.first_adaptive.is_none() || rules.adaptive_b2()),
             "a superseded private payment profile cannot authorize a new spend"
         );
         rules.require_capacity_root(self.tip.state_root)
@@ -691,7 +715,7 @@ impl InstalledNovRecipientState {
         activation: &dyn PaymentAuthority,
     ) -> Result<()> {
         if let Some(genesis) = activation.genesis_b2() {
-            let parent = self.tip_execution.context("B2 needs a verified parent")?;
+            let parent = self.tip_execution().context("B2 needs a verified parent")?;
             ensure!(
                 self.tip.height >= 2
                     && parent.height == self.tip.height
@@ -716,57 +740,74 @@ impl InstalledNovRecipientState {
         let boundary = subject.context.height;
         let tip_rules = committed_business_rules(
             &self
-                .tip_execution
+                .tip_execution()
                 .context("wallet needs a verified execution header")?,
         );
         if self.tip.height.checked_add(1) == Some(boundary) {
-            return self
-                .verifier
-                .verify_business_activation(activation, &self.tip, tip_rules);
+            ensure!(
+                self.first_adaptive.is_none(),
+                "payment boundary already finalized"
+            );
+            return self.verify_payment_approvals(activation, self.tip, tip_rules);
         }
         ensure!(
             boundary <= self.tip.height
                 && (tip_rules == next
-                    || (next.semantic_version
-                        == crate::native_pipeline::consensus::business_activation::B2_CAPACITY_VERSION
+                    || (next.semantic_version == B2_CAPACITY_VERSION
                         && self.tip.height > boundary
                         && tip_rules == subject.previous)),
             "private NOV payment rules are not active at the wallet anchor"
         );
-        if self.approved_payment_activation == Some(subject) {
-            return Ok(());
-        }
-
-        // On a reopened wallet verify the boundary once from the installed
-        // anchor. Later requests reuse the exact subject, never a caller hint.
-        let mut parent = self.anchor;
-        let mut previous = None;
-        let parent_height = boundary
-            .checked_sub(1)
-            .context("invalid private NOV boundary")?;
+        let step = if next.semantic_version == B2_CAPACITY_VERSION {
+            self.first_adaptive
+                .clone()
+                .context("missing certified V17 boundary")?
+        } else {
+            self.archive_header(boundary)?
+        };
         ensure!(
-            parent_height > parent.height,
-            "wallet needs the certified pre-activation header"
-        );
-        while parent.height < parent_height {
-            let height = parent.height + 1;
-            let header = self.cached_execution_header(height, &parent)?;
-            previous = Some(committed_business_rules(header.execution_context()));
-            parent = header.point();
-        }
-        self.verifier.verify_business_activation(
-            activation,
-            &parent,
-            previous.context("wallet is missing the original business rules")?,
-        )?;
-        ensure!(
-            committed_business_rules(
-                self.cached_execution_header(boundary, &parent)?
-                    .execution_context()
-            ) == next,
+            step.header.point().height == boundary
+                && committed_business_rules(step.header.execution_context()) == next,
             "certified activation block uses different private NOV rules"
         );
-        self.approved_payment_activation = Some(subject);
+        self.verify_payment_approvals(
+            activation,
+            step.parent,
+            step.previous.context("missing pre-activation rules")?,
+        )
+    }
+
+    // The verifier checks the parent, preceding rules, subject and votes.
+    // Keep this result local to this installed domain and validator set.
+    fn verify_payment_approvals(
+        &mut self,
+        certificate: &BusinessActivationConfig,
+        parent: ParentPoint,
+        previous: BusinessRules,
+    ) -> Result<()> {
+        if self
+            .approved_payment_activation
+            .as_ref()
+            .is_some_and(|(at, subject, votes)| {
+                *at == parent
+                    && subject.previous == previous
+                    && *subject == certificate.activation
+                    && votes.len() == certificate.approvals.len()
+                    && votes
+                        .iter()
+                        .zip(&certificate.approvals)
+                        .all(|(a, b)| a.signer == b.signer && a.signature == b.signature)
+            })
+        {
+            return Ok(());
+        }
+        self.verifier
+            .verify_business_activation(certificate, &parent, previous)?;
+        self.approved_payment_activation = Some((
+            parent,
+            certificate.activation,
+            certificate.approvals.clone(),
+        ));
         Ok(())
     }
 
@@ -785,7 +826,7 @@ impl InstalledNovRecipientState {
         self.verify_private_payment_activation(rules, activation)?;
         self.require_current_payment_profile(rules)?;
         let parent_execution = self
-            .tip_execution
+            .tip_execution()
             .context("certified proposal parent is missing")?;
         let context = private_payment_proposal_context(
             self.tip,

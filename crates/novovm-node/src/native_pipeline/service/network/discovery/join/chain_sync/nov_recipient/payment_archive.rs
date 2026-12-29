@@ -11,7 +11,7 @@ use crate::native_pipeline::{
     persistence::PreparedCandidate,
 };
 use anyhow::{ensure, Context, Result};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 fn check_height(anchor: u64, boundary: u64, height: u64, tip: u64) -> Result<()> {
     ensure!(
@@ -187,7 +187,7 @@ impl InstalledNovRecipientState {
                 && height <= at.height,
             "invalid paid receiving position"
         );
-        let (_, header) = self.archive_header(height)?;
+        let header = self.archive_header(height)?.header;
         ensure!(
             header.transaction_count() == 1,
             "expected a single enrollment"
@@ -215,14 +215,19 @@ impl InstalledNovRecipientState {
         Ok(raw.clone())
     }
 
-    fn archive_header(
-        &self,
-        height: u64,
-    ) -> Result<(ParentPoint, super::finalized_header::VerifiedHeader)> {
+    pub(super) fn archive_header(&self, height: u64) -> Result<super::CertifiedStep> {
+        // Use the actual authenticated header, never a same-height replacement
+        // from the archive. Body replay and persisted-write checks still apply.
+        for step in [&self.latest, &self.first_adaptive].into_iter().flatten() {
+            if step.header.point().height == height {
+                return Ok(step.clone());
+            }
+        }
         // Re-verify the path through the resident tip. A detached fork must not
         // replace our observed certified parent, even if heights coincide.
         let mut parent = self.anchor;
         let mut selected = None;
+        let mut rules = None;
         while parent.height < self.tip.height {
             let next = parent.height.checked_add(1).context("height overflow")?;
             let header = self.cached_execution_header(next, &parent)?;
@@ -230,7 +235,13 @@ impl InstalledNovRecipientState {
             parent = header.point();
             ensure!(parent.height == next, "non-contiguous archive header");
             if next == height {
-                selected = Some((previous, header));
+                selected = Some(super::CertifiedStep {
+                    parent: previous,
+                    previous: rules,
+                    header: Arc::new(header),
+                });
+            } else if next < height {
+                rules = Some(super::committed_business_rules(header.execution_context()));
             }
         }
         ensure!(
@@ -244,7 +255,7 @@ impl InstalledNovRecipientState {
         &mut self,
         height: u64,
         (rules, activation): (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
-    ) -> Result<(ParentPoint, super::finalized_header::VerifiedHeader)> {
+    ) -> Result<(ParentPoint, Arc<super::finalized_header::VerifiedHeader>)> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         check_height(
@@ -257,14 +268,14 @@ impl InstalledNovRecipientState {
         )?;
         self.verify_private_payment_activation(rules, activation)?;
 
-        let (previous, header) = self.archive_header(height)?;
+        let super::CertifiedStep { parent, header, .. } = self.archive_header(height)?;
         ensure!(
             is_payment_profile(header.execution_context())
                 && super::committed_business_rules(header.execution_context())
                     == super::private_payment_business_rules(rules, self.protocol_commitment),
             "certified block uses a different payment profile"
         );
-        Ok((previous, header))
+        Ok((parent, header))
     }
 
     /// A retained signed payment can supply the complete body of a one-row
