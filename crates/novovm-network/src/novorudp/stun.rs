@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
-/// Give a recent local binding one chance to retain a NAT tuple across
+/// Give a recent same-family local binding one chance to retain its port across
 /// an owner restart. Never use a remote port as a local preference or
 /// override an explicit bind. The caller still owns interface selection,
 /// STUN and authentication; this conveys no mapping or peer authority.
@@ -16,10 +16,10 @@ pub fn bind_after_restart<T>(
     previous_local_port: Option<u16>,
     mut open: impl FnMut(SocketAddr) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if let Some(port) =
-        previous_local_port.filter(|p| *p >= 1024 && bind.is_ipv4() && bind.port() == 0)
-    {
-        match open(SocketAddr::new(bind.ip(), port)) {
+    if let Some(port) = previous_local_port.filter(|p| *p >= 1024 && bind.port() == 0) {
+        let mut preferred = bind;
+        preferred.set_port(port);
+        match open(preferred) {
             Err(error)
                 if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                     matches!(
@@ -511,7 +511,13 @@ mod tests {
     use super::*;
     #[test]
     fn restart_prefers_free_local_socket_and_never_takes_over_busy_port() -> anyhow::Result<()> {
-        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            check_restart(local.parse()?)?;
+        }
+        Ok(())
+    }
+
+    fn check_restart(local: SocketAddr) -> anyhow::Result<()> {
         let open = |addr| Ok(std::net::UdpSocket::bind(addr)?);
         let old = bind_after_restart(local, None, open)?;
         let port = old.local_addr()?.port();

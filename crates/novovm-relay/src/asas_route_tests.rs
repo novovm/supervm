@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn observed_transport_only_labels_the_selected_principal_and_actual_family() {
+    let v4 = Some("192.168.1.2:41234".parse().unwrap());
+    let v6 = Some("[2600::1]:41234".parse().unwrap());
+    assert_eq!(observed_transport(None, "a", v4), None);
+    assert_eq!(observed_transport(Some("a"), "b", v4), None);
+    assert_eq!(observed_transport(Some(""), "", v6), None);
+    assert_eq!(observed_transport(Some("a"), "a", v4), Some("udp4"));
+    assert_eq!(observed_transport(Some("a"), "a", v6), Some("udp6"));
+    assert_eq!(observed_transport(Some("a"), "a", None), Some("carrier"));
+}
+
 use crate::transport_identity::component_fixture as identity;
 use novovm_network::{
     native_application::{

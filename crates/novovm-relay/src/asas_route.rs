@@ -32,6 +32,24 @@ pub const STREAM: u64 = u64::from_be_bytes(*b"NVASAS01");
 pub fn domain() -> [u8; 32] {
     Sha256::digest(b"novonet.application.asas.v1\0").into()
 }
+
+// Opt-in correlation for one authenticated principal. Never log its name,
+// peer identifier or network address.
+fn observed_transport(
+    target: Option<&str>,
+    principal: &str,
+    source: Option<std::net::SocketAddr>,
+) -> Option<&'static str> {
+    if principal.is_empty() || target != Some(principal) {
+        return None;
+    }
+    Some(match source {
+        Some(std::net::SocketAddr::V4(_)) => "udp4",
+        Some(std::net::SocketAddr::V6(_)) => "udp6",
+        None => "carrier",
+    })
+}
+
 fn timing(event: &str, operation: &str, result: &str) {
     novovm_network::native_application::timing::record(
         "router",
@@ -604,6 +622,22 @@ impl RouteDriverV1 {
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
                     if value["ucaLogin"]["status"] == "authenticated" {
+                        if value["remoteRouteReady"] == true && work.peer.is_current() {
+                            static TARGET: std::sync::OnceLock<Option<String>> =
+                                std::sync::OnceLock::new();
+                            let target = TARGET
+                                .get_or_init(|| std::env::var("NOVOVM_ASAS_TIMING_PRINCIPAL").ok());
+                            if let Some(path) = observed_transport(
+                                target.as_deref(),
+                                &work.principal,
+                                work.peer.authenticated_udp_source(),
+                            ) {
+                                novovm_network::native_application::timing::record(
+                                    "target",
+                                    format_args!("authenticated capabilities ready path={path}"),
+                                );
+                            }
+                        }
                         // The listener's observation can arrive during the worker read.
                         // Login consumes the offer only on an actual return probe.
                         if locator && subscribe && work.peer.authenticated_udp_source().is_none() {

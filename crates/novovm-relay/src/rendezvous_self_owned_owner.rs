@@ -448,10 +448,29 @@ impl TlsListenerConfig {
     }
 }
 
-fn last_dynamic_port(root: &Path) -> Option<u16> {
-    let bytes = read_bounded(&root.join("asas-status.json"), 4096).ok()?;
-    let status: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    u16::try_from(status.get("dynamicLocalPort")?.as_u64()?).ok()
+#[derive(Default, Deserialize)]
+struct LocalPorts {
+    #[serde(rename = "dynamicLocalPort")]
+    v4: Option<u16>,
+    #[serde(rename = "dynamicV6LocalPort")]
+    v6: Option<u16>,
+}
+
+impl LocalPorts {
+    fn load(root: &Path) -> Self {
+        read_bounded(&root.join("asas-status.json"), 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn preferred(&self, addr: SocketAddr) -> Option<u16> {
+        if addr.is_ipv4() {
+            self.v4
+        } else {
+            self.v6
+        }
+    }
 }
 
 // A cache hit can only send the existing empty path probe. It cannot admit a
@@ -1061,12 +1080,12 @@ impl Owner {
         // Carry only the OS-assigned local port through startup/shutdown.
         // Never persist a peer's private IPv4 return path or a STUN result.
         let status = |phase: &str| -> Result<()> {
-            let last_port = last_dynamic_port(&root);
+            let ports = LocalPorts::load(&root);
             atomic(
                 &root.join("asas-status.json"),
                 &serde_json::to_vec(&serde_json::json!({
                     "version":1,"phase":phase,"remoteRouteReady":false,"inferenceVerified":false,
-                    "dynamicLocalPort":last_port
+                    "dynamicLocalPort":ports.v4, "dynamicV6LocalPort":ports.v6
                 }))?,
             )
             .context(FailureStage::AsasPlugin)
@@ -1403,10 +1422,11 @@ impl Owner {
         };
         let native = if let Some(settings) = native_settings {
             use novovm_network::product_rendezvous_owned::NativeMailboxListenerV7;
+            let ports = LocalPorts::load(&config.root);
             let with_application = application.map(|route| {
                 novovm_network::novorudp::stun::bind_after_restart(
                     settings.listen,
-                    last_dynamic_port(&config.root),
+                    ports.preferred(settings.listen),
                     |listen| {
                         NativeMailboxListenerV7::bind_adaptive_with_application(
                             listen,
@@ -1426,9 +1446,10 @@ impl Owner {
                         "locator",
                         format_args!("startup=udp_bound"),
                     );
-                    let mut dynamic_port = (settings.listen.is_ipv4()
-                        && settings.listen.port() == 0
-                        && settings.advertised.port() == 0)
+                    let dynamic = settings.listen.port() == 0 && settings.advertised.port() == 0;
+                    let mut dynamic_port = (settings.listen.is_ipv4() && dynamic)
+                        .then_some(listener.route().address.port());
+                    let dynamic_v6 = (settings.listen.is_ipv6() && dynamic)
                         .then_some(listener.route().address.port());
                     if let Some(handle) = binding.filter(|_| observer_authority.is_some()) {
                         if settings.listen.is_ipv4() {
@@ -1436,11 +1457,7 @@ impl Owner {
                         } else if let Some(ip) =
                             settings.paired_ipv4.filter(|_| discovery.is_some())
                         {
-                            match listener.enable_paired_ipv4(
-                                ip,
-                                last_dynamic_port(&config.root),
-                                handle,
-                            ) {
+                            match listener.enable_paired_ipv4(ip, ports.v4, handle) {
                                 Ok(local) => {
                                     dynamic_port = Some(local.port());
                                     novovm_network::native_application::timing::record(
@@ -1470,7 +1487,7 @@ impl Owner {
                     }
                     let _ = atomic(&config.root.join("asas-status.json"), serde_json::json!({
                         "version":1,"phase":"native_route_bound","remoteRouteReady":true,"inferenceVerified":false,
-                        "dynamicLocalPort":dynamic_port,
+                        "dynamicLocalPort":dynamic_port,"dynamicV6LocalPort":dynamic_v6,
                         "crossDeviceVerified":false,"carrierFallbackReady":false
                     }).to_string().as_bytes());
                     Some(listener)
@@ -3079,6 +3096,27 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&value)?)?;
             assert!(NativeListenerConfig::load(&path).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_ports_are_local_and_never_cross_families() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = &fixture.0.root;
+        let path = root.join("asas-status.json");
+        let v4 = "192.168.1.2:0".parse()?;
+        let v6 = "[2600::1]:0".parse()?;
+        std::fs::write(&path, br#"{"dynamicLocalPort":43001,"version":1}"#)?;
+        let old = LocalPorts::load(root);
+        assert_eq!(old.preferred(v4), Some(43001));
+        assert_eq!(old.preferred(v6), None);
+        std::fs::write(
+            &path,
+            br#"{"dynamicLocalPort":43002,"dynamicV6LocalPort":43003}"#,
+        )?;
+        let both = LocalPorts::load(root);
+        assert_eq!(both.preferred(v4), Some(43002));
+        assert_eq!(both.preferred(v6), Some(43003));
         Ok(())
     }
 
