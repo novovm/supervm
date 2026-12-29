@@ -106,6 +106,7 @@ async fn udp_runtime_failure_withdraws_locator_and_preserves_live_carrier() -> R
         observers: None,
         link: mailbox_link(endpoint, false)?,
         readiness,
+        paired_readiness: None,
         connection_ceiling: route.max_connections,
         wire_ceiling: Some(route.max_bytes_per_minute),
         bound_address: route.address,

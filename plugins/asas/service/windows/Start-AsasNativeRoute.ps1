@@ -29,6 +29,7 @@ function Test-PublicRouteV6([ipaddress]$Address) {
 
 function Get-RouteEndpoint {
     $script:tentative = $false
+    $script:pairedIPv4 = $null
     $nic = Get-NetAdapter -Physical | Where-Object {
         $_.InterfaceGuid -eq $AdapterId.ToString('B') -and $_.Status -eq 'Up'
     }
@@ -40,18 +41,25 @@ function Get-RouteEndpoint {
             (Test-PublicRouteV6 $_.IPAddress) -and
             $_.SuffixOrigin -in 'Link','Manual','WellKnown','Dhcp'
         } | Sort-Object IPAddress | Select-Object -First 1
-    if ($ip) { return "[$($ip.IPAddress)]:$Port" }
+    $primary = if ($ip) { "[$($ip.IPAddress)]:$Port" }
+    # Explicit port policies keep their original single binding.
+    if ($primary -and $Port) { return $primary }
     # Only the enrolled discovery owner can observe the bound UDP socket and
     # publish its public mapping. Never substitute an arbitrary virtual adapter.
     $ownerRoot = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).root
     if (!$ownerRoot -or ![IO.Path]::IsPathRooted($ownerRoot) -or
-        !(Test-Path -LiteralPath (Join-Path $ownerRoot 'asas-discovery.json') -PathType Leaf)) { return }
+        !(Test-Path -LiteralPath (Join-Path $ownerRoot 'asas-discovery.json') -PathType Leaf)) { return $primary }
     $v4 = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object {
+            if ($_.AddressState -eq 'Tentative') { $script:tentative = $true }
             $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
             $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)' -and
             $_.SuffixOrigin -in 'Manual','Dhcp','Link','WellKnown'
         } | Sort-Object IPAddress | Select-Object -First 1
+    if ($primary) {
+        if ($v4) { $script:pairedIPv4 = [string]$v4.IPAddress }
+        return $primary
+    }
     if ($v4) { return "$($v4.IPAddress):$Port" }
 }
 
@@ -127,7 +135,7 @@ if ($InspectOnly) {
                 (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256 -ErrorAction Stop).Hash
         } catch { $sameLauncher = $null }
     }
-    [pscustomobject]@{endpoint=$endpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks; selectedListenerOwned=$listening; rootLauncherMatches=$sameLauncher}
+    [pscustomobject]@{endpoint=$endpoint; pairedIPv4Candidate=$script:pairedIPv4; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks; selectedListenerOwned=$listening; rootLauncherMatches=$sameLauncher}
     return
 }
 
@@ -176,6 +184,7 @@ $restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
 $child = $null
 $bound = $null
+$boundV4 = $null
 try {
     $guard = [IO.File]::Open((Join-Path $Root '.route-supervisor'),'OpenOrCreate','ReadWrite','None')
     Register-ObjectEvent ([Net.NetworkInformation.NetworkChange]) NetworkAddressChanged -SourceIdentifier asas.ip
@@ -187,6 +196,7 @@ try {
     $waiting = $false
     while ($true) {
         $next = Get-RouteEndpoint
+        $nextV4 = $script:pairedIPv4
         # A link-up notification can precede DHCP/DAD completion. Don't depend
         # on a second notification, or let unrelated task writes defer the retry.
         $retry = !$next -or $script:tentative
@@ -195,7 +205,7 @@ try {
                 Add-Content (Join-Path $logs 'native-address.log')
         }
         $waiting = !$next
-        $pending = $child -and $next -and $bound -ne $next
+        $pending = $child -and $next -and ($bound -ne $next -or $boundV4 -ne $nextV4)
         # Arm before checking idle so completion cannot fall between the two.
         # Normal task writes need no wakeups on a stable route.
         $files.EnableRaisingEvents = [bool]$pending
@@ -203,7 +213,8 @@ try {
             # Only recycle this launcher's own route on confirmed address replacement.
             # Reading the task history can outlast a DHCP or IPv6 change.
             # Keep the current owner and timed retry if the target vanished.
-            if ((Get-RouteEndpoint) -eq $next -and (Test-RouteIdle) -and !$child.HasExited) {
+            if ((Get-RouteEndpoint) -eq $next -and $script:pairedIPv4 -eq $nextV4 -and
+                (Test-RouteIdle) -and !$child.HasExited) {
                 $child.Kill()
                 $child.WaitForExit()
                 Unregister-Event asas.exit
@@ -227,11 +238,14 @@ try {
             }
             $seenBroker = $false
             $uptime = [Diagnostics.Stopwatch]::StartNew()
-            $spec = @{version=1; listen=$next; advertised=$next} | ConvertTo-Json -Compress
+            $settings = @{version=1; listen=$next; advertised=$next}
+            if ($nextV4) { $settings.paired_ipv4 = $nextV4 }
+            $spec = $settings | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($policy,$spec)
             & $exe --set-self-owned-native $config $policy | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Native listener policy rejected' }
             $bound = $next
+            $boundV4 = $nextV4
             $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
                 -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
                 -RedirectStandardError (Join-Path $logs 'route.stderr.log')

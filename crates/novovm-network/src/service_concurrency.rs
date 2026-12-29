@@ -398,11 +398,25 @@ impl ServiceConcurrencyV1 {
     /// A borrowed link's send/receive buffers share one aggregate owner pool.
     /// Existing leases survive shrink; no new lease can exceed the new budget.
     pub fn try_reserve_transport(self: &Arc<Self>) -> Option<ServiceTransportPermitV1> {
+        self.try_reserve_transport_frames(0)
+    }
+
+    /// A combined application and mailbox transport cannot start with a
+    /// partial frame on either lane. Charge both directions to the existing
+    /// shared pool before opening the link, including under memory pressure.
+    pub(crate) fn try_reserve_transport_frames(
+        self: &Arc<Self>,
+        per_direction: usize,
+    ) -> Option<ServiceTransportPermitV1> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let limits = Self::snapshot_locked(&s);
         // One extra share belongs to the owner's shared UDP listener.
-        let share = limits.transport_bytes / limits.connection_limit.saturating_add(1);
-        if share < 2 || share > limits.transport_bytes.saturating_sub(s.transport_bytes) {
+        let share = (limits.transport_bytes / limits.connection_limit.saturating_add(1))
+            .max(per_direction.saturating_mul(2));
+        if per_direction > limits.retained_bytes
+            || share < 2
+            || share > limits.transport_bytes.saturating_sub(s.transport_bytes)
+        {
             s.demand = true;
             return None;
         }

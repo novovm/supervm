@@ -588,6 +588,9 @@ impl AsasReturnHints {
 pub struct NativeListenerConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_paths: Vec<SocketAddr>,
+    // Local interface only. Never serialize an IPv4 NAT guess into a locator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_ipv4: Option<std::net::Ipv4Addr>,
     pub version: u8,
     pub listen: SocketAddr,
     pub advertised: SocketAddr,
@@ -611,6 +614,23 @@ impl NativeListenerConfig {
                 && !matches!(self.listen, SocketAddr::V6(a) if a.scope_id() != 0 || a.flowinfo() != 0),
             "native listener address bounds"
         );
+        if let Some(ip) = self.paired_ipv4 {
+            ensure!(
+                self.listen.is_ipv6()
+                    && self.listen == self.advertised
+                    && self.listen.port() == 0
+                    && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(
+                        SocketAddr::new(self.listen.ip(), 1)
+                    )
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_link_local()
+                    && !ip.is_broadcast()
+                    && (1..224).contains(&ip.octets()[0]),
+                "paired IPv4 requires a local unicast source and dynamic public IPv6 listener"
+            );
+        }
         ensure!(
             self.return_paths.iter().all(|addr| self.listen.is_ipv6()
                 && addr.is_ipv6()
@@ -1117,10 +1137,27 @@ impl Owner {
             hints.restore_and_prune(&path, owner, &allowed, now);
             let (tx, rx) = tokio::sync::watch::channel(hints.live_paths(now));
             resume = Some(rx);
-            driver.observe_udp_login(move |id, addr| {
+            // The IPv6 store must never persist an IPv4 NAT coordinate. Keep
+            // the same one-use return opportunity as on a pure IPv4 listener.
+            let mut volatile_v4 = self
+                .policy
+                .native_listener
+                .as_ref()
+                .and_then(|cfg| cfg.paired_ipv4)
+                .map(|_| AsasReturnHints::default());
+            driver.observe_route_login(move |id, source| {
                 let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else {
                     return;
                 };
+                if let Some(path) = volatile_v4
+                    .as_mut()
+                    .and_then(|v4| v4.ipv4_return(id, principal, source, now))
+                {
+                    let mut paths = hints.live_paths(now);
+                    paths.push(path);
+                    tx.send_replace(paths);
+                }
+                let Some(addr) = source else { return };
                 if !hints.remember(id, principal, addr, now) {
                     return;
                 }
@@ -1389,10 +1426,37 @@ impl Owner {
                         "locator",
                         format_args!("startup=udp_bound"),
                     );
-                    if let Some(handle) = binding
-                        .filter(|_| settings.listen.is_ipv4() && observer_authority.is_some())
-                    {
-                        listener.enable_binding_hints(handle)?;
+                    let mut dynamic_port = (settings.listen.is_ipv4()
+                        && settings.listen.port() == 0
+                        && settings.advertised.port() == 0)
+                        .then_some(listener.route().address.port());
+                    if let Some(handle) = binding.filter(|_| observer_authority.is_some()) {
+                        if settings.listen.is_ipv4() {
+                            listener.enable_binding_hints(handle)?;
+                        } else if let Some(ip) =
+                            settings.paired_ipv4.filter(|_| discovery.is_some())
+                        {
+                            match listener.enable_paired_ipv4(
+                                ip,
+                                last_dynamic_port(&config.root),
+                                handle,
+                            ) {
+                                Ok(local) => {
+                                    dynamic_port = Some(local.port());
+                                    novovm_network::native_application::timing::record(
+                                        "locator",
+                                        format_args!("startup=paired_ipv4_bound"),
+                                    );
+                                }
+                                Err(error) => {
+                                    // DHCP can move between address selection and bind.
+                                    // Preserve the primary socket and the authorized relay.
+                                    let kind =
+                                        error.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                                    eprintln!("ASAS paired IPv4 binding unavailable: {kind:?}");
+                                }
+                            }
+                        }
                     }
                     if settings.return_paths.is_empty() {
                         if let Some(rx) = resume {
@@ -1406,8 +1470,7 @@ impl Owner {
                     }
                     let _ = atomic(&config.root.join("asas-status.json"), serde_json::json!({
                         "version":1,"phase":"native_route_bound","remoteRouteReady":true,"inferenceVerified":false,
-                        "dynamicLocalPort":(settings.listen.is_ipv4() && settings.listen.port()==0
-                            && settings.advertised.port()==0).then_some(listener.route().address.port()),
+                        "dynamicLocalPort":dynamic_port,
                         "crossDeviceVerified":false,"carrierFallbackReady":false
                     }).to_string().as_bytes());
                     Some(listener)
@@ -2222,6 +2285,7 @@ mod tests {
 
     fn settings() -> NativeListenerConfig {
         NativeListenerConfig {
+            paired_ipv4: None,
             return_paths: Vec::new(),
             version: 1,
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -3015,6 +3079,36 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&value)?)?;
             assert!(NativeListenerConfig::load(&path).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_ipv4_preserves_the_primary_and_rejects_ambiguous_sources() -> Result<()> {
+        let mut listener = settings();
+        listener.paired_ipv4 = Some("192.168.1.2".parse()?);
+        assert!(listener.validate().is_err());
+        listener.listen = "[2600::3]:0".parse()?;
+        listener.advertised = listener.listen;
+        listener.validate()?;
+        let saved = serde_json::to_vec(&listener)?;
+        assert_eq!(
+            serde_json::from_slice::<NativeListenerConfig>(&saved)?,
+            listener
+        );
+        for ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.0.2",
+            "224.0.0.2",
+            "255.255.255.255",
+        ] {
+            let mut invalid = listener.clone();
+            invalid.paired_ipv4 = Some(ip.parse()?);
+            assert!(invalid.validate().is_err());
+        }
+        listener.listen.set_port(1025);
+        listener.advertised = listener.listen;
+        assert!(listener.validate().is_err());
         Ok(())
     }
 

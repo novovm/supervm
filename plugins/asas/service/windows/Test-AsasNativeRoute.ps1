@@ -158,6 +158,21 @@ throw 'Finished route observation'
     'Task protection and terminal status checks passed'
     $ipv4Only = $false
     if ((Read-TestRoute).endpoint -ne '[2600::3]:12345') { throw 'IPv6 preference lost' }
+    if ((Read-TestRoute).pairedIPv4Candidate) { throw 'Unexpected second socket for fixed port' }
+    $dual = Read-TestRoute -Dynamic
+    if ($dual.endpoint -ne '[2600::3]:0' -or $dual.pairedIPv4Candidate -ne '192.168.1.8') {
+        throw 'Dual-stack launcher missed the same physical IPv4 interface'
+    }
+    try {
+        & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter
+        throw 'Unexpected dual-stack launch'
+    } catch {
+        if ($_.Exception.Message -ne 'Finished route observation') { throw }
+    }
+    $spec = Get-Content -LiteralPath (Join-Path $root 'native-listener.json') -Raw | ConvertFrom-Json
+    if ($spec.listen -ne '[2600::3]:0' -or $spec.advertised -ne $spec.listen -or
+        $spec.paired_ipv4 -ne '192.168.1.8') { throw 'Private IPv4 must not replace the advertised route' }
+    'Paired IPv4 selected alongside public IPv6 for dynamic ASAS sockets'
     'Discovery-gated IPv4 fallback and IPv6 preference passed'
     'Missing adapter, link-local retry and recovery to absolute listener policy passed'
 

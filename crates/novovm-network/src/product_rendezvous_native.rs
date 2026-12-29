@@ -80,7 +80,7 @@ struct Pending {
 }
 
 enum Readiness<'a> {
-    Udp(tokio::net::UdpSocket),
+    Udp(tokio::net::UdpSocket, Option<tokio::net::UdpSocket>),
     Carrier(NativeCarrierPump<'a>),
 }
 
@@ -133,7 +133,7 @@ pub(super) fn listener_io_unavailable(error: &anyhow::Error) -> bool {
 impl Readiness<'_> {
     fn link_error(&self, error: anyhow::Error) -> anyhow::Error {
         match self {
-            Self::Udp(_) => mark_udp_io_failure(error),
+            Self::Udp(..) => mark_udp_io_failure(error),
             Self::Carrier(_) => error,
         }
     }
@@ -151,10 +151,23 @@ impl Readiness<'_> {
 
     async fn ready(&mut self, peek: &mut [u8]) -> Result<()> {
         match self {
-            Self::Udp(readiness) => {
+            Self::Udp(readiness, paired) => {
                 // Windows may surface stale UDP ICMP errors on this clone;
                 // NativeEndpoint classifies/consumes the transport condition.
-                if let Err(error) = readiness.peek_from(peek).await {
+                // Share the full-size peek buffer. A short buffer can cause
+                // WSAEMSGSIZE on a perfectly valid handshake fragment.
+                let ready = std::future::poll_fn(|cx| {
+                    let mut buf = tokio::io::ReadBuf::new(peek);
+                    let first = readiness.poll_peek_from(cx, &mut buf);
+                    if first.is_pending() {
+                        if let Some(ipv4) = paired.as_ref() {
+                            return ipv4.poll_peek_from(cx, &mut buf);
+                        }
+                    }
+                    first
+                })
+                .await;
+                if let Err(error) = ready {
                     match error.kind() {
                         std::io::ErrorKind::ConnectionReset
                         | std::io::ErrorKind::ConnectionRefused
@@ -199,6 +212,20 @@ pub(crate) fn mailbox_link_with_resources(
 ) -> Result<NativeObjectLink> {
     mailbox_link_with_application(endpoint, reliable_carrier, concurrency, transport, None)
 }
+fn reserve_link_transport(
+    owner: &Arc<ServiceConcurrencyV1>,
+    application: Option<&NativeApplicationRouteV1>,
+) -> Result<ServiceTransportPermitV1> {
+    let minimum = if application.is_some() {
+        LIMITS.wire_bytes + crate::native_application::MAX_WIRE_BYTES
+    } else {
+        0
+    };
+    owner
+        .try_reserve_transport_frames(minimum)
+        .context(NativeMailboxResourcesUnavailableV1)
+}
+
 pub(crate) fn mailbox_link_with_application(
     endpoint: NativeEndpoint,
     reliable_carrier: bool,
@@ -402,10 +429,7 @@ pub(super) async fn serve_carrier_with_application(
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(stream, channel, streams)?;
     let transport = concurrency
         .as_ref()
-        .map(|c| {
-            c.try_reserve_transport()
-                .context(NativeMailboxResourcesUnavailableV1)
-        })
+        .map(|c| reserve_link_transport(c, application.as_ref()))
         .transpose()?;
     serve_link_with_application(
         mailbox_link_with_application(
@@ -430,6 +454,7 @@ pub(super) async fn serve_carrier_with_application(
 pub struct NativeMailboxListenerV7 {
     link: NativeObjectLink,
     readiness: tokio::net::UdpSocket,
+    paired_readiness: Option<tokio::net::UdpSocket>,
     route: NativeMailboxEndpointV7,
     bound_address: SocketAddr,
     observation: Option<Observation>,
@@ -446,7 +471,44 @@ pub struct NativeMailboxListenerV7 {
     )>,
 }
 impl NativeMailboxListenerV7 {
+    /// Bind the owner's selected IPv4 interface for paired traversal. Only the
+    /// primary endpoint can enter the public record. The second socket is
+    /// polled by the same link, never by an independent STUN or data reader.
+    pub fn enable_paired_ipv4(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+        previous_port: Option<u16>,
+        handle: crate::novorudp::stun::Mapping,
+    ) -> Result<SocketAddr> {
+        ensure!(
+            self.application.is_some()
+                && self.paired_readiness.is_none()
+                && self.bound_address.is_ipv6()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+                && !ip.is_link_local()
+                && ip.is_loopback() == self.bound_address.ip().is_loopback(),
+            "invalid paired IPv4 listener"
+        );
+        let socket = crate::novorudp::stun::bind_after_restart(
+            SocketAddr::new(ip.into(), 0),
+            previous_port,
+            |addr| Ok(UdpSocket::bind(addr)?),
+        )?;
+        let bound = socket.local_addr()?;
+        socket.set_nonblocking(true)?;
+        let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
+        self.link.attach_paired_ipv4(socket, handle)?;
+        self.paired_readiness = Some(readiness);
+        Ok(bound)
+    }
+
     pub fn enable_binding_hints(&mut self, handle: crate::novorudp::stun::Mapping) -> Result<()> {
+        ensure!(
+            self.paired_readiness.is_none(),
+            "paired binding already active"
+        );
         self.link.enable_binding_hints(handle)
     }
     /// Optional locally provisioned public destinations for stateful IPv6 edges.
@@ -746,10 +808,7 @@ impl NativeMailboxListenerV7 {
         }
         let transport = concurrency
             .as_ref()
-            .map(|c| {
-                c.try_reserve_transport()
-                    .context(NativeMailboxResourcesUnavailableV1)
-            })
+            .map(|c| reserve_link_transport(c, application.as_ref()))
             .transpose()?;
         let link = mailbox_link_with_application(
             endpoint,
@@ -761,6 +820,7 @@ impl NativeMailboxListenerV7 {
         Ok(Self {
             link,
             readiness,
+            paired_readiness: None,
             route,
             bound_address,
             observation: None,
@@ -925,6 +985,7 @@ impl NativeMailboxListenerV7 {
         let Self {
             link,
             readiness,
+            paired_readiness,
             stop,
             transport: _transport,
             application,
@@ -937,7 +998,7 @@ impl NativeMailboxListenerV7 {
         let concurrency = slots.controller().or_else(|| self.concurrency.clone());
         serve_link_with_application(
             link,
-            Readiness::Udp(readiness),
+            Readiness::Udp(readiness, paired_readiness),
             service,
             &stop,
             Admission::Udp {

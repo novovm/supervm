@@ -115,7 +115,7 @@ async fn drained_network_hash_progress_starts_real_work_without_idle_timer() -> 
 
     let stop = AtomicBool::new(false);
     let admission = AdaptiveAdmissionV1::new(1, None, AdmissionKind::Inbound, 1);
-    let readiness = Readiness::Udp(tokio::net::UdpSocket::from_std(readiness_socket)?);
+    let readiness = Readiness::Udp(tokio::net::UdpSocket::from_std(readiness_socket)?, None);
     // Start with a fresh cooperative budget; no timer is advanced or awaited
     // between this single poll of the production owner and the observation.
     tokio::task::yield_now().await;

@@ -1062,6 +1062,25 @@ impl NativeEndpoint {
         ));
         Ok(())
     }
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn attach_paired_ipv4(
+        &mut self,
+        socket: std::net::UdpSocket,
+        handle: super::stun::Mapping,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.accepts_clients()
+                && self.peer_count() == 0
+                && self.stun.is_none()
+                && self.local_addr()?.is_ipv6()
+                && socket.local_addr()?.is_ipv4(),
+            "paired IPv4 requires an unused IPv6 listener"
+        );
+        socket.set_nonblocking(true)?;
+        self.io = Arc::new(super::carrier::PairedIpv4Io::new(self.io.clone(), socket));
+        self.stun = Some(super::stun::Bindings::new(handle, true));
+        Ok(())
+    }
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.io.local_udp_addr()?)
     }

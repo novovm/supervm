@@ -1,4 +1,4 @@
-//! One native socket with separately bounded object lanes. Reuses the original
+//! One native endpoint with separately bounded object lanes. Reuses the original
 //! handshake, frame, window repair, pacing and reassembly implementations.
 //! No body encoding/decoding, business execution, consensus rules or worker.
 use super::{
@@ -260,8 +260,23 @@ type ReturnUpdates = (
     u64,
 );
 
+fn eligible_return_hint(
+    primary_v4: bool,
+    paired_ipv4: bool,
+    addr: std::net::SocketAddr,
+    expiry: u64,
+    wall_ms: u64,
+) -> bool {
+    expiry > wall_ms
+        && (addr.is_ipv4() == primary_v4 || (addr.is_ipv4() && paired_ipv4))
+        && (!addr.is_ipv4() || expiry <= wall_ms.saturating_add(60_000))
+        && addr.port() >= 1024
+        && crate::endpoint_observation::is_public_observed_endpoint_v2(addr)
+}
+
 pub struct NativeObjectLink {
     pub(crate) return_updates: Option<ReturnUpdates>,
+    paired_ipv4: bool,
     endpoint: NativeEndpoint,
     lanes: BTreeMap<u64, Lane>,
     streams: Vec<u64>,
@@ -285,6 +300,16 @@ impl NativeObjectLink {
     #[cfg(feature = "iroh-transport")]
     pub fn enable_binding_hints(&mut self, handle: super::stun::Mapping) -> Result<()> {
         self.endpoint.enable_binding_hints(handle)
+    }
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn attach_paired_ipv4(
+        &mut self,
+        socket: std::net::UdpSocket,
+        handle: super::stun::Mapping,
+    ) -> Result<()> {
+        self.endpoint.attach_paired_ipv4(socket, handle)?;
+        self.paired_ipv4 = true;
+        Ok(())
     }
     pub fn new(
         endpoint: NativeEndpoint,
@@ -349,6 +374,7 @@ impl NativeObjectLink {
         Ok(Self {
             ack_trace: super::diagnostics::ack_trace::Trace::open(&streams),
             return_updates: None,
+            paired_ipv4: false,
             endpoint,
             lanes,
             streams,
@@ -1084,7 +1110,7 @@ impl NativeObjectLink {
         Ok(accepted)
     }
     pub fn poll(&mut self, wall_ms: u64, now: Instant, quantum: usize) -> Result<NativeLinkPoll> {
-        // Keep one socket and the endpoint's existing wire budget and cadence.
+        // Use only bound families, within the same wire budget and cadence.
         if let Some((updates, next_expiry)) = &mut self.return_updates {
             match updates.has_changed() {
                 Err(_) => {
@@ -1092,16 +1118,12 @@ impl NativeObjectLink {
                     self.return_updates = None;
                 }
                 changed if matches!(changed, Ok(true)) || wall_ms >= *next_expiry => {
-                    let ipv4 = self.endpoint.local_addr()?.is_ipv4();
+                    let primary_v4 = self.endpoint.local_addr()?.is_ipv4();
                     let snapshot = updates.borrow_and_update();
                     *next_expiry = u64::MAX;
                     let mut paths = Vec::new();
                     for &(addr, expiry) in snapshot.iter() {
-                        if expiry > wall_ms
-                            && addr.is_ipv4() == ipv4
-                            && (!ipv4 || expiry <= wall_ms.saturating_add(60_000))
-                            && addr.port() >= 1024
-                            && crate::endpoint_observation::is_public_observed_endpoint_v2(addr)
+                        if eligible_return_hint(primary_v4, self.paired_ipv4, addr, expiry, wall_ms)
                         {
                             *next_expiry = (*next_expiry).min(expiry);
                             paths.push(addr);

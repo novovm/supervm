@@ -1363,3 +1363,19 @@ fn partial_done_after_eviction(expire: bool) -> Result<()> {
     assert_eq!(server.session_id(0), session);
     Ok(())
 }
+#[test]
+fn paired_ipv4_return_requires_bound_socket_and_short_public_hint() {
+    use super::eligible_return_hint as accept;
+    let v4 = "8.8.8.8:43177".parse().unwrap();
+    let v6 = "[2606:4700::1]:43177".parse().unwrap();
+    assert!(!accept(false, false, v4, 60_001, 1));
+    assert!(accept(false, true, v4, 60_001, 1));
+    assert!(accept(true, false, v4, 60_001, 1));
+    assert!(!accept(false, true, v4, 60_002, 1));
+    assert!(!accept(false, true, v4, 1, 1));
+    assert!(accept(false, true, v6, 80_001, 1));
+    assert!(!accept(true, false, v6, 80_001, 1));
+    for address in ["8.8.8.8:443", "192.168.1.2:43177", "100.64.0.2:43177"] {
+        assert!(!accept(false, true, address.parse().unwrap(), 60_001, 1));
+    }
+}

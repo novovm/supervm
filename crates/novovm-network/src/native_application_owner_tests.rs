@@ -14,6 +14,43 @@ use std::sync::atomic::AtomicUsize;
 const APP: u64 = u64::from_be_bytes(*b"NVASAS01");
 const APP_DOMAIN: [u8; 32] = [86; 32];
 
+#[test]
+fn shared_application_reserves_whole_frames_without_overcommitting() -> Result<()> {
+    use crate::service_concurrency::{ResourcePressureV1, ResourceSnapshotV1};
+    let resources = ResourceSnapshotV1 {
+        cpu_parallelism: 32,
+        available_memory_bytes: 256 * 1024 * 1024,
+        pressure: ResourcePressureV1::Normal,
+    };
+    let owner = ServiceConcurrencyV1::new(resources);
+    let app = NativeApplicationRouteV1 {
+        stream: APP,
+        domain: APP_DOMAIN,
+        handler: Arc::new(SlowApplication(Arc::default(), Arc::default())),
+    };
+    let minimum = LIMITS.wire_bytes + crate::native_application::MAX_WIRE_BYTES;
+    let budget = owner.snapshot();
+    assert!(budget.transport_bytes / (budget.connection_limit + 1) / 2 < minimum);
+    let mut permits = Vec::new();
+    for _ in 0..budget.transport_bytes / (minimum * 2) {
+        let permit = reserve_link_transport(&owner, Some(&app))?;
+        assert_eq!(permit.bytes_per_direction(), minimum);
+        permits.push(permit);
+    }
+    assert!(!permits.is_empty());
+    assert!(reserve_link_transport(&owner, Some(&app)).is_err());
+    assert!(owner.snapshot().reserved_transport_bytes <= budget.transport_bytes);
+    drop(permits);
+    assert_eq!(owner.snapshot().reserved_transport_bytes, 0);
+    owner.update_resources(ResourceSnapshotV1 {
+        available_memory_bytes: 16 * 1024 * 1024,
+        ..resources
+    });
+    assert!(reserve_link_transport(&owner, Some(&app)).is_err());
+    assert_eq!(owner.snapshot().reserved_transport_bytes, 0);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn shared_application_survives_two_authenticated_carrier_connections() -> Result<()> {
     use crate::{
@@ -225,6 +262,16 @@ impl NativeApplicationHandlerV1 for SlowApplication {
 #[tokio::test(flavor = "current_thread")]
 async fn application_and_mailbox_share_the_real_listener_without_blocking_each_other() -> Result<()>
 {
+    exercise_application_listener(false, false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paired_ipv4_uses_the_same_authenticated_listener_and_keeps_ipv6() -> Result<()> {
+    exercise_application_listener(true, true).await?;
+    exercise_application_listener(true, false).await
+}
+
+async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let server_key = crate::test_identity::key(87);
     let client_key = crate::test_identity::key(88);
@@ -241,17 +288,39 @@ async fn application_and_mailbox_share_the_real_listener_without_blocking_each_o
         domain: APP_DOMAIN,
         handler: Arc::new(SlowApplication(calls.clone(), gate.clone())),
     };
-    let listener = NativeMailboxListenerV7::bind_adaptive_with_application(
-        "127.0.0.1:0".parse()?,
-        "127.0.0.1:0".parse()?,
+    let primary = if dual { "[::1]:0" } else { "127.0.0.1:0" };
+    let mut listener = NativeMailboxListenerV7::bind_adaptive_with_application(
+        primary.parse()?,
+        primary.parse()?,
         server_key.clone(),
         stop.clone(),
         (Some(4), Some(64 * 1024 * 1024)),
         controller.clone(),
         route.clone(),
     )?;
-    let server_address = listener.route().address;
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let mut server_address = listener.route().address;
+    if dual {
+        let local = std::net::Ipv4Addr::LOCALHOST;
+        let occupied = UdpSocket::bind((local, 0))?;
+        let paired = listener.enable_paired_ipv4(
+            local,
+            Some(occupied.local_addr()?.port()),
+            Default::default(),
+        )?;
+        assert_ne!(paired, occupied.local_addr()?);
+        assert_eq!(listener.route().address, server_address);
+        assert!(listener
+            .enable_paired_ipv4(local, None, Default::default())
+            .is_err());
+        if use_ipv4 {
+            server_address = paired;
+        }
+    }
+    let socket = UdpSocket::bind(if server_address.is_ipv4() {
+        "127.0.0.1:0"
+    } else {
+        "[::1]:0"
+    })?;
     let endpoint = NativeEndpoint::connect_clients(
         socket,
         client_key,
@@ -328,7 +397,7 @@ async fn application_and_mailbox_share_the_real_listener_without_blocking_each_o
     };
     let server_run = serve_link_with_application(
         listener.link,
-        Readiness::Udp(listener.readiness),
+        Readiness::Udp(listener.readiness, listener.paired_readiness),
         &service,
         &stop,
         Admission::Udp {

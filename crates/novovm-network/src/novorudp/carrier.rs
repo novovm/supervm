@@ -99,6 +99,59 @@ pub trait NativeDatagramIo: Send + Sync {
     }
 }
 
+/// Two physical sockets on one listener. The primary socket is still the only
+/// source of directory observations. IPv4 is used for private paired probes
+/// and their data, under the same handshakes, replay state and wire budget.
+#[cfg(feature = "iroh-transport")]
+pub(crate) struct PairedIpv4Io {
+    primary: std::sync::Arc<dyn NativeDatagramIo>,
+    ipv4: UdpSocket,
+    ipv4_first: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "iroh-transport")]
+impl PairedIpv4Io {
+    pub(crate) fn new(primary: std::sync::Arc<dyn NativeDatagramIo>, ipv4: UdpSocket) -> Self {
+        Self {
+            primary,
+            ipv4,
+            ipv4_first: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+impl NativeDatagramIo for PairedIpv4Io {
+    fn local_udp_addr(&self) -> io::Result<SocketAddr> {
+        self.primary.local_udp_addr()
+    }
+
+    fn try_send(&self, bytes: &[u8], route: NativeRoute) -> io::Result<usize> {
+        if matches!(route, NativeRoute::Udp(a) if a.is_ipv4()) {
+            self.ipv4.try_send(bytes, route)
+        } else {
+            self.primary.try_send(bytes, route)
+        }
+    }
+
+    fn try_receive(&self, buffer: &mut [u8]) -> io::Result<Option<(usize, NativeRoute)>> {
+        // Alternate the first read so a busy family cannot starve its peer.
+        let (first, second): (&dyn NativeDatagramIo, &dyn NativeDatagramIo) = if self
+            .ipv4_first
+            .fetch_xor(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            (&self.ipv4, self.primary.as_ref())
+        } else {
+            (self.primary.as_ref(), &self.ipv4)
+        };
+        match first.try_receive(buffer) {
+            Ok(None) => second.try_receive(buffer),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => second.try_receive(buffer),
+            result => result,
+        }
+    }
+}
+
 /// Only the original transport can prove that its private socket has no other
 /// writer before transferring ownership. Shared public socket entrypoints do
 /// not opt into a socket-wide segmentation setting.
