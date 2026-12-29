@@ -95,3 +95,16 @@ A 端 R22 原账户，未强制物理出口。09:12:00.284 仅点击一次 Conne
 - 09:16:57.680 同档加 --installed-directory-sha256（5adfa924…），added=0，2422 ms directory verified，5422 ms paired-selection、verified-record、native-probe 与 paired-retained，6187 ms carrier-stream，11797 ms carrier-auth 和 ASAS auth carrier login_begin queued，14312 ms 退出 1，stage=login_begin。请按 09:17:09–09:17:12 UTC 对照服务端有无收到登录与设备许可。不能从客户端判定拒绝原因。
 
 未收到 capabilities 成功响应，未达到空闲后重连前提，首连及重连均未通过。没有再次点击、重签、重投、改网络或迁移聊天。
+
+### 双端 H27 后 R22 实测 · 2026-12-29 UTC
+
+C 报告 09:26:43.891 已验 H27。A 使用原设备、新目标原档、R22 随包发现配置 5adfa924 与客户端 309c1e1e。无强制出口或手填地址。前两次时间从拉起进程计，单位 ms。
+
+| UTC | 验签公告可用 | 建流 | 载体认证 | login_begin 回复 | login_complete 回复 | capabilities 就绪 |
+|---|---:|---:|---:|---:|---:|---:|
+| 09:27:08.833 | 3828 | 3859 | 6797 | 21719 | 22797 | 23766 |
+| 09:28:24.179 | 187 | 2156 | 6500 | 8047 | 10000 | 11156 |
+
+两次均为 authorized-carrier-fallback，路径 relay，返回 serverNodeId，正常退出 0。第一轮开始登录至首个回复耗时 14922 ms，不能仅从客户端归因为证明计算。就绪后空闲 50 秒，主动关闭本次 IPC，退出后等 1 秒再启同档。第二轮命中签名缓存。没有观察到原生 UDP 被选中，未证明同网 UDP 不可用。此处测量独立客户端重连，不代表桌面自动恢复。
+
+09:29:08.263 随包 DesktopWorkbench 独立空目录创建新空会话，connectAccount 使用同一已验 ref。目录验签 833 ms，载体回退连接 11590 ms，11626 ms 会话 connected=true，模型列表 1 项，ref 摘要一致，消息数 0。随后正常关闭测试工作台。未变更原默认服务与聊天，未签投、未发模型请求。三次均通过功能验证，均超过 3 秒目标。
