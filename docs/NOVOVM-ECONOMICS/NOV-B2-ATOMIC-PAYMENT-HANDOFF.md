@@ -21,6 +21,27 @@
 - UCA 统一组织 Windows 和 Linux 同源构建、运行库实载、三席审批及四机切换。旧提案和旧票全部停用。保留现行 V16，不锁高度。先核四端安装候选、当时父头、三席新证书与首笔受理条件。证书在原钱包独立复验后才可对实际付款作一次确认。每笔付款按实际提议席投递，日常交易不需要人工三席审批。
 - 首笔终局后由收款钱包验证完整原件、终局头和收款输出 0，第二笔仅使用该实收。独立核验付款前后的原子写集、找零、费用、四席终局和冷重开拒绝重复消费。当前没有这两笔的终局回执，未切换、未签投。禁止用旧库耗时、规划测试或报价冒充实付。
 
+### 2026-12-29 11:30 UTC · V17 已签发，交 UCA 统一切换
+
+技术总监 UCA 3012600 在原 AppContainer 本人确认了一次。Windows 和本机 WSL Linux 分别从原始双平台包独立验签，返回 `director_verified`、两份报告数据逐项相同。核验工具为 SUPERVM `895697484f1d3a7eeb96b4bd4228f42cc6b6e532`，隔离宿主 `eb0276b6`。V16 → V17 签发摘要 `8b83a3f9c2a854837871344642d0d731fbb2838fae3656141d126202210dec2d`，规则摘要 `3a193cc50a18f46956a496819a2b53aa8ee478996c8c53667718d2fcc207ac9d`。签发只覆盖该规则和该版本的两个包，只有当这两者完全不变时才可沿用。验证者验签及共识权重检查保留，付款无须发行者再次签字。
+
+**C 机公开交付目录** `C:/ProgramData/NOVOVM/4342385803560443/public/V17-3012600-8b83a3f9/`。仅含公开材料。发行基线 SUPERVM `4714ff808f14863d9bc6b3762bb1c336d8bbdc9a`，AOEM `684ee91811dcb58c69b6302386059d4bb4741cb1`。Windows 原生 MSVC，Linux x86_64 在 C 的 Ubuntu WSL 编译。两包分别 84、88 个受清单保护的文件，另有清单和校验表。压缩后已逐文件读回核对。
+
+| 文件 | SHA-256 |
+|---|---|
+| DirectorRelease.json（19752 B） | `0dbd662e61dfd6d313a8433be0a9e4ffa7219d32176e4fab3a72f952f54747ca` |
+| novovm-windows-x86_64-4714ff80.zip | `efa9a4bb305461dfa3a3b7b7aef7b3ce8d7d51177a79376c9836cf55e34ec418` |
+| novovm-linux-x86_64-4714ff80.tar.gz | `fcabcd6b261bef35b4b29cf1baf962ea6487a5c9f73ec03fa348410fd9d1b28b` |
+| Windows release-manifest.json | `f30548f2ad30614d8b06f3b36eaae1d7fc6b3b4cafa0c5ae945ade633fc59f98` |
+| Linux release-manifest.json | `7848e1bafbe7bd9498e33a403a3adc1b3821e61838f41facda044aadc205458e` |
+| verified-profile.json | `4b5116489a82944c8eb58573453f55ec0d83de376f72c86ba833b734fedab5e5` |
+| owner-release-verified.json | `b99fc9fdbe7f1d5e37a6b4d65b8310621d6f45fac51db091d2b6909ec057c981` |
+| linux-verified.json | `56244ccc33dde3b7879d141b42fc2fed7cb9655fc2c3656d1bfde2eab8bbfa58` |
+
+**节点交接**。按 [签发与节点验证步骤](../NOVOVM_RELEASE_VERIFICATION.md) 执行。两平台 CLI 的 `prepare-private-payment` 均已根据同一 H26 父检查点和 H27 原头验真，`data` 逐项一致。H27 父的 H28 对象为 `8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e`，不等于签发摘要。原 H27 头 SHA-256 为 `d7fe9b57bcfb203b6ca34fbb5f63aba42505c8045da7be20a829006035f1dbc9`。任何新高度都由各机按原认证链重新取当前父，禁止复用跨父的确认票。
+
+UCA 端按唯一部署分工核四机当前状态，使用已签两包、原库及原受保护验证者配置。核验各端设备选择和预载。对同一父按包内 CLI 的 `--director-release`、`--node-binary`、`--release-manifest` 独立确认、组装并复核，原 V16 前驱完整保留。请通过 Git 返回最新父、公开证书位置与摘要、各端实载和提议席准入回执。交付阶段未改动任何验证节点，尚无 V17 切换或支付终局证据。付款方须经原钱包核同一证书和实时父状态，第二笔只花首笔已认证实收。
+
 ### H27 交接更新 · 3012600 单次签发
 
 本节取代上一节的独立发行者要求和早期三席人工审批描述。机主已选用唯一的技术总监 UCA 3012600 签发网络升级。发布清单和签发包分离，取消独立 OpenSSH 发布身份。构建中的双平台基线为 SUPERVM `4714ff80`，AOEM `684ee918`。本轮只改包外核验脚本和文档，不替换节点、钱包、AOEM、现役签票或密钥。
