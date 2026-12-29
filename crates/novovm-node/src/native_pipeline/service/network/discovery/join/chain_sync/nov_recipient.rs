@@ -655,6 +655,7 @@ impl InstalledNovRecipientState {
     ) -> Result<()> {
         ensure!(
             profile.0.uses_b2()
+                && !profile.0.adaptive_b2()
                 && intent.chain_id == public.chain_id
                 && intent.genesis == public.genesis,
             "B2 grant profile mismatch"

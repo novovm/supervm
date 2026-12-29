@@ -31,6 +31,12 @@ AOEM `nov-b2-wallet` 的 `direct_b2_geometry` 和 `adaptive_b2_verification_key`
 cargo test --locked --offline -p novovm-node --features iroh-transport --lib -- b2_controller_reuse_reserves_inputs_not_signers b2_receipt_width_must_match_the_parent_tier_for_every_payment
 ```
 
+### 宿主收口与构建交接
+
+按 `651908ea` 复查，原 SDK 两个委托读取接口仍接受动态 B2 规则。将它们限定在原固定规则，动态规则调用时直接拒绝，避免旧宿主先要求委托。Windows 在同一次确认里说明付款公钥可关联，不增加第二次批准。
+
+[主线 CI 的格式检查](https://github.com/novovm/supervm/actions/runs/52434318614/job/162201685560)在 `crates/novovm-relay/src/asas_client.rs` 和 `crates/novovm-relay/src/rendezvous_self_owned_owner.rs` 报差异。两文件均未在付款提交中修改，请对应维护方按同一 rustfmt 版本处理。支付文件定向格式检查通过。
+
 ## 历史决定 · 撤下完整控制者验签入电路的激活建议
 
 AOEM `a4a561dd` 和 SUPERVM `c47acd8d` 只保留为已提交的实现记录，停止按这组提交准备 V17 审批和切换。保持现役，不使用旧提案或两步委托回退。一次确认、一次上链是产品要求，不能据此推定已批准扩张电路。

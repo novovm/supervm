@@ -141,6 +141,7 @@ fn confirm(sender: &str, number: &str, intent: &AssetSpendIntentV3) -> Result<()
         intent.not_before_height,
         intent.authorization_epoch
     )?;
+    writeln!(out, "This payment reveals your asset public key. Payments using it can be linked to each other and, for a default account, to your UCA.")?;
     let expected = format!("PAY {number} {}", show(intent.amount));
     writeln!(out, "Type {expected} to confirm, or Enter to cancel.")?;
     out.flush()?;
