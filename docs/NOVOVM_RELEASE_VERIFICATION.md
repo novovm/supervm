@@ -206,6 +206,30 @@ discovery profile. For discovery also include the live `bootstrap` and
 and pin. Never substitute an old pre-registration file. The read-service
 site needs no voting or management credentials.
 
+For an existing profile missing the verified B direct address, the owner
+may opt in with `directory_profile`, the absolute path to the public
+[reviewed directory input](NOVONET_ASAS_ACODE_HANDOFF.md) pinned by
+`directory_profile_sha256` in the release plan. This file supplies only
+missing direct addresses. The chain, genesis, protocol, transport keys,
+endpoint keys and relay lists must match. Local locators, explicit routes,
+verification pins and identity stay in the original profile. Leave this
+option unset for a relay-only policy. The current input adds no G address.
+
+From the original reader account run the following after `prepare-reader`.
+Use the same site, on-disk contacts and existing identity as the follower.
+
+```text
+python3 -IB novovm-upgrade.py verify-discovery --site READER
+```
+
+The signed native client performs one discovery with its normal timeouts.
+The command reports both transport fingerprints, authentication, path
+kind if known and count of signed locators. Partial success returns 1
+with the per-source results. Zero authenticated sources fail in the
+native client. This check does not change how followers handle an outage.
+Verify the authenticated head separately. Do not infer installation or
+state availability from a successful directory response.
+
 The deployment owner runs the installer, then uses the original service
 account's state directory to check the cached headers against the independent
 canonical parent export. Set `XDG_STATE_HOME` to the existing absolute path

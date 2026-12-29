@@ -2,6 +2,8 @@
 
 **V17 五端部署交接**　3012600 已签发 Windows 和 Linux 双平台包。见 [原始终局头、C 机暂存件、原生激活输入及回执要求](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md)。UCA 端统一复核当前父状态，协调 A、B、C、D 四个验证者切换，并分别核验 [B、G 原发现与跟链服务](NOVOVM_RELEASE_VERIFICATION.md#b-and-g-read-services) 的实载版本和最新认证头，原签发摘要以 `8b83a3f9` 开头。
 
+**B/G 定向回执**　[原发布工具](NOVOVM_RELEASE_VERIFICATION.md#b-and-g-read-services) 的 `verify-discovery` 可从已安装读者分别核实两个服务。C 原读者已恢复 B 直连，G 单独使用原中继时等候认证应答超时。请部署端按 [12 月 29 日 16:45 UTC 的原始时间窗](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md) 对照 G 入站及回程。两端均须保留原身份，逐端确认。V17 沿用原签发，由 UCA 端统一核对当前父头、归集原生确认和切换。
+
 首次登记的新规则、公共 SDK 责任和跨端验收见 [UCA 首次原子登记与跨端交接](UCA_ATOMIC_ENROLLMENT_HANDOFF.md)。本文其余开户说明记录现行 V1 链路。
 
 validator-C 维护 SUPERVM `main` 的开户和应用授权节点入口。开户是 UCA 根身份注册，资产账户开户和花费授权沿各自已有契约。NOVOCHAT 与 ASAS 继续分别验证设备持钥，以及同一可信发布状态上的当前权限。

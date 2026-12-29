@@ -1,6 +1,7 @@
 {
   "release": "8b83a3f9c2a854837871344642d0d731fbb2838fae3656141d126202210dec2d",
   "director_sha256": "0dbd662e61dfd6d313a8433be0a9e4ffa7219d32176e4fab3a72f952f54747ca",
+  "directory_profile_sha256": "5adfa9242a387163bba1517485933d60226291145cf1822b368ce57d8bf8673e",
   "director_bytes": 19752,
   "novovm_commit": "4714ff808f14863d9bc6b3762bb1c336d8bbdc9a",
   "aoem_commit": "684ee91811dcb58c69b6302386059d4bb4741cb1",

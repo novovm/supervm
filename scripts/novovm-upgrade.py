@@ -395,7 +395,7 @@ def launch(site, root, directory, issued, config, env):
     return subprocess.run([node, "--foreground-stop"], env=env).returncode
 
 
-READER_ACTIONS = ("prepare-reader", "verify-reader", "run-follower", "run-discovery")
+READER_ACTIONS = ("prepare-reader", "verify-reader", "verify-discovery", "run-follower", "run-discovery")
 
 
 def pinned_config(path, pin):
@@ -411,7 +411,21 @@ def pinned_config(path, pin):
     return value
 
 
-def reader(args, site, directory, result, env):
+def add_direct_contacts(profile, reviewed):
+    """Only fill missing addresses for the same two installed directory identities."""
+    contacts = {verify.octets(s["transport_key"], 1952): s["contact"] for s in reviewed["seeds"]}
+    require(len(contacts) == len(profile["seeds"]) == 2, "Expected two discovery sources")
+    for seed in profile["seeds"]:
+        contact = seed["contact"]
+        approved = contacts.pop(verify.octets(seed["transport_key"], 1952), None)
+        require(approved and contact["endpoint_key"] == approved["endpoint_key"]
+                and contact["relays"] == approved["relays"],
+                "Directory identity or relay differs from original profile")
+        if approved["direct"] and contact["direct"] == []:
+            contact["direct"] = approved["direct"]
+
+
+def reader(args, site, plan, directory, result, env):
     # G and the discovery side of B use the already signed client. They
     # never need a validator configuration, signer, or voting database.
     package = directory / "package"
@@ -419,6 +433,9 @@ def reader(args, site, directory, result, env):
     pins = dict(library=str(core(package)), library_sha256=result["aoem_runtime_sha256"])
     source = Path(site["reader_profile"])
     profile = pinned_config(source, site["reader_profile_sha256"])
+    if "directory_profile" in site:
+        add_direct_contacts(profile, pinned_config(Path(site["directory_profile"]),
+                                                   plan["directory_profile_sha256"]))
     for seed in profile["seeds"]:
         if seed.get("locator"):
             seed["locator"] = str(source.parent / seed["locator"])
@@ -470,13 +487,14 @@ def reader(args, site, directory, result, env):
                     "Reader checkpoint differs from the independently verified parent")
             result.update(height=args.height, parent_sha256=args.parent_sha256)
     else:
-        require(OS == "linux", "Read-service launch requires the original Linux supervisor")
+        require(OS == "linux" or args.action == "verify-discovery",
+                "Read-service launch requires the original Linux supervisor")
         if args.action == "run-discovery":
             require("bootstrap" in site, "Missing original bootstrap configuration")
             required = ("transport.protected", "carrier.protected", "locator.json")
             command = [bootstrap, "run-discovery-bootstrap", boot_pin]
         else:
-            base = Path(os.environ["XDG_STATE_HOME"])
+            base = Path(os.environ["LOCALAPPDATA" if OS == "windows" else "XDG_STATE_HOME"])
             require(base.is_absolute(), "Use the original follower state location")
             state = base / "NOVOVM" / "native-discovery" / (
                 f"{verify.CHAIN}-0x{verify.GENESIS.hex()}-0x{verify.PROTOCOL.hex()}")
@@ -488,7 +506,26 @@ def reader(args, site, directory, result, env):
                     command.append(args.stop_file)
         require(stat.S_ISDIR(verify.plain(state).st_mode)
                 and all(stat.S_ISREG(verify.plain(state / name).st_mode) for name in required),
-                "Missing existing Linux service identity or state")
+                "Missing existing service identity or state")
+        if args.action == "verify-discovery":
+            # Native discovery tolerates partial availability. Report each
+            # authenticated source separately without changing that policy.
+            identity = (state / "transport.sha256").read_bytes()
+            require(re.fullmatch(b"[0-9a-f]{64}", identity), "Invalid original reader fingerprint")
+            receipt = check("discover", pin)
+            sources = {hashlib.sha256(verify.octets(s["transport_key"], 1952)).hexdigest()
+                       for s in profile["seeds"]}
+            seen = set(receipt["authenticated_discovery_sources"])
+            require(receipt["chain_id"] == verify.CHAIN and receipt["profile_sha256"] == pin
+                    and receipt["transport_identity_sha256"] == identity.decode()
+                    and len(sources) == 2 and seen and seen <= sources,
+                    "Unexpected identity, profile or source in discovery result")
+            paths = receipt["discovery_paths_at_authentication_by_source"]
+            result["directories"] = {
+                key: dict(authenticated=key in seen, path=paths.get(key, {}).get("path", {}).get("kind"),
+                          locators=len(receipt["signed_locators_by_source"].get(key, [])))
+                for key in sorted(sources)}
+            return
         os.execve(client, [str(client), *command], env)
 
 
@@ -547,13 +584,16 @@ def main():
         env = native_env(package, loader, pin)
         result = dict(action=args.action, platform=OS, release=directory.name, **info)
         if args.action in READER_ACTIONS:
-            reader(args, site, directory, result, env)
+            reader(args, site, plan, directory, result, env)
         elif args.action != "install":
             cfg = original(site)
             if args.action == "run":
                 return launch(site, root, directory, issued, cfg, env)
             result.update(activation(args, site, root, directory, issued, info, cfg, env))
         print(encode(result).decode())
+        if args.action == "verify-discovery" and not all(
+                item["authenticated"] for item in result["directories"].values()):
+            return 1
         return 0
     except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError,
             zipfile.BadZipFile, tarfile.TarError, EOFError) as error:
