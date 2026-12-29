@@ -21,11 +21,28 @@
 - UCA 统一组织 Windows 和 Linux 同源构建、运行库实载、三席审批及四机切换。旧提案和旧票全部停用。保留现行 V16，不锁高度。先核四端安装候选、当时父头、三席新证书与首笔受理条件。证书在原钱包独立复验后才可对实际付款作一次确认。每笔付款按实际提议席投递，日常交易不需要人工三席审批。
 - 首笔终局后由收款钱包验证完整原件、终局头和收款输出 0，第二笔仅使用该实收。独立核验付款前后的原子写集、找零、费用、四席终局和冷重开拒绝重复消费。当前没有这两笔的终局回执，未切换、未签投。禁止用旧库耗时、规划测试或报价冒充实付。
 
+### 2026-12-29 Windows 钱包实载与节点交接
+
+基线为 SUPERVM `e9734398903d0e1b355b3180ece6a830f70d7fd7` 和 AOEM `510785234c86dec327f592ab0e0f50aacaaf1810`。本机 Windows x64、Rust 1.100.1，使用锁文件离线构建。下列仅为钱包候选，禁止用钱包 DLL 替换验证节点核心。
+
+| Release 产物 | Cargo 包和特性 | 字节数 | SHA-256 |
+|---|---|---:|---|
+| aoem_ffi.dll | aoem-ffi，禁用默认特性，nov-b2-wallet,mldsa | 11445760 | `9e2f94cd48b1804094007b67f381b5db5988d60a8dfe5495cd8a076ee391472d` |
+| novovm-enrollment.exe | sdk/mobile 工作区，novovm-wallet，windows-b2 | 23953408 | `dbd06646d8474293aee442ac0d9b4da3e8533cffb8ee1bf48ff97522d51127cd` |
+
+- DLL 实载读取到控制钥付款、B2 参数准备、验真 101、出证 102 和 ML-DSA 验签。Classic 钱包构造、Classic 验真和通用 zkVM 出证验真均关闭。
+- 限权原用户用同一钱包核对三户收款凭据和原输入，钱包返回的六项字段与独立跟链和节点头交叉核对。先前 H23 报价已失效。H24 复核通过，三户读取合计 2668 ms，首笔本地报价 673 ms。未签、未投、未出证，未产生交易 ID。用户原件和金额只保留本机。
+- C 机 H24 为 V16，区块 `7d4a9ec47de3adecc2f52325fda044cad0548ff349f33f73099f76acb812c7ec`，根 `c4db9020f8d44c5b7ec5882b16563b5ea278ee28f72b678ad0b13336f85260a3`。已验跟链 859 个节点、430 个叶，钱包取 16 档。H23、H24 的认证头程序、规则和回执编码相同。仅核 C 机，未断言四机同头。
+- 同一 Release 运行库、i9-14900HX、16 档，仅通过正式 `NovPaymentProofSession` 准备公开参数。独立进程首次验真准备含排队 16.032 s，随后出证准备 1.032 s。用 `public_params.sha256` 核对既有 FullMax 七张公开表并仅给本次进程指定 `AOEM_HALO2_PUBLIC_PARAMS_DIR` 后，首次两项为 4.536 s 和 1.305 s，同会话复用为 0.235 ms 和 0.150 ms。均为单次参数准备，不能作为单笔出证、独立验真、终局延迟或吞吐。当前表清单未含 K17，不能将上述实测外推至 32 档。
+- UCA 端请按此次直接付款语义核对 Windows 和 Linux 节点核心、CLI 及原设备选择，复用已校验的公开参数和原会话预载。H23 为父的提案已失效。H24 仅是此次观测值。各席重取当时认证头、确认同根及受理席可用，核对新效果承诺，按新父头办理三席审批并独立验真。不要提前锁高或复用任何旧票。钱包须核验同一证书与当期报价，原持钥人一次确认后才可投递。仅经 Git 回报公开版本和核验结果。
+
+[07c09dc5 的 CI](https://github.com/novovm/supervm/actions/runs/52446001989) 在所选范围内通过 Windows、Linux 编译和两项范围检查。未覆盖全量运行库、经济恢复和真实支付。`8f05d52d` 的[较大范围 CI](https://github.com/novovm/supervm/actions/runs/52434967697) 中仍有 AOEM 仓库拉取失败、旧直接分配被拒和格式检查失败，保留原安全门槛。
+
 ### 验证记录与待办
 
 基线 `e9734398`，C 机 Windows x64 已解决上轮构建空间不足和系统库链接错误。首次执行命中 2 项，证明长度用例通过，控制钥复用用例因非零锚点搭配创世父高度在上下文检查处退出。仅修正用例为 H1 父、H2 批次，保持节点校验和断言不变。复跑以下命令命中 2 项、通过 2 项，退出 0。同一公钥配不同输入可以规划，重复输入拒绝，逐笔检查证明长度。签名和证明未在该规划用例准入，真实付款和冷重启验收仍待办。
 
-AOEM `nov-b2-wallet` 的 `direct_b2_geometry` 和 `adaptive_b2_verification_key` 通过。协议全档长度检查和 Windows 钱包 `cargo check --locked --offline -p novovm-wallet --bin novovm-enrollment --features windows-b2` 通过。下一步用同源 Release 宿主和 AOEM 复核原钱包，真实受保护输入仍需核对签署钥替换、金额或密文篡改、错误根、重复花费全部拒绝。保持 V16，不沿用旧票。
+AOEM `nov-b2-wallet` 的 `direct_b2_geometry` 和 `adaptive_b2_verification_key` 通过。协议全档长度检查和 Windows 钱包 `cargo check --locked --offline -p novovm-wallet --bin novovm-enrollment --features windows-b2` 通过。同源 Release 已完成只读核账。真实受保护输入仍需核对签署钥替换、金额或密文篡改、错误根、重复花费全部拒绝。保持 V16，不沿用旧票。
 
 ```text
 cargo test --locked --offline -p novovm-node --features iroh-transport --lib -- b2_controller_reuse_reserves_inputs_not_signers b2_receipt_width_must_match_the_parent_tier_for_every_payment
