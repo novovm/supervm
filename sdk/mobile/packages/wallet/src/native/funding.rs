@@ -538,7 +538,7 @@ impl ReviewedIncome<'_> {
             self.parent.height < local.height
                 && self.expected_atoms != 0
                 && self.output < 3
-                && profile.0.requires_b2_grant(),
+                && profile.0.uses_b2(),
             "invalid B2 income selection"
         );
         let at = checked_existing_view(resolver, verifier, local)?;

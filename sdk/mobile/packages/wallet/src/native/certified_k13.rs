@@ -1,4 +1,4 @@
-//! Isolated export only. This module never prepares a network submission.
+//! Prepare and sign locally. Only the reviewed wallet delivery path may submit.
 use super::*;
 #[cfg(all(windows, feature = "windows-b2"))]
 pub mod windows;
@@ -77,7 +77,7 @@ pub fn prepare_recipient(
     })
 }
 
-/// Independent local controller approval plus a distinct single-use signer.
+/// Legacy offline K13 only. B2 uses export_prepared with one controller.
 /// Neither a successful proof nor this local check is a network asset receipt.
 #[allow(clippy::too_many_arguments)]
 pub fn export_from_installed_state(
@@ -138,146 +138,11 @@ pub fn export_with_signers(
         &[u8],
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
+    ensure!(
+        !profile.0.uses_b2(),
+        "B2 requires direct controller approval"
+    );
     let prepared = prepare_offline_payment(resolver, public, profile, intent, recipient, witness)?;
-    export_prepared(
-        resolver,
-        sessions,
-        verifier,
-        prepared,
-        controller_public_key,
-        one_time_public_key,
-        authorize,
-        sign,
-    )
-}
-
-/// Local, single use and non-serializable. The payment, intent, policy and
-/// ordered witness cannot be replaced between prefetch and confirmation.
-/// Drop on cancellation or logout. No key seed, approval or spend reservation
-/// is obtained during prefetch.
-pub struct PreparedOfflinePayment<'a> {
-    public: PrivateNovPublicInputsV1,
-    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
-    intent: &'a AssetSpendIntentV3,
-    witness: &'a LocalPrivateNovWitness<'a>,
-    request: Zeroizing<Vec<u8>>,
-    paths: novovm_node::native_pipeline::service::network::CertifiedNovSpendPaths,
-}
-
-fn require_offline_shape(input_count: usize, output_count: usize) -> Result<()> {
-    ensure!(
-        input_count == 1 && output_count == 3,
-        "K13 offline export requires one input and three outputs"
-    );
-    Ok(())
-}
-
-pub(super) fn b2_wallet_capacity(rules: &PrivateNovPaymentRules<'_>) -> Result<u16> {
-    use novovm_protocol::private_nov_b2 as b2;
-    let depth = rules
-        .b2_capacity()
-        .context("unresolved B2 parent capacity")?;
-    ensure!(
-        rules.requires_b2_grant() && b2::is_adaptive_depth(depth),
-        "unsupported B2 wallet capacity"
-    );
-    Ok(depth)
-}
-
-fn require_b2_geometry(
-    geometry: &novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry<'_>,
-    depth: u16,
-) -> Result<()> {
-    ensure!(
-        geometry.input_path_depths == [depth]
-            && geometry.controller_depths == [depth; 2]
-            && geometry.payer_bytes == 32
-            && geometry.recipient_bytes == 32
-            && geometry.outputs == 3,
-        "B2 requires matching certified payment rules"
-    );
-    Ok(())
-}
-
-/// Read all authenticated material during payment review, before entering
-/// either signing callback. Generic multi-input spend APIs remain separate.
-pub fn prepare_offline_payment<'a>(
-    resolver: &mut InstalledNovRecipientState,
-    public: PrivateNovPublicInputsV1,
-    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
-    intent: &'a AssetSpendIntentV3,
-    recipient: &CertifiedRecipientNote,
-    witness: &'a LocalPrivateNovWitness<'a>,
-) -> Result<PreparedOfflinePayment<'a>> {
-    require_offline_shape(public.nullifiers.len(), public.outputs.len())?;
-    let (rules, activation) = profile;
-    let payment = witness.payment;
-    let selected = payment
-        .produced
-        .get(payment.recipient_index)
-        .context("missing NOV recipient")?;
-    ensure!(
-        anchor(&public) == recipient.parent
-            && selected.output == recipient.note.output
-            && selected.recovery_ciphertext == recipient.note.recovery_ciphertext,
-        "NOV recipient output or parent changed"
-    );
-    let paths = resolver.read_private_spend_proof_paths(
-        &public,
-        intent,
-        payment.consumed,
-        rules,
-        activation,
-    )?;
-    let (geometry, fee) = rules.wallet_parameters(&public)?;
-    // A short note can fit several suites. Select only the certified geometry
-    // before requesting either local signature, never by observed note depth.
-    if rules.requires_b2_grant() {
-        let depth = b2_wallet_capacity(rules)?;
-        require_b2_geometry(geometry, depth)?;
-        let slots = usize::from(depth);
-        ensure!(
-            matches!(paths.notes.as_slice(), [path] if path.len() == slots)
-                && paths.controller_length.len() == slots
-                && paths.controller_page.len() == slots,
-            "B2 witness padding differs from the certified parent"
-        );
-    } else {
-        require_uca32_geometry(geometry)?;
-    }
-    fee.check_private_witness(intent, payment)?;
-    let request = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
-    Ok(PreparedOfflinePayment {
-        public,
-        profile,
-        intent,
-        witness,
-        request,
-        paths,
-    })
-}
-
-/// Revalidate against the latest locally certified head. An expired, advanced
-/// or replaced head must fail before either signer runs. No automatic rebase.
-#[allow(clippy::too_many_arguments)]
-pub fn export_prepared(
-    resolver: &mut InstalledNovRecipientState,
-    sessions: PrivatePaymentProofSessions<'_>,
-    verifier: &MldsaRuntime,
-    prepared: PreparedOfflinePayment<'_>,
-    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
-    one_time_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
-    authorize: impl FnOnce(
-        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
-        &'static [u8],
-        &[u8],
-    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
-    sign: impl FnOnce(
-        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
-        &'static [u8],
-        &[u8],
-    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
-) -> Result<Vec<u8>> {
     let PreparedOfflinePayment {
         public,
         profile: (rules, activation),
@@ -288,21 +153,9 @@ pub fn export_prepared(
     } = prepared;
     let payment = witness.payment;
     let (_, fee) = rules.wallet_parameters(&public)?;
-    let b2 = if rules.requires_b2_grant() {
-        let depth = b2_wallet_capacity(rules)?;
-        sessions.prover.require_b2_prover_for_depth(depth)?;
-        sessions.verifier.require_b2_depth(depth)?;
-        Some(depth)
-    } else {
-        sessions.prover.require_k13_prover()?;
-        sessions.verifier.require_k13()?;
-        None
-    };
-    ensure!(
-        novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
-            == intent.spend_key_ref,
-        "wrong controller key"
-    );
+    sessions.prover.require_k13_prover()?;
+    sessions.verifier.require_k13()?;
+    verify_input(&public, intent, witness, controller_public_key)?;
     let [path] = paths.notes.as_slice() else {
         anyhow::bail!("expected one certified input")
     };
@@ -311,123 +164,9 @@ pub fn export_prepared(
         nullifier_seed: &seed,
         state_path: path,
     };
-    if let Some(depth) = b2 {
-        NovPaymentProofSession::check_b2_wallet_shape_at(
-            intent,
-            one_time_public_key,
-            payment,
-            &input,
-            depth,
-        )?;
-    } else {
-        NovPaymentProofSession::check_k13_wallet_shape(
-            intent,
-            one_time_public_key,
-            payment,
-            &input,
-        )?;
-    }
-    let spent = &payment.consumed[0];
-    let key = witness.viewing_key.nullifier_key(
-        public.chain_id,
-        &public.genesis,
-        &spent.opening.owner,
-    )?;
-    ensure!(
-        payment.input_nullifier_keys == [&*key],
-        "NOV nullifier key mismatch"
-    );
-    let mut recovered = crate::recover_private_note(
-        public.chain_id,
-        &public.genesis,
-        &spent.opening.owner,
-        witness.viewing_key,
-        &spent.output,
-        spent.recovery_ciphertext,
-    )?;
-    let matches = recovered.owner == spent.opening.owner
-        && recovered.amount == spent.opening.amount
-        && recovered.blinding == spent.opening.blinding
-        && recovered.nullifier_key_commitment == spent.opening.nullifier_key_commitment;
-    recovered.amount.zeroize();
-    recovered.blinding.zeroize();
-    recovered.nullifier_key_commitment.zeroize();
-    ensure!(matches, "NOV recovered input differs from approved opening");
+    NovPaymentProofSession::check_k13_wallet_shape(intent, one_time_public_key, payment, &input)?;
     let limit = PacketBudget::default().max_transaction_bytes;
     let digest = public.digest()?;
-    if let Some(depth) = b2 {
-        use novovm_exec::nov_payment_proof::{B2ControllerApproval, NovK13WalletApproval};
-        use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
-        ensure!(
-            verifier.parameters() == novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65
-                && intent.authority_update.is_none()
-                && intent.recipient_creation.is_none()
-                && one_time_public_key.iter().any(|&b| b != 0),
-            "invalid B2 controller or one-time key"
-        );
-        let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
-        let message = statement(&public, &policy, one_time_public_key)?;
-        // The authenticated input and the three encrypted outputs were reviewed
-        // above. Only the one-time signature is ever sent in the clear.
-        resolver.verify_private_spend_profile(&public, rules, activation)?;
-        let issuer = Zeroizing::new(authorize(
-            controller_public_key,
-            b2::PAYMENT_CONTEXT,
-            &message,
-        )?);
-        verifier.verify(
-            controller_public_key,
-            &message,
-            b2::PAYMENT_CONTEXT,
-            &*issuer,
-        )?;
-        let delegation = B2ControllerApproval {
-            depth,
-            recovery: paths.controller_recovery,
-            length: &paths.controller_length,
-            page: &paths.controller_page,
-            controller: controller_public_key,
-            signature: &issuer,
-        };
-        delegation.check_paths()?;
-        resolver.verify_private_spend_profile(&public, rules, activation)?;
-        let signature = Zeroizing::new(sign(one_time_public_key, b2::SPEND_CONTEXT, &message)?);
-        resolver.verify_private_spend_profile(&public, rules, activation)?;
-        let approval = NovK13WalletApproval {
-            intent,
-            public_key: one_time_public_key,
-            signature: &signature,
-        };
-        let proof = sessions.prover.prove_wallet_relation(
-            &public,
-            fee,
-            &approval,
-            payment,
-            &input,
-            Some(&delegation),
-        )?;
-        let bytes = PrivateNovTransactionV1 {
-            public,
-            proof: &proof,
-            recovery_ciphertexts: payment
-                .produced
-                .iter()
-                .map(|n| n.recovery_ciphertext)
-                .collect(),
-        }
-        .encode(limit)?;
-        let tx = PrivateNovTransactionV1::decode(&bytes, limit)?;
-        ensure!(
-            tx.public.digest()? == digest
-                && sessions
-                    .verifier
-                    .verify_b2_delegated_at(&tx, &policy, delegation.depth)?
-                    == message[64..],
-            "B2 signed export differs"
-        );
-        resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
-        return Ok(bytes);
-    }
     let signature = Zeroizing::new(authorize_current(
         resolver.verify_private_spend_profile(&public, rules, activation),
         request,
@@ -481,6 +220,254 @@ pub fn export_prepared(
         drop(signature);
     }
     sessions.verifier.verify_k13_offline(&tx, fee)?;
+    resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
+    Ok(bytes)
+}
+
+/// Local, single use and non-serializable. The payment, intent, policy and
+/// ordered witness cannot be replaced between prefetch and confirmation.
+/// Drop on cancellation or logout. No key seed, approval or spend reservation
+/// is obtained during prefetch.
+pub struct PreparedOfflinePayment<'a> {
+    public: PrivateNovPublicInputsV1,
+    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
+    intent: &'a AssetSpendIntentV3,
+    witness: &'a LocalPrivateNovWitness<'a>,
+    request: Zeroizing<Vec<u8>>,
+    paths: novovm_node::native_pipeline::service::network::CertifiedNovSpendPaths,
+}
+
+fn require_offline_shape(input_count: usize, output_count: usize) -> Result<()> {
+    ensure!(
+        input_count == 1 && output_count == 3,
+        "K13 offline export requires one input and three outputs"
+    );
+    Ok(())
+}
+
+pub(super) fn b2_wallet_capacity(rules: &PrivateNovPaymentRules<'_>) -> Result<u16> {
+    use novovm_protocol::private_nov_b2 as b2;
+    let depth = rules
+        .b2_capacity()
+        .context("unresolved B2 parent capacity")?;
+    ensure!(
+        rules.uses_b2() && b2::is_adaptive_depth(depth),
+        "unsupported B2 wallet capacity"
+    );
+    Ok(depth)
+}
+
+fn require_b2_geometry(
+    geometry: &novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry<'_>,
+    depth: u16,
+) -> Result<()> {
+    ensure!(
+        geometry.input_path_depths == [depth]
+            && geometry.controller_depths == [depth; 2]
+            && geometry.payer_bytes == 32
+            && geometry.recipient_bytes == 32
+            && geometry.outputs == 3,
+        "B2 requires matching certified payment rules"
+    );
+    Ok(())
+}
+
+/// Read all authenticated material during payment review, before entering
+/// the signing callback. Generic multi-input spend APIs remain separate.
+pub fn prepare_offline_payment<'a>(
+    resolver: &mut InstalledNovRecipientState,
+    public: PrivateNovPublicInputsV1,
+    profile: (&'a PrivateNovPaymentRules<'a>, &'a dyn PaymentAuthority),
+    intent: &'a AssetSpendIntentV3,
+    recipient: &CertifiedRecipientNote,
+    witness: &'a LocalPrivateNovWitness<'a>,
+) -> Result<PreparedOfflinePayment<'a>> {
+    require_offline_shape(public.nullifiers.len(), public.outputs.len())?;
+    let (rules, activation) = profile;
+    let payment = witness.payment;
+    let selected = payment
+        .produced
+        .get(payment.recipient_index)
+        .context("missing NOV recipient")?;
+    ensure!(
+        anchor(&public) == recipient.parent
+            && selected.output == recipient.note.output
+            && selected.recovery_ciphertext == recipient.note.recovery_ciphertext,
+        "NOV recipient output or parent changed"
+    );
+    let paths = resolver.read_private_spend_proof_paths(
+        &public,
+        intent,
+        payment.consumed,
+        rules,
+        activation,
+    )?;
+    let (geometry, fee) = rules.wallet_parameters(&public)?;
+    // A short note can fit several suites. Select only the certified geometry
+    // before requesting a local signature, never by observed note depth.
+    if rules.uses_b2() {
+        let depth = b2_wallet_capacity(rules)?;
+        require_b2_geometry(geometry, depth)?;
+        let slots = usize::from(depth);
+        ensure!(
+            matches!(paths.notes.as_slice(), [path] if path.len() == slots)
+                && paths.controller_length.len() == slots
+                && paths.controller_page.len() == slots,
+            "B2 witness padding differs from the certified parent"
+        );
+    } else {
+        require_uca32_geometry(geometry)?;
+    }
+    fee.check_private_witness(intent, payment)?;
+    let request = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
+    Ok(PreparedOfflinePayment {
+        public,
+        profile,
+        intent,
+        witness,
+        request,
+        paths,
+    })
+}
+
+fn verify_input(
+    public: &PrivateNovPublicInputsV1,
+    intent: &AssetSpendIntentV3,
+    witness: &LocalPrivateNovWitness<'_>,
+    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+) -> Result<()> {
+    let payment = witness.payment;
+    ensure!(
+        novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
+            == intent.spend_key_ref,
+        "wrong controller key"
+    );
+    let spent = &payment.consumed[0];
+    let key = witness.viewing_key.nullifier_key(
+        public.chain_id,
+        &public.genesis,
+        &spent.opening.owner,
+    )?;
+    ensure!(
+        payment.input_nullifier_keys == [&*key],
+        "NOV nullifier key mismatch"
+    );
+    let mut recovered = crate::recover_private_note(
+        public.chain_id,
+        &public.genesis,
+        &spent.opening.owner,
+        witness.viewing_key,
+        &spent.output,
+        spent.recovery_ciphertext,
+    )?;
+    let matches = recovered.owner == spent.opening.owner
+        && recovered.amount == spent.opening.amount
+        && recovered.blinding == spent.opening.blinding
+        && recovered.nullifier_key_commitment == spent.opening.nullifier_key_commitment;
+    recovered.amount.zeroize();
+    recovered.blinding.zeroize();
+    recovered.nullifier_key_commitment.zeroize();
+    ensure!(matches, "NOV recovered input differs from approved opening");
+    Ok(())
+}
+
+/// One controller signs the exact B2 payment. The node verifies that signature
+/// outside Halo2 and derives the public key reference for the same proof.
+pub fn export_prepared(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    prepared: PreparedOfflinePayment<'_>,
+    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    authorize: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<Vec<u8>> {
+    use novovm_exec::nov_payment_proof::{B2ControllerPaths, NovK13WalletApproval};
+    use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
+    let PreparedOfflinePayment {
+        public,
+        profile: (rules, activation),
+        intent,
+        witness,
+        request: _,
+        paths,
+    } = prepared;
+    let payment = witness.payment;
+    let (_, fee) = rules.wallet_parameters(&public)?;
+    let depth = b2_wallet_capacity(rules)?;
+    sessions.prover.require_b2_prover_for_depth(depth)?;
+    sessions.verifier.require_b2_depth(depth)?;
+    verify_input(&public, intent, witness, controller_public_key)?;
+    let [path] = paths.notes.as_slice() else {
+        anyhow::bail!("expected one certified input")
+    };
+    let seed = witness.viewing_key.protected_seed();
+    let input = NovWalletInputPath {
+        nullifier_seed: &seed,
+        state_path: path,
+    };
+    NovPaymentProofSession::check_b2_wallet_shape_at(
+        intent,
+        controller_public_key,
+        payment,
+        &input,
+        depth,
+    )?;
+    ensure!(
+        intent.authority_update.is_none()
+            && intent.recipient_creation.is_none()
+            && controller_public_key.iter().any(|&b| b != 0),
+        "invalid B2 controller payment"
+    );
+    let controller_paths = B2ControllerPaths {
+        depth,
+        recovery: paths.controller_recovery,
+        length: &paths.controller_length,
+        page: &paths.controller_page,
+    };
+    controller_paths.check_paths()?;
+    let limit = PacketBudget::default().max_transaction_bytes;
+    let digest = public.digest()?;
+    let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
+    let message = statement(&public, &policy, controller_public_key)?;
+    resolver.verify_private_spend_profile(&public, rules, activation)?;
+    let signature = Zeroizing::new(authorize(
+        controller_public_key,
+        b2::PAYMENT_CONTEXT,
+        &message,
+    )?);
+    resolver.verify_private_spend_profile(&public, rules, activation)?;
+    let approval = NovK13WalletApproval {
+        intent,
+        public_key: controller_public_key,
+        signature: &signature,
+    };
+    let proof = sessions.prover.prove_wallet_relation(
+        &public,
+        fee,
+        &approval,
+        payment,
+        &input,
+        Some(&controller_paths),
+    )?;
+    let bytes = PrivateNovTransactionV1 {
+        public,
+        proof: &proof,
+        recovery_ciphertexts: payment
+            .produced
+            .iter()
+            .map(|n| n.recovery_ciphertext)
+            .collect(),
+    }
+    .encode(limit)?;
+    let tx = PrivateNovTransactionV1::decode(&bytes, limit)?;
+    ensure!(
+        tx.public.digest()? == digest
+            && sessions.verifier.verify_b2_at(&tx, &policy, depth)? == message[64..],
+        "B2 signed export differs"
+    );
     resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
     Ok(bytes)
 }

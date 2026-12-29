@@ -28,30 +28,28 @@ const VERIFY_SEMANTIC: &[u8] = if private_nov_k13::SIX_RESEARCH {
 const PROVE_RESULT: &str = "novovm-nov-payment-k13-prove";
 const VERIFY_RESULT: &str = "novovm-nov-payment-k13-verify";
 
-/// Controller intent is private. The one-time key signs the public B2 statement.
+/// The private intent stays local. The signer binds the exact public statement.
 pub struct NovK13WalletApproval<'a> {
     pub intent: &'a AssetSpendIntentV3,
     pub public_key: &'a [u8; MLDSA65_PUBLIC_KEY_BYTES],
     pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
-pub struct B2ControllerApproval<'a> {
+pub struct B2ControllerPaths<'a> {
     /// Public circuit capacity derived from the authenticated parent, never
     /// the actual branch count of a wallet path.
     pub depth: u16,
     pub recovery: Option<[u8; 32]>,
     pub length: &'a [Option<NovWalletPathBranch>],
     pub page: &'a [Option<NovWalletPathBranch>],
-    pub controller: &'a [u8; MLDSA65_PUBLIC_KEY_BYTES],
-    pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
-impl B2ControllerApproval<'_> {
-    /// Validate both remaining paths before the one-time key is used.
+impl B2ControllerPaths<'_> {
+    /// Validate both remaining paths before requesting authorization.
     pub fn check_paths(&self) -> Result<()> {
         ensure!(
             b2::is_adaptive_depth(self.depth),
-            "atomic B2 requires an authenticated capacity"
+            "controller B2 requires an authenticated capacity"
         );
         for path in [self.length, self.page] {
             checked_branch_count(path, self.depth)?;
@@ -178,11 +176,11 @@ impl NovPaymentProofSession {
     /// Reject unrepresentable inputs before invoking the protected signer.
     pub fn check_k13_wallet_shape(
         intent: &AssetSpendIntentV3,
-        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        signing_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
     ) -> Result<()> {
-        Self::check_wallet_shape(intent, one_time_key, payment, input, MAX_PATH_DEPTH)
+        Self::check_wallet_shape(intent, signing_key, payment, input, MAX_PATH_DEPTH)
     }
 
     pub fn require_b2_depth(&self, depth: u16) -> Result<()> {
@@ -215,7 +213,7 @@ impl NovPaymentProofSession {
         self.require_b2_adaptive()?;
         self.prepare_b2_lane(
             depth,
-            b"AONP0003",
+            b"AONP0004",
             101,
             SEMANTIC,
             "novovm-nov-payment-b2-prepare-verifier",
@@ -227,19 +225,19 @@ impl NovPaymentProofSession {
         self.require_b2_adaptive()?;
         self.prepare_b2_lane(
             depth,
-            b"AONS0003",
+            b"AONS0004",
             101,
             SEMANTIC,
             "novovm-nov-payment-b2-schedule-verifier",
         )
     }
 
-    /// Prepare the wallet proving key before reserving the one-time signer.
+    /// Prepare the wallet proving key before requesting payment approval.
     pub fn prepare_b2_prover(&mut self, depth: u16) -> Result<()> {
         self.require_b2_prover_for_depth(depth)?;
         self.prepare_b2_lane(
             depth,
-            b"AONP0003",
+            b"AONP0004",
             102,
             PROVE_SEMANTIC,
             "novovm-nov-payment-b2-prepare-prover",
@@ -278,27 +276,27 @@ impl NovPaymentProofSession {
 
     pub fn check_b2_wallet_shape(
         intent: &AssetSpendIntentV3,
-        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        signing_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
     ) -> Result<()> {
-        Self::check_b2_wallet_shape_at(intent, one_time_key, payment, input, b2::MAX_PATH_DEPTH)
+        Self::check_b2_wallet_shape_at(intent, signing_key, payment, input, b2::MAX_PATH_DEPTH)
     }
 
     pub fn check_b2_wallet_shape_at(
         intent: &AssetSpendIntentV3,
-        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        signing_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
         depth: u16,
     ) -> Result<()> {
         check_b2_proving_depth(depth)?;
-        Self::check_wallet_shape(intent, one_time_key, payment, input, depth)
+        Self::check_wallet_shape(intent, signing_key, payment, input, depth)
     }
 
     fn check_wallet_shape(
         intent: &AssetSpendIntentV3,
-        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        signing_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
         limit: u16,
@@ -307,8 +305,9 @@ impl NovPaymentProofSession {
             intent.authority == AssetSpendAuthorityV3::Controller
                 && intent.payer.len() == 32
                 && intent.recipient.len() == private_nov_k13::RECIPIENT_BYTES
-                && novovm_protocol::uca_spend::spend_key_ref_v1(one_time_key)?
-                    != intent.spend_key_ref,
+                && (novovm_protocol::uca_spend::spend_key_ref_v1(signing_key)?
+                    == intent.spend_key_ref)
+                    == b2::is_adaptive_depth(limit),
             "unsupported NOV B2 wallet authority or address shape"
         );
         ensure!(
@@ -340,9 +339,9 @@ impl NovPaymentProofSession {
         approval: &NovK13WalletApproval<'_>,
         payment: &PrivateNovPaymentWitnessV1<'_>,
         input: &NovWalletInputPath<'_>,
-        delegated: Option<&B2ControllerApproval<'_>>,
+        controller: Option<&B2ControllerPaths<'_>>,
     ) -> Result<Vec<u8>> {
-        let limit = if let Some(paths) = delegated {
+        let limit = if let Some(paths) = controller {
             self.require_b2_prover_for_depth(paths.depth)?;
             paths.check_paths()?;
             paths.depth
@@ -360,20 +359,16 @@ impl NovPaymentProofSession {
             &statement,
             approval.public_key,
             approval.signature,
-            if delegated.is_some() {
-                b2::SPEND_CONTEXT
+            if controller.is_some() {
+                b2::PAYMENT_CONTEXT
             } else {
                 SPEND_CONTEXT
             },
         )?;
 
-        // Reserve before copying secrets. The controller key and signature
-        // are witness-only, never part of the public envelope.
+        // ML-DSA is verified outside Halo2. Only the key reference enters the witness.
         let mut witness = Zeroizing::new(Vec::with_capacity(
-            1672 + private_nov_k13::RECIPIENT_BYTES
-                + 3 * (2 + usize::from(limit) * 33)
-                + MLDSA65_PUBLIC_KEY_BYTES
-                + MLDSA65_SIGNATURE_BYTES,
+            1672 + private_nov_k13::RECIPIENT_BYTES + 3 * (2 + usize::from(limit) * 33),
         ));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
@@ -388,7 +383,7 @@ impl NovPaymentProofSession {
         witness.extend(payment.consumed[0].recovery_ciphertext);
         encode_path(&mut witness, limit, input.state_path)?;
         witness.extend(input.nullifier_seed);
-        if let Some(paths) = delegated {
+        if let Some(paths) = controller {
             if let Some(key) = paths.recovery {
                 witness.push(1);
                 witness.extend(key);
@@ -397,13 +392,6 @@ impl NovPaymentProofSession {
             }
             encode_path(&mut witness, limit, paths.length)?;
             encode_path(&mut witness, limit, paths.page)?;
-            ensure!(
-                novovm_protocol::uca_spend::spend_key_ref_v1(paths.controller)?
-                    == intent.spend_key_ref,
-                "B2 authorized controller mismatch"
-            );
-            witness.extend_from_slice(paths.controller);
-            witness.extend_from_slice(paths.signature);
         } else {
             witness.extend([0; 36]);
         }
@@ -426,7 +414,7 @@ impl NovPaymentProofSession {
         witness.push(u8::from(fee.round_up));
         witness.extend(fee.minimum.to_be_bytes());
         witness.extend(fee.maximum.to_be_bytes());
-        if delegated.is_some() {
+        if controller.is_some() {
             let proof_bytes = b2::proof_bytes_for_depth(limit).context("invalid B2 capacity")?;
             self.sequence = self
                 .sequence
@@ -452,7 +440,7 @@ impl NovPaymentProofSession {
                 signature: approval.signature,
                 receipt: &receipt,
             }
-            .encode()
+            .encode_controller()
             .map_err(anyhow::Error::msg);
         }
         let proof = self.execute_k13(
@@ -520,12 +508,12 @@ impl NovPaymentProofSession {
         fee_digest: &[u8; 32],
     ) -> Result<[u8; 32]> {
         let depth = if self.b2_path8 { b2::MAX_PATH_DEPTH } else { 5 };
-        self.verify_b2_delegated_at(transaction, fee_digest, depth)
+        self.verify_b2_at(transaction, fee_digest, depth)
     }
 
     /// The caller supplies the common capacity for this certified parent.
     /// Do not infer it from the proof or try another verifier on failure.
-    pub fn verify_b2_delegated_at(
+    pub fn verify_b2_at(
         &mut self,
         transaction: &PrivateNovTransactionV1<'_>,
         fee_digest: &[u8; 32],
@@ -533,6 +521,11 @@ impl NovPaymentProofSession {
     ) -> Result<[u8; 32]> {
         self.require_b2_depth(depth)?;
         let proof_bytes = b2::proof_bytes_for_depth(depth).context("invalid B2 capacity")?;
+        let tag = b2::envelope_for_depth(depth).context("invalid B2 authority")?;
+        ensure!(
+            transaction.proof.starts_with(tag),
+            "wrong B2 authorization version"
+        );
         let auth = b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
         ensure!(auth.receipt.len() == proof_bytes, "full B2 proof length");
         let statement =
@@ -542,7 +535,11 @@ impl NovPaymentProofSession {
             &statement,
             auth.public_key,
             auth.signature,
-            b2::SPEND_CONTEXT,
+            if b2::is_adaptive_depth(depth) {
+                b2::PAYMENT_CONTEXT
+            } else {
+                b2::SPEND_CONTEXT
+            },
         )?;
         self.sequence = self
             .sequence
@@ -709,7 +706,7 @@ fn b2_frame_uses_certified_capacity_and_all_256_branches() {
 }
 
 #[test]
-fn b2_delegation_rejects_mixed_width_and_invalid_branch_order() {
+fn b2_controller_rejects_mixed_width_and_invalid_branch_order() {
     let branch = |bit| {
         Some(NovWalletPathBranch {
             bit,
@@ -719,13 +716,11 @@ fn b2_delegation_rejects_mixed_width_and_invalid_branch_order() {
     let mut path = [None; 16];
     path[0] = branch(255);
     path[1] = branch(0);
-    let mut paths = B2ControllerApproval {
+    let mut paths = B2ControllerPaths {
         depth: 16,
         length: &path,
         page: &path,
-        controller: &[1; MLDSA65_PUBLIC_KEY_BYTES],
         recovery: None,
-        signature: &[2; MLDSA65_SIGNATURE_BYTES],
     };
     paths.check_paths().unwrap();
     paths.length = &path[..8];

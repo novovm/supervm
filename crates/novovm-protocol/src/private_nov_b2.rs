@@ -1,5 +1,4 @@
-//! Shared encoding of B2 note delegation. Grant values must be derived from
-//! the authenticated issuer, never supplied by the party requesting the write.
+//! B2 controller payments. Legacy note grants are confined to fixed profiles.
 use crate::uca_spend::{AssetSpendIntentV3, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use sha2::{Digest, Sha256};
 type Hash = [u8; 32];
@@ -12,9 +11,9 @@ pub const PATH8_PROOF_BYTES: usize = PROOF_BYTES + 2 * 32;
 /// at most once on a path through the 256-bit Patricia tree.
 pub const ADAPTIVE_DEPTHS: [u16; 5] = [16, 32, 64, 128, 256];
 pub const ADAPTIVE_MAX_DEPTH: u16 = 256;
-pub const ADAPTIVE_FRAME: &[u8; 8] = b"AONB0003";
+pub const ADAPTIVE_FRAME: &[u8; 8] = b"AONB0004";
 pub const ADAPTIVE_FAMILY: &[u8] =
-    b"NOV/Halo2-B2/UCA32/Patricia-distinct-bits/IPA-Pasta/ML-DSA-65/atomic/v1";
+    b"NOV/Halo2-B2/UCA32/Patricia-distinct-bits/IPA-Pasta/ML-DSA-65/external-controller/v1";
 
 /// Count distinct branch positions reachable under the certified parent.
 /// Neither a private path nor a receipt may select this tier.
@@ -29,10 +28,12 @@ pub fn is_adaptive_depth(depth: u16) -> bool {
 }
 
 /// Each tier has a different VK, even when two tiers use the same IPA domain.
-pub fn atomic_domain_k(depth: u16) -> Option<u8> {
+pub fn controller_domain_k(depth: u16) -> Option<u8> {
     match depth {
-        16 => Some(19),
-        32 | 64 | 128 | 256 => Some(20),
+        16 => Some(16),
+        32 => Some(17),
+        64 => Some(18),
+        128 | 256 => Some(19),
         _ => None,
     }
 }
@@ -41,7 +42,7 @@ pub fn proof_bytes_for_depth(depth: u16) -> Option<usize> {
     match depth {
         5 => Some(PROOF_BYTES),
         MAX_PATH_DEPTH => Some(PATH8_PROOF_BYTES),
-        _ => atomic_domain_k(depth).map(|k| 60_928 + usize::from(k - 19) * 64),
+        _ => controller_domain_k(depth).map(|k| PROOF_BYTES + usize::from(k - 15) * 64),
     }
 }
 
@@ -67,19 +68,32 @@ fn b2_public_capacity_covers_every_branch_count_and_binds_width() {
     }
     for (d, bytes) in ADAPTIVE_DEPTHS
         .into_iter()
-        .zip([60_928, 60_992, 60_992, 60_992, 60_992])
+        .zip([28_800, 28_864, 28_928, 28_992, 28_992])
     {
         assert_eq!(proof_bytes_for_depth(d), Some(bytes));
         assert!(valid_receipt_width(bytes));
         assert!(!valid_receipt_width(bytes + 1));
     }
     assert_eq!(proof_bytes_for_depth(9), None);
+    assert_eq!(proof_bytes_for_depth(8), proof_bytes_for_depth(16));
+    assert_ne!(envelope_for_depth(8), envelope_for_depth(16));
+    assert!(!valid_receipt_width(60_928));
 }
-/// Private controller approval of the exact payment, policy and one-time key.
-pub const PAYMENT_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-payment/v1";
+/// The active asset controller signs the payment, policy and its own key reference.
+pub const PAYMENT_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-controller-payment/v1";
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const APPROVAL_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-approve-delegation/v1";
 pub const ENVELOPE: &[u8] = b"NVXAUTH1";
+pub const CONTROLLER_ENVELOPE: &[u8] = b"NVXAUTH2";
+
+/// K16 is shared by two different circuits. Length alone never identifies authority.
+pub fn envelope_for_depth(depth: u16) -> Option<&'static [u8]> {
+    match depth {
+        5 | MAX_PATH_DEPTH => Some(ENVELOPE),
+        d if is_adaptive_depth(d) => Some(CONTROLLER_ENVELOPE),
+        _ => None,
+    }
+}
 
 pub const GRANT_PREFIX: &[u8] = b"novovm/asset/private-note-delegation/v1/";
 pub const USED_PREFIX: &[u8] = b"novovm/asset/private-spend-key-used/v1/";
@@ -236,7 +250,8 @@ pub struct Authorization<'a> {
 impl<'a> Authorization<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, &'static str> {
         let bytes = bytes
-            .strip_prefix(ENVELOPE)
+            .strip_prefix(CONTROLLER_ENVELOPE)
+            .or_else(|| bytes.strip_prefix(ENVELOPE))
             .ok_or("authorization envelope")?;
         let (public_key, rest) = bytes
             .split_at_checked(MLDSA65_PUBLIC_KEY_BYTES)
@@ -255,13 +270,21 @@ impl<'a> Authorization<'a> {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode_with(ENVELOPE)
+    }
+
+    pub fn encode_controller(&self) -> Result<Vec<u8>, &'static str> {
+        self.encode_with(CONTROLLER_ENVELOPE)
+    }
+
+    fn encode_with(&self, tag: &[u8]) -> Result<Vec<u8>, &'static str> {
         if self.public_key.len() != MLDSA65_PUBLIC_KEY_BYTES
             || self.signature.len() != MLDSA65_SIGNATURE_BYTES
             || self.receipt.is_empty()
         {
             return Err("invalid authorization envelope");
         }
-        Ok([ENVELOPE, self.public_key, self.signature, self.receipt].concat())
+        Ok([tag, self.public_key, self.signature, self.receipt].concat())
     }
 }
 

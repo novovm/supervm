@@ -282,7 +282,7 @@ impl InstalledNovRecipientState {
         use novovm_protocol::private_nov::PrivateNovTransactionV1;
         let (rules, _) = profile;
         ensure!(
-            index == 0 && rules.requires_b2_grant() && raw.len() <= budget.max_transaction_bytes,
+            index == 0 && rules.uses_b2() && raw.len() <= budget.max_transaction_bytes,
             "expected a single retained B2 payment"
         );
         let height = reviewed

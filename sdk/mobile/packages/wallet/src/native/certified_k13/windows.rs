@@ -329,16 +329,16 @@ impl EnrolledPayment<'_> {
                     &tx.public.genesis,
                     &tx.public.effect_contract,
                 )?;
-                let signed = statement(&tx.public, &policy, &keys.public)?;
+                let signed = statement(&tx.public, &policy, keys.controller()?)?;
                 ensure!(
                     read_protected_packet(&keys.slot.with_extension("statement"))?.as_slice()
                         == signed,
-                    "wrong B2 one-time reservation"
+                    "wrong B2 payment reservation"
                 );
                 let depth = b2_wallet_capacity(rules)?;
                 ensure!(
-                    verifier.verify_b2_delegated_at(&tx, &policy, depth)? == signed[64..],
-                    "B2 delegated signer changed"
+                    verifier.verify_b2_at(&tx, &policy, depth)? == signed[64..],
+                    "B2 controller changed"
                 );
                 state.verify_private_spend_profile(&tx.public, rules, activation)?;
                 Ok(ReviewedDelivery {
@@ -356,8 +356,6 @@ const PAYMENT_RECORDS: [&str; 4] = ["statement", "payment", "payment-review", "p
 
 struct Keys {
     controller: PurposeKeyMaterialV3,
-    public: Public,
-    secret: Zeroizing<Vec<u8>>,
     slot: PathBuf,
 }
 
@@ -370,7 +368,7 @@ impl Keys {
     ) -> Result<Self> {
         let intent = payment.intent;
         ensure!(
-            payment.profile.0.requires_b2_grant()
+            payment.profile.0.uses_b2()
                 && runtime.parameters()
                     == novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65,
             "expected certified B2 and ML-DSA-65"
@@ -402,46 +400,24 @@ impl Keys {
             .finalize();
         let slot = dir.join(format!("b2-{id:x}.sealed"));
         check_private_path(&slot)?;
-        let raw = if create {
+        // Keep the original per-note name to detect prior reservations. Never
+        // recover, regenerate or silently replace a retired delegation.
+        for ext in ["sealed", "grant", "grant-delivery"] {
+            let path = slot.with_extension(ext);
+            check_private_path(&path)?;
             ensure!(
-                !slot.try_exists()?,
-                "B2 note already reserved; reconcile the original"
+                !path.try_exists()?,
+                "retired B2 reservation requires reconciliation"
             );
-            for ext in ["grant", "grant-delivery"]
-                .into_iter()
-                .chain(PAYMENT_RECORDS)
-            {
+        }
+        if create {
+            for ext in PAYMENT_RECORDS {
                 let path = slot.with_extension(ext);
                 check_private_path(&path)?;
-                ensure!(!path.try_exists()?, "missing previous B2 spending key");
+                ensure!(!path.try_exists()?, "B2 payment already reserved");
             }
-            let pair = runtime.generate_keypair()?;
-            let mut bytes = Zeroizing::new(Vec::with_capacity(
-                32 + pair.public_key.len() + pair.expanded_secret_key.len(),
-            ));
-            bytes.extend_from_slice(&id);
-            bytes.extend_from_slice(&pair.public_key);
-            bytes.extend_from_slice(&pair.expanded_secret_key);
-            let saved = store_windows(&slot, &bytes)?;
-            ensure!(*saved == *bytes, "concurrent B2 delegation");
-            saved
-        } else {
-            read_protected_packet(&slot)?
-        };
-        let end = 32 + MLDSA65_PUBLIC_KEY_BYTES;
-        ensure!(
-            raw.len() == end + novovm_relay::purpose_keys::VALIDATOR_SECRET_BYTES
-                && raw[..32] == id[..],
-            "wrong B2 note or authority"
-        );
-        let public: Public = raw[32..end].try_into()?;
-        ensure!(public != *pk, "controller cannot delegate to itself");
-        Ok(Self {
-            controller,
-            public,
-            secret: Zeroizing::new(raw[end..].to_vec()),
-            slot,
-        })
+        }
+        Ok(Self { controller, slot })
     }
 
     fn controller(&self) -> Result<&Public> {
@@ -529,7 +505,7 @@ fn reserve_once(path: &Path, message: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reserve one protected key and one statement for this exact payment.
+/// Reserve the reviewed statement once before signing with the protected controller.
 pub fn export_reviewed_payment(
     dir: &Path,
     resolver: &mut InstalledNovRecipientState,
@@ -568,10 +544,8 @@ fn export_to_slot(
     let raw = export_prepared(
         resolver,
         sessions,
-        runtime,
         prepared,
         keys.controller()?,
-        &keys.public,
         |p, c, m| {
             ensure!(
                 c == b2::PAYMENT_CONTEXT && m.len() == 96,
@@ -579,17 +553,6 @@ fn export_to_slot(
             );
             reserve_once(&statement, m)?;
             keys.authorize(runtime, p, c, m)
-        },
-        |p, c, m| {
-            ensure!(
-                p == &keys.public && c == b2::SPEND_CONTEXT,
-                "unexpected B2 signing purpose"
-            );
-            ensure!(
-                read_protected_packet(&statement)?.as_slice() == m,
-                "B2 signed payment statement changed"
-            );
-            sign(runtime, p, &keys.secret, c, m)
         },
     )?;
     let saved = store_windows(&retained, &raw)?;

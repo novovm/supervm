@@ -170,29 +170,25 @@ impl<'a> PrivateNovPaymentRules<'a> {
             // The original effect binds all fee, asset and output rules. Bind
             // every permitted geometry and its canonical receipt width once.
             for depth in b2::ADAPTIVE_DEPTHS {
-                let k = b2::atomic_domain_k(depth).context("missing B2 domain")?;
+                let k = b2::controller_domain_k(depth).context("missing B2 domain")?;
                 digest.update([k]);
                 digest.update(depth.to_be_bytes());
                 let bytes = b2::proof_bytes_for_depth(depth).context("incomplete B2 suite")?;
                 digest.update(u32::try_from(bytes)?.to_be_bytes());
             }
+            digest.update(b2::CONTROLLER_ENVELOPE);
+            digest.update(b2::PAYMENT_CONTEXT);
         } else {
             digest.update(b"AONB0001");
+            digest.update(b2::SPEND_CONTEXT);
+            digest.update(b2::APPROVAL_CONTEXT);
         }
-        self.effect_contract = digest
-            .chain_update(b2::SPEND_CONTEXT)
-            .chain_update(if self.adaptive_b2() {
-                b2::PAYMENT_CONTEXT
-            } else {
-                b2::APPROVAL_CONTEXT
-            })
-            .finalize()
-            .into();
+        self.effect_contract = digest.finalize().into();
         self.delegated_b2 = true;
         Ok(self)
     }
 
-    pub fn requires_b2_grant(&self) -> bool {
+    pub fn uses_b2(&self) -> bool {
         self.delegated_b2
     }
 
@@ -646,8 +642,9 @@ pub struct PrivateNovBatchStatePlan {
 }
 
 struct PlannedPayment {
-    delegated_key: Option<NodeHash>,
-    delegated_receipt_bytes: Option<usize>,
+    signer_key: Option<NodeHash>,
+    // Direct controller and fixed grant proofs can have the same length.
+    b2_receipt: Option<(bool, usize)>,
     digest: NodeHash,
     proof_offset: usize,
     inputs: usize,
@@ -665,7 +662,7 @@ impl PrivateNovBatchStatePlan {
         ensure!(
             self.payments
                 .iter()
-                .all(|payment| payment.delegated_receipt_bytes == Some(expected)),
+                .all(|payment| payment.b2_receipt == Some((b2::is_adaptive_depth(depth), expected))),
             "B2 proof width differs from the authenticated parent capacity"
         );
         Ok(())
@@ -712,28 +709,38 @@ impl PrivateNovBatchStatePlan {
             let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
             let payment = &transaction.public;
             let keys = reserve_payment(&context, payment, &mut taken, budget.access_keys)?;
-            let (delegated_key, width) = if transaction.proof.starts_with(b2::ENVELOPE) {
+            let direct = transaction.proof.starts_with(b2::CONTROLLER_ENVELOPE);
+            let (signer_key, b2_receipt) = if direct || transaction.proof.starts_with(b2::ENVELOPE)
+            {
                 let auth =
                     b2::Authorization::decode(transaction.proof).map_err(anyhow::Error::msg)?;
                 ensure!(
-                    b2::valid_receipt_width(auth.receipt.len()) && taken.len() < budget.access_keys,
-                    "invalid B2 proof or access budget"
+                    b2::valid_receipt_width(auth.receipt.len()),
+                    "invalid B2 proof size"
                 );
                 let id = novovm_protocol::uca_spend::spend_key_ref_v1(auth.public_key)?;
-                let key =
-                    b2::used_key_slot(context.chain_id, &context.genesis_config_commitment, &id);
-                reserve_fresh(&mut taken, &key)?;
-                writes.push(StateChange::Put {
-                    key,
-                    value: vec![1],
-                });
-                (Some(id), Some(auth.receipt.len()))
+                // The controller can sign multiple payments. reserve_payment already
+                // reserves each input nullifier and output, including within a batch.
+                if !direct {
+                    ensure!(taken.len() < budget.access_keys, "B2 key budget");
+                    let key = b2::used_key_slot(
+                        context.chain_id,
+                        &context.genesis_config_commitment,
+                        &id,
+                    );
+                    reserve_fresh(&mut taken, &key)?;
+                    writes.push(StateChange::Put {
+                        key,
+                        value: vec![1],
+                    });
+                }
+                (Some(id), Some((direct, auth.receipt.len())))
             } else {
                 (None, None)
             };
             payments.push(PlannedPayment {
-                delegated_key,
-                delegated_receipt_bytes: width,
+                signer_key,
+                b2_receipt,
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
@@ -861,7 +868,7 @@ impl PrivateNovBatchStatePlan {
                 && self
                     .payments
                     .iter()
-                    .all(|payment| payment.delegated_key.is_some() == delegated_b2),
+                    .all(|payment| payment.signer_key.is_some() == delegated_b2),
             "payment authorization differs from certified rules"
         );
         if delegated_b2 {
@@ -871,9 +878,9 @@ impl PrivateNovBatchStatePlan {
                 let tx = PrivateNovTransactionV1::decode(raw, raw.len())?;
                 ensure!(
                     tx.public.digest()? == payment.digest
-                        && Some(verifier.verify_b2_delegated_at(&tx, &fee_digest, depth)?)
-                            == payment.delegated_key,
-                    "B2 payment or reserved key differs"
+                        && Some(verifier.verify_b2_at(&tx, &fee_digest, depth)?)
+                            == payment.signer_key,
+                    "B2 payment or signer differs"
                 );
             }
         } else {
@@ -1104,8 +1111,8 @@ mod tests {
             let width = b2::proof_bytes_for_depth(depth).unwrap();
             assert!(b2::valid_receipt_width(width));
             plan.payments.push(PlannedPayment {
-                delegated_key: Some([1; 32]),
-                delegated_receipt_bytes: Some(width),
+                signer_key: Some([1; 32]),
+                b2_receipt: Some((true, width)),
                 digest: [0; 32],
                 proof_offset: 0,
                 inputs: 1,
@@ -1113,6 +1120,10 @@ mod tests {
             });
             if depth == 16 {
                 plan.check_b2_receipt_widths(16)?;
+                assert!(plan.check_b2_receipt_widths(8).is_err());
+                plan.payments[0].b2_receipt = Some((false, width));
+                assert!(plan.check_b2_receipt_widths(16).is_err());
+                plan.payments[0].b2_receipt = Some((true, width));
                 assert!(plan.check_b2_receipt_widths(32).is_err());
             }
         }

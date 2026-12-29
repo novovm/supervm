@@ -654,7 +654,7 @@ impl InstalledNovRecipientState {
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
     ) -> Result<()> {
         ensure!(
-            profile.0.requires_b2_grant()
+            profile.0.uses_b2()
                 && intent.chain_id == public.chain_id
                 && intent.genesis == public.genesis,
             "B2 grant profile mismatch"
@@ -697,7 +697,7 @@ impl InstalledNovRecipientState {
                     && self.chain_id == genesis.chain
                     && self.genesis == genesis.domain
                     && self.protocol_commitment == genesis.protocol
-                    && rules.requires_b2_grant()
+                    && rules.uses_b2()
                     && rules.effect_contract() == genesis.payment_rules()?.effect_contract(),
                 "B2 genesis or wallet anchor mismatch"
             );

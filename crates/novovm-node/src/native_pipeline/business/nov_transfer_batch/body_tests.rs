@@ -392,6 +392,66 @@ fn private_packets() -> Result<Vec<(BatchContext, Vec<u8>)>> {
     Ok(packets)
 }
 
+// Exercise access planning only. No signature or proof is admitted here.
+#[test]
+fn b2_controller_reuse_reserves_inputs_not_signers() -> Result<()> {
+    use novovm_protocol::{
+        private_nov::{recovery_digest, PrivateNovOutputV1, PrivateNovPublicInputsV1},
+        private_nov_b2 as b2,
+        uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
+    };
+    let ctx = BatchContext {
+        business_program: payment_program_id(),
+        receipt_codec: payment_receipt_codec(),
+        parent_block_hash: [3; 32],
+        ..context([4; 32])
+    };
+    let receipt = vec![0; b2::proof_bytes_for_depth(16).unwrap()];
+    let auth = b2::Authorization {
+        public_key: &[7; MLDSA65_PUBLIC_KEY_BYTES],
+        signature: &[0; MLDSA65_SIGNATURE_BYTES],
+        receipt: &receipt,
+    }
+    .encode_controller()
+    .map_err(anyhow::Error::msg)?;
+    let packet = |nullifier: u8, first: u8| {
+        let public = PrivateNovPublicInputsV1 {
+            chain_id: ctx.chain_id,
+            genesis: ctx.genesis_config_commitment,
+            anchor_height: ctx.parent_height,
+            anchor_block_hash: ctx.parent_block_hash,
+            anchor_state_root: ctx.parent_state_root,
+            effect_contract: ctx.effect_contract,
+            nullifiers: vec![[nullifier; 32]],
+            outputs: (first..first + 3)
+                .map(|id| PrivateNovOutputV1 {
+                    note_commitment: [id; 32],
+                    recovery_ciphertext_digest: recovery_digest(&[8]),
+                })
+                .collect(),
+        };
+        PrivateNovTransactionV1 {
+            public,
+            proof: &auth,
+            recovery_ciphertexts: vec![&[8]; 3],
+        }
+        .encode(usize::MAX)
+    };
+    let first = packet(1, 10)?;
+    let budget = PlanBudget {
+        transactions: 2,
+        access_keys: 8,
+        transaction_bytes: first.len(),
+        body_bytes: 2 * first.len(),
+    };
+    let (plan, _) =
+        PrivateNovBatchStatePlan::new(ctx, vec![first.clone(), packet(2, 20)?], budget)?;
+    plan.check_b2_receipt_widths(16)?;
+    assert!(plan.check_b2_receipt_widths(8).is_err());
+    assert!(PrivateNovBatchStatePlan::new(ctx, vec![first, packet(1, 20)?], budget).is_err());
+    Ok(())
+}
+
 fn exact_private_budget(raw: &[u8]) -> PlanBudget {
     PlanBudget {
         transactions: 1,
