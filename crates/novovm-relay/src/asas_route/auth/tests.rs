@@ -70,6 +70,27 @@ async fn peer(
     AuthenticatedApplicationPeerV1,
     Server,
 )> {
+    let capture = Arc::new(Mutex::new(None));
+    let route = NativeApplicationRouteV1 {
+        stream: STREAM,
+        domain: domain(),
+        handler: Arc::new(Capture(capture.clone())),
+    };
+    let (mut client, _, server) = connect_route(a, b, route).await?;
+    client.request("capabilities", Value::Null).await?;
+    let peer = capture
+        .lock()
+        .unwrap()
+        .clone()
+        .context("native peer not captured")?;
+    Ok((client, peer, server))
+}
+
+async fn connect_route(
+    a: &TransportIdentity,
+    b: &TransportIdentity,
+    route: NativeApplicationRouteV1,
+) -> Result<(ClientOwnerV1<'static>, ClientConfigV1, Server)> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let address = socket.local_addr()?;
     let endpoint = NativeEndpoint::listen_clients(
@@ -91,12 +112,7 @@ async fn peer(
             ttl: DEADLINE,
         },
     )?;
-    let capture = Arc::new(Mutex::new(None));
-    let mut dispatcher = NativeApplicationDispatcherV1::new(NativeApplicationRouteV1 {
-        stream: STREAM,
-        domain: domain(),
-        handler: Arc::new(Capture(capture.clone())),
-    });
+    let mut dispatcher = NativeApplicationDispatcherV1::new(route);
     let server = Server(tokio::spawn(async move {
         loop {
             let now = Instant::now();
@@ -129,14 +145,76 @@ async fn peer(
         bind_address: "127.0.0.1:0".parse()?,
         uca: None,
     };
-    let mut client = ClientOwnerV1::connect_with_identity(&config, b.clone()).await?;
-    client.request("capabilities", Value::Null).await?;
-    let peer = capture
-        .lock()
-        .unwrap()
-        .clone()
-        .context("native peer not captured")?;
-    Ok((client, peer, server))
+    let client = ClientOwnerV1::connect_with_identity(&config, b.clone()).await?;
+    Ok((client, config, server))
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "explicit built Node worker, real UDP and fixture grants, no chain or inference"]
+async fn native_login_returns_full_worker_catalog_on_the_first_ipc_frame() -> Result<()> {
+    use crate::transport_identity::component_fixture::component_identity;
+    let a = component_identity([71; 32]);
+    let b = component_identity([72; 32]);
+    let (_cleanup, worker) = crate::asas_route::tests::test_worker().await?;
+    let worker_id = peer_id_from_mldsa65_public_key_v1(b.public_key());
+    let (mut driver, route) = RouteDriverV1::with_admission(
+        worker,
+        [(worker_id.clone(), "B".into())].into(),
+        true,
+        Arc::default(),
+    );
+    let (mut client, mut config, _server) = connect_route(&a, &b, route).await?;
+    let identity = UcaIdentityIdV1::new("uca:owner").map_err(anyhow::Error::msg)?;
+    config.uca = Some(crate::asas_client::ClientUcaV1 {
+        genesis: [1; 32],
+        identity: identity.clone(),
+        uca_number: Some("301100".into()),
+    });
+    driver.login = Some(LoginGate {
+        identity: a.clone(),
+        authority: Box::new(FixtureReader {
+            selector: ApplicationGrantSelectorV1 {
+                chain_id: 1,
+                genesis: [1; 32],
+                identity,
+                application: application_id(),
+                service: key_ref(a.public_key())?,
+                device: key_ref(b.public_key())?,
+            },
+            number: Some("301100"),
+            view: Arc::new(Mutex::new(ApplicationGrantViewV1 {
+                state_root: [2; 32],
+                height: 3,
+                revision: 1,
+                issuer_key_ref: [3; 32],
+                identity_key_ref: [3; 32],
+                identity_status: IdentityStatusV1::Active,
+                revoked: false,
+                not_before_height: 1,
+                expires_at_height: 100,
+            })),
+            replacement: None,
+        }),
+        pending: BTreeMap::new(),
+        sessions: BTreeMap::new(),
+    });
+    let result = tokio::select! {
+        r = client.test_native_catalog(&config, &b) => r,
+        _ = driver.run() => Err(anyhow::anyhow!("worker stopped")),
+        _ = tokio::time::sleep(DEADLINE) => Err(anyhow::anyhow!("UDP login deadline")),
+    };
+    driver.shutdown().await?;
+    let reply = result?;
+    assert_eq!(reply["id"], 0);
+    let caps = &reply["result"];
+    assert_eq!(caps["workerNodeId"], worker_id);
+    assert_eq!(caps["serverNodeId"], config.server_id());
+    assert_eq!(caps["ucaLogin"]["uca_number"], "301100");
+    assert_eq!(caps["ucaLogin"]["status"], "authenticated");
+    assert_eq!(caps["changeStream"], 1);
+    assert!(caps["engines"].is_object());
+    assert!(caps.get("nativeIdlePulse").is_none());
+    Ok(())
 }
 async fn begin(
     gate: &mut LoginGate,

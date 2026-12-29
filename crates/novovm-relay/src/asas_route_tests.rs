@@ -1,4 +1,5 @@
 use super::*;
+
 use crate::transport_identity::component_fixture as identity;
 use novovm_network::{
     native_application::{
@@ -16,10 +17,27 @@ use std::{
     path::PathBuf,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-struct Cleanup(PathBuf);
+pub(super) struct Cleanup(PathBuf);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn only_native_completion_can_request_full_initial_catalog() {
+    let input = serde_json::json!({"initialHealth":NATIVE_CATALOG_V2});
+    assert!(initial_catalog("login_complete", &input, true));
+    assert!(!initial_catalog("login_complete", &input, false));
+    for other in ["login_resume", "submit", "login_begin", "capabilities"] {
+        assert!(!initial_catalog(other, &input, true));
+    }
+    for legacy in [
+        serde_json::json!({"initialHealth":1}),
+        Value::Null,
+        serde_json::json!({"initialHealth":"2"}),
+    ] {
+        assert!(!initial_catalog("login_complete", &legacy, true));
     }
 }
 
@@ -35,10 +53,7 @@ fn network_envelope_cannot_supply_a_principal_or_unknown_operation() {
     .is_err());
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "explicit local built Node worker required; no inference, no production node"]
-async fn native_udp_to_real_node_is_principal_bound_and_does_not_require_acode_on_a() -> Result<()>
-{
+pub(super) async fn test_worker() -> Result<(Cleanup, Worker)> {
     let node =
         PathBuf::from(std::env::var_os("ASAS_TEST_NODE").context("ASAS_TEST_NODE required")?);
     let entry =
@@ -49,7 +64,7 @@ async fn native_udp_to_real_node_is_principal_bound_and_does_not_require_acode_o
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
     std::fs::create_dir(&root)?;
-    let _cleanup = Cleanup(root.clone());
+    let cleanup = Cleanup(root.clone());
     let config_path = root.join("service.json");
     std::fs::write(
         &config_path,
@@ -69,7 +84,15 @@ async fn native_udp_to_real_node_is_principal_bound_and_does_not_require_acode_o
         uca_authority: None,
         owner_uca_number: None,
     };
-    let worker = Worker::start(&config).await?;
+    Ok((cleanup, Worker::start(&config).await?))
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "explicit local built Node worker required; no inference, no production node"]
+async fn native_udp_to_real_node_is_principal_bound_and_does_not_require_acode_on_a() -> Result<()>
+{
+    let (cleanup, worker) = test_worker().await?;
+    let root = &cleanup.0;
     let keys = [
         identity::component_identity([91; 32]),
         identity::component_identity([92; 32]),

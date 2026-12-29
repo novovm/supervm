@@ -21,6 +21,13 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) mod auth;
 
 pub(crate) const LOCATOR_CHANGE: u8 = 0x40;
+// Only on native desktop startup. V1 native handoff receipts intentionally
+// omit the catalog. V2 asks for the full, fixed subscription after login.
+pub(crate) const NATIVE_CATALOG_V2: u64 = 2;
+
+fn initial_catalog(operation: &str, input: &Value, native: bool) -> bool {
+    native && operation == "login_complete" && input["initialHealth"] == NATIVE_CATALOG_V2
+}
 pub const STREAM: u64 = u64::from_be_bytes(*b"NVASAS01");
 pub fn domain() -> [u8; 32] {
     Sha256::digest(b"novonet.application.asas.v1\0").into()
@@ -342,11 +349,12 @@ impl RouteDriverV1 {
             }
             let operation = work.request.operation;
             let mut input = work.request.input;
-            let compact = operation == "login_begin"
-                && input
-                    .as_object_mut()
-                    .and_then(|v| v.remove("compactChallenge"))
-                    == Some(1.into());
+            let native = work.peer.authenticated_udp_source().is_some();
+            let format = (operation == "login_begin")
+                .then(|| input.as_object_mut()?.remove("compactChallenge"))
+                .flatten();
+            let offer_catalog = native && format == Some(NATIVE_CATALOG_V2.into());
+            let compact = offer_catalog || format == Some(1.into());
             let continuity = operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -365,7 +373,9 @@ impl RouteDriverV1 {
             // Only the fixed read-only subscription may accompany a device proof.
             // Never take an operation, principal or worker input from this flag.
             let resume = operation == "login_resume";
+            let full_catalog = initial_catalog(&operation, &input, native);
             let initial = resume
+                || full_catalog
                 || (operation == "login_complete"
                     && input.get("initialHealth") == Some(&Value::from(1)));
             if initial && !resume {
@@ -460,6 +470,9 @@ impl RouteDriverV1 {
                             response = novovm_network::native_application::compact_login_challenge(
                                 response,
                             )?;
+                            if offer_catalog {
+                                response["nativeCatalog"] = NATIVE_CATALOG_V2.into();
+                            }
                         }
                         if (resume || operation == "login_complete")
                             && response["status"] == "authenticated"
@@ -615,11 +628,11 @@ impl RouteDriverV1 {
                     value = novovm_network::native_application::carrier_continuity_receipt(value)?;
                 }
                 if let Some(mut login) = completion {
-                    if work.peer.authenticated_udp_source().is_some() {
+                    if native && !full_catalog {
                         value = novovm_network::native_application::native_handoff_receipt(
                             &login, value,
                         )?;
-                    } else if value["changeStream"] == 1 {
+                    } else if !native && value["changeStream"] == 1 {
                         value["carrierDeviceReference"] = 1.into();
                         login["nativeContinuation"] = 1.into();
                     }
