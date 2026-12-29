@@ -131,7 +131,8 @@ impl Received {
 }
 
 // Interactive local approval. Never accept a confirmation over JSON stdin.
-fn confirm(sender: &str, number: &str, intent: &AssetSpendIntentV3) -> Result<()> {
+fn confirm(sender: &str, plan: &EnrolledPayment<'_>, intent: &AssetSpendIntentV3) -> Result<()> {
+    let number = plan.number;
     let mut out = std::fs::OpenOptions::new().write(true).open("CONOUT$")?;
     let mut console = BufReader::new(std::fs::File::open("CONIN$")?);
     let show = |n: u128| format!("{}.{:09}", n / 1_000_000_000, n % 1_000_000_000);
@@ -144,6 +145,30 @@ fn confirm(sender: &str, number: &str, intent: &AssetSpendIntentV3) -> Result<()
         intent.not_before_height,
         intent.authorization_epoch
     )?;
+    // Use the source already opened by EnrolledPayment::review. Never show
+    // a path or add this local input information to the public transaction.
+    match &plan.source {
+        SpendSource::Reward { .. } => writeln!(out, "From enrollment reward")?,
+        SpendSource::Received(row) => {
+            let source = match row.output {
+                0 => "received payment",
+                1 => "payment change",
+                _ => anyhow::bail!("unexpected payment source"),
+            };
+            let height = row
+                .parent
+                .height
+                .checked_add(1)
+                .context("invalid payment height")?;
+            writeln!(
+                out,
+                "From {source} | {} NOV | H{height} | row {} | output {}",
+                show(row.expected_atoms),
+                row.transaction,
+                row.output
+            )?;
+        }
+    }
     writeln!(out, "This payment reveals your asset public key. Payments using it can be linked to each other and, for a default account, to your UCA.")?;
     let expected = format!("PAY {number} {}", show(intent.amount));
     writeln!(out, "Type {expected} to confirm, or Enter to cancel.")?;
@@ -443,7 +468,7 @@ pub(super) fn run(
                             && public.anchor_state_root == parent.state_root,
                         "payment parent changed"
                     );
-                    confirm(sender, &dest.number, intent)?;
+                    confirm(sender, &plan, intent)?;
                     approved = Some(Instant::now());
                     Ok(())
                 })?;
