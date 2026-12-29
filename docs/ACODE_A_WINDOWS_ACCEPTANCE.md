@@ -76,3 +76,9 @@ R21 与 R22 均保留。沿用启动前暂停条件，未操作原窗口、账�
 | 07:08:53 | H25 | 516 ms，通过 | 187 ms，application grant missing |
 
 07:08:30 开始跟链，12.20 秒验至 H25，863 个节点、432 叶，读进程已退出。H25 旧服务 scope 用时 218 ms，authorized=true。新服务号码许可与原设备对该服务的应用授权分属两项。当前确认缺后者。没有点击 Connect、签投、发起登录或模型请求，未测载体与空闲重连，未改聊天或绑定。
+
+### R22 调用入口核对 · 2026-12-29 07:11 UTC
+
+原账户主进程未运行，另一账户窗口保留。未见新授权投递文件或在途原生客户端。实包 package.json 的 main 是 apps/desktop/main.cjs，没有 bin 或 exports。asas-address.cjs 与 uca-registration.cjs 只存在于该 Electron 主进程包的内部模块表，未作为独立 Node 文件交付。无法按源码路径直接导入这两个模块。未改包、未提取执行内部授权逻辑。
+
+workbench.js 中非空旧会话换服务可在 importConnection 前抛出 newSessionRequired。此为静态检查，未在本机触发。桌面 Connect 次数仍为 0，尚无登录或恢复计时。
