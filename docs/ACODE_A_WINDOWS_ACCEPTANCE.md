@@ -124,3 +124,9 @@ R24 独立解压，ZIP SHA-256 64cd5cc6b505b5b23457ac8b8b95eb427da880a759951ead0
 09:37:17 原设备目标 scope 仍为 H27 revision 1 已授权。物理 WLAN 与 C 同 IPv4 子网，邻居 Reachable。现役节点使用此接口，未切换 IPv6 绑定。
 
 R22 同版原生只读健康检查。09:37:28.793 首连 9344 ms 登录、10266 ms 就绪。空闲 50 秒关闭 IPC，退出后 1 秒再开，09:38:31.175 重连 9828 ms 登录、10765 ms 就绪。两次均选 relay。两次首探 temporary/preferred 均为 sent=0 received=0 rejected=0 unknownSource=0 receiveErrors=0 sendErrors=1 challenge=false，空闲期 stable/preferred 也见相同错误。未记录系统错误码，不据此归因防火墙。未发模型消息或重新授权。
+
+### R22 原账户前台已连 · 2026-12-29 UTC
+
+09:46:48 复验 H27 revision 1 授权有效。原账户空闲退出后，以同一设备、同域同账户和已核目标服务公钥，通过随包 DesktopWorkbench 在原账户新建空会话。09:47:38.973 开始连接，9007 ms 会话已连、模型列表 1 项、消息 0 条，服务档摘要一致。之后使用 rememberAccount 保存新默认项，旧服务仍在列表中。
+
+09:48:05.230 重新打开的 R22 原账户进入工作台。约第 10 秒界面短暂显示 Not connected，未点击重试。09:48:19 日志 asas-connected 耗时 13742 ms，authorized-carrier-fallback，relay。前台实际显示 Remote connected，新服务空会话选中，旧服务会话可见。09:48:50 客户端仍在运行，三个原会话文件 SHA-256 均与切换前一致。保持前台运行，未发模型消息，未重新签投或操作另一账户。功能通过，1–3 秒目标未达。
