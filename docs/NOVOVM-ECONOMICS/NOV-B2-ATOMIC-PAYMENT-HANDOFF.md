@@ -21,6 +21,22 @@
 - 技术总监 UCA 3012600 是唯一升级签发人。各节点独立核验签发、安装包与当前认证父状态，按现行共识权重形成证书。UCA 端统一协调实载和四机切换。旧提案和跨父确认票不可复用。原钱包独立核实证书及首笔受理条件后，付款人确认一次，按实际提议席投递。日常付款无需升级签发。
 - 首笔终局后由收款钱包验证完整原件、终局头和收款输出 0，第二笔仅使用该实收。独立核验付款前后的原子写集、找零、费用、四席终局和冷重开拒绝重复消费。当前没有这两笔的终局回执，未切换、未签投。禁止用旧库耗时、规划测试或报价冒充实付。
 
+### 2026-12-29 13:44 UTC · UCA 节点接续 H27 → H28
+
+已补齐下方公开交付目录里的 `H27.proof`，原始终局头 14,753 字节，未重建、未改签。C 机原跟链、原节点和两平台发行工具在同一个 H27 父上核对通过。A/B/C/D 的原客户端只读查询均返回 H27、索引 27、H28 R0，业务待处理为零。该次读数不证明已切换。请以接收时各机实测的最新终局为准。
+
+| 原生 CLI 输入 | 取值 |
+|---|---|
+| `--preceding-parent` | `H26.parent.json`，`--preceding-parent-sha256` 为 `2b47d6b85efe2cc987419f55e9c621dae4a76675fc096f0e6b7e6f30c7a4e2ed` |
+| `--finalized-anchor` | `H27.proof`，SHA-256 为 `d7fe9b57bcfb203b6ca34fbb5f63aba42505c8045da7be20a829006035f1dbc9` |
+| `--target-semantic-version` | `17`，须显式设置。包内 CLI 的省略值不指向动态 V17 |
+| `--profile` | `verified-profile.json`，`--profile-sha256` 为 `4b5116489a82944c8eb58573453f55ec0d83de376f72c86ba833b734fedab5e5` |
+| 该父下的 `--subject-sha256` | `8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e` |
+
+C 系统盘剩余空间低于展开所需的 465,134,860 字节。C 机 Windows 候选已解至 `D:/NOVOVM-4342385803560443-release-8b83a3f9/windows/`，与 Git 源码目录分离，上级目录仅系统和管理员可维护，LocalService 和原用户只读执行。上级目录内的 `windows-verified.json` 为独立验签回执，SHA-256 为 `a2deb40e4b687bee49264a8d42d5f4d49179c80da5f06fc56798decb1fc40b5e`。本机 `C-review-V16.json` 只改候选库路径，`C-aoem-loader.json` 严格固定该库，不能用作其他主机配置。两者均未安装。C 暂存版 `prepare-private-payment` 932 ms，C 的 Linux WSL 版 7,193 ms，公开结果字段完全相同。两者不属于验证者的确认票。
+
+仅 UCA 端统一部署。两平台清单的 `mixed_version_rolling_upgrade_supported` 均为 false。先按 [原生升级入口](../NOVOVM_RELEASE_VERIFICATION.md#network-activation) 核对各机原配置和相同父状态。CLI 摘要统一用小写十六进制。确认和组装均把 `--director-release`、`--node-binary`、`--release-manifest` 放在子命令之前，`--profile` 和 `--profile-sha256` 放在子命令之后。仅由相应原机验证者在本机保护域内确认，原生组装器验签并累计权重。勿混跑两个协议版本，勿在首笔通道未备妥时锁高。通过 Git 交回证书的公开位置和 SHA-256、离线原库副本复核、四端实际节点与 AOEM 摘要及提议席准入结果。付款端只接收完整的 `BusinessActivationConfig`，并由原钱包按实时认证头验真。
+
 ### 2026-12-29 11:39 UTC · 四端可读，待切换
 
 C 机原受限用户通过已核验的原验证者公钥依次查询 A、B、C、D。四端均已索引 H27，下一高度 H28 R0，待处理为零，无恢复或投影失败。高度、区块哈希、状态根、回执批次承诺和状态版本逐项符合签发交接目录的 `H27.parent.json`。状态接口不返回决议摘要。C 跟链已独立验证 919 个节点、460 片叶，C 节点与该父头含决议摘要在内的六项一致。
