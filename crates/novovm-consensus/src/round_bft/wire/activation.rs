@@ -44,6 +44,43 @@ pub struct BusinessActivation {
 }
 
 impl BusinessActivation {
+    /// Stable across changing finalized parents. The release separately
+    /// commits to the network and the exact platform artifacts.
+    pub fn upgrade_rules_digest(self) -> Result<Hash> {
+        use sha2::{Digest, Sha256};
+        let mut bytes = b"NOVOVM/business-rule-transition/v1\0".to_vec();
+        self.previous.append(&mut bytes)?;
+        self.next.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    /// Only the caller with the authenticated UCA reference can decide
+    /// who may issue a release. This verifies possession, never a vote.
+    pub fn verify_issuer(
+        set: &ValidatorSet,
+        public: &[u8],
+        body: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            public.len() == super::MLDSA65_PUBLIC_KEY_BYTES
+                && signature.len() == MLDSA65_SIGNATURE_BYTES
+                && body.starts_with(b"NOVOVM/technical-director/upgrade/v1\0"),
+            "invalid upgrade signature framing"
+        );
+        set.verify_signature(public, body, signature)
+    }
+
+    pub fn vote_bytes(self, release: Option<Hash>) -> Result<Vec<u8>> {
+        let mut bytes = self.signing_bytes()?;
+        if let Some(digest) = release {
+            ensure!(digest != [0; 32], "empty upgrade commitment");
+            bytes.extend_from_slice(b"NOVOVM/issued/v1\0");
+            bytes.extend_from_slice(&digest);
+        }
+        Ok(bytes)
+    }
+
     pub fn signing_bytes(self) -> Result<Vec<u8>> {
         let context = self.context;
         ensure!(
@@ -99,6 +136,15 @@ impl VerifiedBusinessActivation {
         approvals: &[ActivationApproval],
         set: &ValidatorSet,
     ) -> Result<Self> {
+        Self::verify_for_release(expected, approvals, set, None)
+    }
+
+    pub fn verify_for_release(
+        expected: BusinessActivation,
+        approvals: &[ActivationApproval],
+        set: &ValidatorSet,
+        release: Option<Hash>,
+    ) -> Result<Self> {
         let context = expected.context;
         ensure!(
             context.chain_id == set.chain_id()
@@ -111,7 +157,7 @@ impl VerifiedBusinessActivation {
             !approvals.is_empty() && approvals.len() <= set.members().len(),
             "activation approval count outside validator set"
         );
-        let message = expected.signing_bytes()?;
+        let message = expected.vote_bytes(release)?;
         let mut weight = 0u64;
         let mut previous = None;
         for approval in approvals {

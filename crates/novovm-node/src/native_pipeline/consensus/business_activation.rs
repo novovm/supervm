@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BusinessActivationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director_release: Option<DirectorRelease>,
     pub activation: BusinessActivation,
     pub approvals: Vec<ActivationApproval>,
     /// Previously approved upgrades, newest first. A legacy single-boundary
@@ -34,6 +36,9 @@ pub struct BusinessActivationConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 }
+
+mod director;
+pub use director::DirectorRelease;
 
 pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_header::MAX_BYTES;
 pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
@@ -219,6 +224,7 @@ impl PrivateNovPaymentActivationProfileV1 {
 }
 
 pub struct ReviewedBusinessActivation {
+    director_release: Option<DirectorRelease>,
     subject: BusinessActivation,
     validators: ValidatorSet,
     signing_key_file: std::path::PathBuf,
@@ -231,9 +237,20 @@ impl ReviewedBusinessActivation {
         &self.subject
     }
 
+    pub fn with_release(mut self, release: DirectorRelease) -> Self {
+        self.director_release = Some(release);
+        self
+    }
+
     pub fn approve(&self, runtime: &novovm_exec::AoemExecFacade) -> Result<ActivationApproval> {
         use novovm_consensus::round_bft::crypto::ConsensusSigner;
         use novovm_relay::purpose_keys::load_validator;
+        let commitment = director::verify(
+            &self.subject,
+            self.director_release.as_ref(),
+            &self.validators,
+        )?;
+        let transcript = self.subject.vote_bytes(commitment)?;
         let crypto = super::crypto::AoemConsensusCrypto::new(runtime)?;
         let key = load_validator(
             &self.signing_key_file,
@@ -247,9 +264,7 @@ impl ReviewedBusinessActivation {
             .find(|member| member.public_key() == key.public_key.as_slice())
             .ok_or_else(|| anyhow::anyhow!("local key is not in the original validator set"))?
             .id();
-        let signature = crypto
-            .signer(key)?
-            .sign_mldsa65(&self.subject.signing_bytes()?)?;
+        let signature = crypto.signer(key)?.sign_mldsa65(&transcript)?;
         Ok(ActivationApproval { signer, signature })
     }
 
@@ -258,13 +273,15 @@ impl ReviewedBusinessActivation {
         mut approvals: Vec<ActivationApproval>,
     ) -> Result<BusinessActivationConfig> {
         approvals.sort_by_key(|approval| approval.signer);
-        VerifiedBusinessActivation::verify(self.subject, &approvals, &self.validators)?;
-        Ok(BusinessActivationConfig {
+        let certificate = BusinessActivationConfig {
+            director_release: self.director_release.clone(),
             activation: self.subject,
             approvals,
             predecessor: self.predecessor.clone(),
             private_payment_profile: self.private_payment_profile.clone(),
-        })
+        };
+        certificate.verify(&self.validators)?;
+        Ok(certificate)
     }
 }
 
@@ -503,6 +520,7 @@ fn review_activation_subject(
     };
     activation.signing_bytes()?;
     Ok(ReviewedBusinessActivation {
+        director_release: None,
         subject: activation,
         validators,
         signing_key_file: config.signing_key_file.clone(),
@@ -675,11 +693,7 @@ impl BusinessSchedule {
                     && a.next == deferred_rules(&config.genesis.policy)?,
                 "invalid B2 enrollment activation"
             );
-            boundaries.push(VerifiedBusinessActivation::verify(
-                a,
-                &cert.approvals,
-                validators,
-            )?);
+            boundaries.push(cert.verify(validators)?);
             if let Some(candidate) = upgrade {
                 candidate.require_profile(&profile, true)?;
                 let b = latest.activation;
@@ -697,11 +711,7 @@ impl BusinessSchedule {
                             ),
                     "invalid V16 to adaptive B2 boundary"
                 );
-                boundaries.push(VerifiedBusinessActivation::verify(
-                    b,
-                    &latest.approvals,
-                    validators,
-                )?);
+                boundaries.push(latest.verify(validators)?);
                 profile = candidate.clone();
             }
         }
@@ -741,6 +751,17 @@ impl BusinessSchedule {
         let library_sha256 = std::env::var("NOVOVM_B2_AOEM_SHA256")
             .map_err(|_| anyhow::anyhow!("missing resident B2 AOEM pin"))?
             .to_ascii_lowercase();
+        if let Some(release) = config
+            .business_activation
+            .as_ref()
+            .and_then(|c| c.director_release.as_ref())
+        {
+            let expected: sha2::digest::Output<sha2::Sha256> = release.target()?.aoem_sha256.into();
+            ensure!(
+                library_sha256 == format!("{expected:x}"),
+                "AOEM pin differs from signed upgrade"
+            );
+        }
         let (facade, _) = novovm_relay::transport_identity::load_qualified_facade_and_verifier(
             library,
             &library_sha256,
@@ -954,11 +975,7 @@ impl BusinessSchedule {
                     && supported_next,
                 "business activation does not extend the approved rules and height"
             );
-            boundaries.push(VerifiedBusinessActivation::verify(
-                activation,
-                &entry.approvals,
-                validators,
-            )?);
+            boundaries.push(entry.verify(validators)?);
             last_height = activation.context.height;
             previous = activation.next;
         }
@@ -1230,6 +1247,23 @@ mod tests {
             signer: validator.id(),
             signature: key.sign(&upgrade.signing_bytes()?).to_bytes(),
         };
+        // Even an otherwise sufficient set of validator votes cannot issue a release.
+        let unissued = BusinessActivationConfig {
+            activation: upgrade,
+            approvals: vec![vote.clone()],
+            predecessor: None,
+            private_payment_profile: None,
+            director_release: None,
+        };
+        assert_eq!(
+            unissued
+                .verify(&set)
+                .err()
+                .expect("accepted unissued upgrade")
+                .to_string(),
+            "missing technical director UCA signature"
+        );
+        // The remaining assertions exercise the scheduler in isolation.
         schedule
             .boundaries
             .push(VerifiedBusinessActivation::verify(upgrade, &[vote], &set)?);
@@ -1324,6 +1358,7 @@ mod tests {
             next: rules(&upgraded),
         };
         let mut config = BusinessActivationConfig {
+            director_release: None,
             activation,
             approvals: vec![],
             predecessor: None,

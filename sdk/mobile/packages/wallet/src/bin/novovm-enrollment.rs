@@ -116,9 +116,17 @@ fn run() -> anyhow::Result<serde_json::Value> {
     use serde_json::json;
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::io::stdin().take(131073).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 131072, "oversized input");
+    // The original wallet request budget is unchanged. Only the new
+    // authenticated upgrade included in a B2 certificate may use the extra space.
+    const BASE: usize = 131072;
+    const RELEASE: usize = 32 * 1024;
+    std::io::stdin()
+        .take((BASE + RELEASE + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= BASE + RELEASE, "oversized input");
     let input: Input = serde_json::from_slice(&bytes)?;
+    #[cfg(not(all(windows, feature = "windows-b2")))]
+    ensure!(bytes.len() <= BASE, "oversized input");
     #[cfg(all(windows, feature = "windows-b2"))]
     b2::check_action(&input)?;
     #[cfg(target_os = "linux")]
@@ -136,6 +144,21 @@ fn run() -> anyhow::Result<serde_json::Value> {
         .map(serde_json::from_str::<BusinessActivationConfig>)
         .transpose()
         .context("invalid enrollment activation certificate")?;
+    #[cfg(all(windows, feature = "windows-b2"))]
+    if bytes.len() > BASE {
+        ensure!(
+            input.action.starts_with("b2-") || input.action == "received-inventory",
+            "oversized input"
+        );
+        let release = activation
+            .as_ref()
+            .and_then(|c| c.director_release.as_ref())
+            .context("missing upgrade")?;
+        ensure!(
+            bytes.len() <= BASE + serde_json::to_vec(release)?.len(),
+            "oversized B2 input"
+        );
+    }
     let dir = &input.directory;
     ensure!(
         dir.is_absolute() && dir.is_dir() && input.public.len() == 1952,

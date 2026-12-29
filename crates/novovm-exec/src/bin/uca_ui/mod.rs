@@ -42,6 +42,7 @@ struct Class {
 extern "system" {
     fn SendMessageW(h: Handle, id: u32, w: usize, l: isize) -> isize;
     fn GetKeyState(key: i32) -> i16;
+    fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, style: u32) -> i32;
     fn GetMessagePos() -> u32;
     fn SetWindowPos(
         h: Handle,
@@ -849,6 +850,13 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
         }
     }
 }
+pub fn confirm_upgrade(details: &str) -> bool {
+    // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. Only an explicit Yes issues.
+    let text = wide(details);
+    let caption = wide("NOVOVM network upgrade");
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), 0x124) == 6 }
+}
+
 pub fn confirm_backup(words: &[&str]) -> Result<bool> {
     ensure!(words.len() == 24, "expected 24 recovery words");
     Ok(run(Step::Show(words))?.is_some())

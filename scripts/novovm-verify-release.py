@@ -135,12 +135,41 @@ def verify_package(args, platform):
             f"Changed {platform} checksum index")
     runtime = manifest["aoem_runtime"]
     verify_aoem(root, platform, source, runtime, hashes)
-    return locks, {
+    report = {
         "target": target,
         "release_manifest_sha256": hashlib.sha256(document).hexdigest(),
         "aoem_runtime_sha256": runtime["sha256"],
         "artifacts_verified": len(rows),
     }
+    if getattr(args, "activation_review", None):
+        binary = "novovm-node.exe" if platform == "windows" else "novovm-node"
+        nodes = [sha for path, sha in hashes.items() if Path(path).name == binary]
+        require(len(nodes) == 1, f"Expected one verified {platform} node")
+        report["node_sha256"] = nodes[0]
+    return locks, report
+
+
+def upgrade_review(review_path, releases):
+    """Material for the isolated signer, never a signature or an activation."""
+    require(set(releases) == set(TARGETS), "Upgrade requires both verified platforms")
+    review = json.loads(review_path.read_text(encoding="utf-8-sig"))
+    review = review.get("data", review)
+    require(review["action"] == "prepare-private-payment", "Wrong activation review")
+    activation = review["activation"]
+    previous = activation["previous"]["semantic_version"]
+    nxt = activation["next"]["semantic_version"]
+    rules = review["rules_sha256"]
+    require(type(previous) is int and type(nxt) is int and 0 < previous < nxt <= 0xffffffff
+            and isinstance(rules, list) and len(rules) == 32 and any(rules)
+            and all(type(b) is int and 0 <= b <= 255 for b in rules), "Invalid upgrade rules")
+    plan = {"previous": previous, "next": nxt, "rules_sha256": rules}
+    for platform, result in releases.items():
+        plan[platform] = {
+            "manifest_sha256": list(bytes.fromhex(result["release_manifest_sha256"])),
+            "node_sha256": list(bytes.fromhex(result["node_sha256"])),
+            "aoem_sha256": list(bytes.fromhex(result["aoem_runtime_sha256"])),
+        }
+    return plan
 
 
 def main():
@@ -150,6 +179,8 @@ def main():
     parser.add_argument("--signer", required=True, help="Expected publisher principal")
     parser.add_argument("--novovm-commit", required=True)
     parser.add_argument("--aoem-commit", required=True)
+    parser.add_argument("--activation-review", type=Path,
+                        help="Include the director's upgrade review using both verified packages")
     for platform in TARGETS:
         parser.add_argument(f"--{platform}", type=Path, help="Extracted standard base package")
         parser.add_argument(f"--{platform}-signature", type=Path)
@@ -167,7 +198,9 @@ def main():
                 lock_pairs.add(locks)
         require(releases, "Provide at least one platform package")
         require(len(lock_pairs) == 1, "Release Cargo locks differ across platforms")
-    except (KeyError, OSError, TypeError, ValueError) as error:
+        if args.activation_review:
+            plan = upgrade_review(args.activation_review, releases)
+    except (KeyError, OSError, TypeError, ValueError, AttributeError) as error:
         print(f"Release verification failed: {error}", file=sys.stderr)
         return 1
     # Only register after every requested signature and the cross-platform lock check.
@@ -178,6 +211,8 @@ def main():
         if helper.is_file() and folder.parent == managed:
             subprocess.run([sys.executable, "-B", str(helper), "signed", str(folder),
                             releases[platform]["release_manifest_sha256"]], check=False)
+    if args.activation_review:
+        releases["upgrade_review"] = plan
     print(json.dumps({"novovm_commit": args.novovm_commit, "aoem_commit": args.aoem_commit,
                       **releases}, indent=2))
     return 0

@@ -47,3 +47,45 @@ whose contents are under your control and keep it unchanged until installation.
 Release verification covers artifact identity and integrity. Runtime acceptance,
 such as verification of the original chain with the packaged libraries, has
 separate evidence.
+
+## Owner-issued network upgrades from V17
+
+The technical director's UCA 3012600 is the sole upgrade issuer on the
+NOV network. Its primary ML-DSA-65 reference was certified at H26. The
+protocol pins that reference independently of package metadata. OpenSSH
+checks on build artifacts remain mandatory in this release process.
+
+1. Use the existing `novovmctl native-business-activation` command with
+   `prepare-private-payment` and the local authenticated chain inputs. Check
+   the rule transition and fee policy. Save the JSON result. This step
+   issues no authority to switch.
+2. Use the two-platform verification command above with the extra argument
+   `--activation-review PREPARE_JSON`. The resulting `upgrade_review` field
+   contains the versions, canonical rules digest and both sets of manifest,
+   node and AOEM hashes. Review the hashes against the original packages.
+3. Supply only that field alongside the normal network and runtime pins to
+   the protected `novovm-uca-signer` in the original director's AppContainer.
+   The owner checks the displayed values and confirms once. Use the successful
+   response's `data` object as the public director release. Never copy the
+   director's key to a node. Never place the signature inside a manifest
+   whose digest it covers.
+4. On the exact staged platform, provide `--director-release FILE`,
+   `--node-binary FILE` and `--release-manifest FILE` alongside the
+   original validated AOEM and chain inputs, before the
+   `approve-private-payment` or `assemble-private-payment` subcommand.
+   The existing commands can derive the changing subject without a manual
+   `--subject-sha256` when verifying an issued release. A supplied pin must
+   still match. Every acknowledgement covers the release digest and the
+   exact certified parent. Discard stale acknowledgements when the parent
+   moves. Reuse the owner's signature only for the identical transition
+   and artifacts.
+5. Run `review-existing` on a detached database with the assembled
+   certificate and the locally computed subject digest. Check the runtime
+   and image against the release before coordinated cutover. Each updated
+   resident node additionally checks its own executable and AOEM pin.
+   The wallet checks the issuer and the weighted consensus certificate
+   against its certified chain. Upgrade signing is outside the payment path.
+
+The commands do not distribute files, change running services or schedule
+a fleet rollout. The existing deployment owner performs that work. An
+installed older binary cannot enforce the new issuer policy until updated.

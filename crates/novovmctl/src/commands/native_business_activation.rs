@@ -7,7 +7,7 @@ use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
             private_payment_business_rules, review_activation_for,
-            review_private_payment_activation, BusinessActivationConfig,
+            review_private_payment_activation, BusinessActivationConfig, DirectorRelease,
             PrivateNovPaymentActivationProfileV1, MAX_ACTIVATION_HEADER_BYTES,
             PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
@@ -96,6 +96,14 @@ pub struct Args {
     /// UCA commands default to V6. The private payment review uses its own version.
     #[arg(long)]
     target_semantic_version: Option<u32>,
+    /// Director-signed network release. Required to acknowledge or assemble V17.
+    #[arg(long)]
+    director_release: Option<PathBuf>,
+    /// Local staged node and platform manifest. Both must match the signed release.
+    #[arg(long, requires = "director_release")]
+    node_binary: Option<PathBuf>,
+    #[arg(long, requires = "director_release")]
+    release_manifest: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -121,16 +129,18 @@ impl PrivatePaymentProfileArgs {
 
 #[derive(Debug, ClapArgs)]
 struct ApprovalArgs {
+    /// Optional only when this node verifies a director-signed upgrade.
     #[arg(long)]
-    subject_sha256: String,
+    subject_sha256: Option<String>,
     #[arg(long)]
     output: PathBuf,
 }
 
 #[derive(Debug, ClapArgs)]
 struct AssemblyArgs {
+    /// Optional only when this node verifies a director-signed upgrade.
     #[arg(long)]
-    subject_sha256: String,
+    subject_sha256: Option<String>,
     #[arg(long = "approval", required = true, num_args = 1)]
     approvals: Vec<PathBuf>,
     #[arg(long)]
@@ -195,6 +205,34 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     let mut config = ResidentConfig::load(&args.node_config).map_err(invalid)?;
     let library_sha256 = parse_digest(&args.library_sha256)?;
     check_library(&config.library, library_sha256)?;
+    let issued = if let Some(path) = args.director_release.as_ref() {
+        if !matches!(
+            args.command,
+            Command::ApprovePrivatePayment { .. } | Command::AssemblePrivatePayment { .. }
+        ) {
+            return Err(invalid("unexpected signed upgrade input"));
+        }
+        let release: DirectorRelease =
+            serde_json::from_slice(&bounded(path, 32 * 1024)?).map_err(invalid)?;
+        let target = release.target().map_err(invalid)?;
+        if target.aoem_sha256 != library_sha256
+            || file_digest(
+                args.node_binary
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing staged node"))?,
+            )? != target.node_sha256
+            || file_digest(
+                args.release_manifest
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing platform manifest"))?,
+            )? != target.manifest_sha256
+        {
+            return Err(invalid("staged files differ from director release"));
+        }
+        Some(release)
+    } else {
+        None
+    };
     let runtime =
         AoemExecFacade::open(&config.library, AoemExecOpenOptions::default()).map_err(invalid)?;
     let private_profile_args = match &args.command {
@@ -250,6 +288,13 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         ),
     }
     .map_err(invalid)?;
+    // A release is authenticated by approve / assemble on this exact reviewed
+    // object. Only that route derives the changing parent without manual input.
+    let issued_release = issued.is_some();
+    let reviewed = match issued {
+        Some(release) => reviewed.with_release(release),
+        None => reviewed,
+    };
     let subject = reviewed.subject();
     let transcript = subject.signing_bytes().map_err(invalid)?;
     let hash = Sha256::digest(transcript);
@@ -264,6 +309,7 @@ fn execute(args: Args) -> Result<Value, CtlError> {
             json!({
                 "action":"prepare-private-payment",
                 "subject_sha256":subject_sha256,
+                "rules_sha256":subject.upgrade_rules_digest().map_err(invalid)?,
                 "profile_sha256":profile.profile_sha256.to_ascii_lowercase(),
                 "activation":subject,
                 "profile":private_profile,
@@ -275,7 +321,7 @@ fn execute(args: Args) -> Result<Value, CtlError> {
                 subject_sha256: expected,
                 output,
             } = approval;
-            check_subject(&expected, digest)?;
+            check_bound_subject(expected.as_deref(), digest, issued_release)?;
             let approval = reviewed.approve(&runtime).map_err(invalid)?;
             check_library(&config.library, library_sha256)?;
             write_new(&output, &approval)?;
@@ -292,7 +338,7 @@ fn execute(args: Args) -> Result<Value, CtlError> {
                 approvals,
                 output,
             } = assembly;
-            check_subject(&expected, digest)?;
+            check_bound_subject(expected.as_deref(), digest, issued_release)?;
             if approvals.len() > config.genesis.validators.len() {
                 return Err(CtlError::InvalidArgument(
                     "approval count exceeds the original validator set".into(),
@@ -336,6 +382,18 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         }
     };
     Ok(report)
+}
+
+fn check_bound_subject(
+    expected: Option<&str>,
+    digest: [u8; 32],
+    issued: bool,
+) -> Result<(), CtlError> {
+    match expected {
+        Some(pin) => check_subject(pin, digest),
+        None if issued => Ok(()),
+        None => Err(invalid("missing reviewed subject SHA-256")),
+    }
 }
 
 fn check_subject(expected: &str, digest: [u8; 32]) -> Result<(), CtlError> {

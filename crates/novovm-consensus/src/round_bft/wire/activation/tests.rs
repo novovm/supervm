@@ -62,6 +62,38 @@ fn business_activation_requires_original_weighted_quorum_on_exact_anchor() -> Re
     let mut changed = subject;
     changed.context.height += 1;
     assert!(VerifiedBusinessActivation::verify(changed, &quorum, &set).is_err());
+    // A director issues once. The existing validators acknowledge the
+    // released binaries and the exact current parent, with the same quorum.
+    let pin = [31u8; 32];
+    let vote = subject.vote_bytes(Some(pin))?;
+    let mut signed: Vec<_> = (0..3)
+        .map(|i| ActivationApproval {
+            signer: members[i].id(),
+            signature: keys[i].sign(&vote).to_bytes(),
+        })
+        .collect();
+    signed.sort_by_key(|v| v.signer);
+    let verify = |subject, votes: &[ActivationApproval], pin| {
+        VerifiedBusinessActivation::verify_for_release(subject, votes, &set, Some(pin))
+    };
+    verify(subject, &signed, pin)?;
+    assert!(verify(subject, &signed[..2], pin).is_err());
+    assert!(verify(subject, &signed, [32; 32]).is_err());
+    assert!(verify(subject, &quorum, pin).is_err());
+    assert!(VerifiedBusinessActivation::verify(subject, &signed, &set).is_err());
+    let mut parent = subject;
+    parent.parent_state_root[0] ^= 1;
+    parent.context.height += 1;
+    assert_eq!(
+        subject.upgrade_rules_digest()?,
+        parent.upgrade_rules_digest()?
+    );
+    assert!(verify(parent, &signed, pin).is_err());
+    parent.next.effects[0] ^= 1;
+    assert_ne!(
+        subject.upgrade_rules_digest()?,
+        parent.upgrade_rules_digest()?
+    );
     let mut reversed = quorum;
     reversed.reverse();
     assert!(VerifiedBusinessActivation::verify(subject, &reversed, &set).is_err());

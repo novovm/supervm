@@ -228,7 +228,6 @@ impl FinalityVerifier {
         parent: &ParentPoint,
         previous: novovm_consensus::round_bft::wire::activation::BusinessRules,
     ) -> Result<()> {
-        use novovm_consensus::round_bft::wire::activation::VerifiedBusinessActivation;
         let subject = config.activation;
         ensure!(
             subject.context == self.context(parent)?
@@ -238,7 +237,7 @@ impl FinalityVerifier {
                 && subject.previous == previous,
             "business activation differs from the certified parent or its rules"
         );
-        VerifiedBusinessActivation::verify(subject, &config.approvals, &self.set)?;
+        config.verify(&self.set)?;
         Ok(())
     }
 

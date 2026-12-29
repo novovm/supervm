@@ -45,6 +45,7 @@ mod signer {
         review: Option<Review>,
         device_review: Option<DeviceReview>,
         enrollment_review: Option<EnrollmentReview>,
+        upgrade_review: Option<novovm_protocol::network_upgrade::NetworkUpgrade>,
     }
 
     #[derive(Deserialize)]
@@ -172,6 +173,20 @@ mod signer {
 
         // Keep the recovered key in zeroizing memory. No secret leaves the worker.
         let recovering = request.recovery_identity.as_deref();
+        if request.upgrade_review.is_some() {
+            ensure!(
+                request.chain_id == novovm_protocol::nov_network::CHAIN_ID
+                    && request.genesis == novovm_protocol::nov_network::GENESIS
+                    && !request.confirm_backup
+                    && recovering.is_none()
+                    && request.review.is_none()
+                    && request.device_review.is_none()
+                    && request.enrollment_review.is_none()
+                    && key_path.try_exists()?
+                    && backup_path.try_exists()?,
+                "isolated upgrade requires the existing technical director identity"
+            );
+        }
         if request.enrollment_review.is_some() {
             ensure!(
                 !request.confirm_backup
@@ -290,9 +305,39 @@ mod signer {
             );
         }
         ensure!(
-            !imported || recovering.is_some() || request.device_review.is_some(),
+            !imported
+                || recovering.is_some()
+                || request.device_review.is_some()
+                || request.upgrade_review.is_some(),
             "restored identity cannot register"
         );
+        if let Some(upgrade) = request.upgrade_review {
+            let director = novovm_protocol::nov_network::TECHNICAL_DIRECTOR_KEY_REF;
+            ensure!(
+                fingerprint.as_slice() == director,
+                "not the technical director UCA"
+            );
+            let message = upgrade
+                .signing_bytes(&director)
+                .context("incomplete upgrade")?;
+            let caption = format!(
+                "NOVOVM network {}\nTechnical director UCA {}\n{}\nV{} -> V{}\nRules {}\nWindows manifest {}\nNode {}\nAOEM {}\nLinux manifest {}\nNode {}\nAOEM {}\n\nRelease SHA-256 {}\n\nIssue this network upgrade?",
+                request.chain_id, novovm_protocol::nov_network::TECHNICAL_DIRECTOR_UCA, identity, upgrade.previous, upgrade.next,
+                hex(&upgrade.rules_sha256), hex(&upgrade.windows.manifest_sha256),
+                hex(&upgrade.windows.node_sha256), hex(&upgrade.windows.aoem_sha256),
+                hex(&upgrade.linux.manifest_sha256), hex(&upgrade.linux.node_sha256),
+                hex(&upgrade.linux.aoem_sha256), hex(&Sha256::digest(&message)));
+            ensure!(
+                super::uca_ui::confirm_upgrade(&caption),
+                "upgrade cancelled"
+            );
+            // The same pure-context AOEM verifier used by the validator set.
+            // NetworkUpgrade alone constructs the domain-separated public body.
+            let context = b"NOVOVM/consensus/ML-DSA-65/v2";
+            let signature = sign(secret, &message, context)?;
+            runtime.verify(public, &message, context, &signature)?;
+            return Ok(json!({"upgrade":upgrade, "public_key":public,"signature":signature}));
+        }
         if let Some(review) = request.enrollment_review {
             use novovm_protocol::{
                 native_economics::SignedEconomicEnrollmentV1,

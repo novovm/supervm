@@ -151,6 +151,9 @@ impl ResidentNode {
     pub fn start(mut config: ResidentConfig, mode: StartMode) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        if let Some(activation) = &config.business_activation {
+            activation.check_node_image()?;
+        }
         let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
         let public = prepared.identities.transport.public_key();
@@ -173,6 +176,9 @@ impl ResidentNode {
     ) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        if let Some(activation) = &config.business_activation {
+            activation.check_node_image()?;
+        }
         let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
         Self::start_prepared(config, mode, transport, prepared, v14_node_startup)

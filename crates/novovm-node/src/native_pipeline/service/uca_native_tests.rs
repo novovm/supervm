@@ -2042,6 +2042,7 @@ fn economic_payment_replay_requires_exact_approved_parent_and_profile() -> Resul
         next,
     };
     let mut approved = BusinessActivationConfig {
+        director_release: None,
         activation,
         approvals: vec![ActivationApproval {
             signer: validator.id(),

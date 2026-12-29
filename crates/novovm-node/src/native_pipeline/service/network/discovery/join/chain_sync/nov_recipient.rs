@@ -372,7 +372,12 @@ pub struct InstalledNovRecipientState {
     tip: ParentPoint,
     latest: Option<CertifiedStep>,
     first_adaptive: Option<CertifiedStep>,
-    approved_payment_activation: Option<(ParentPoint, BusinessActivation, Vec<ActivationApproval>)>,
+    approved_payment_activation: Option<(
+        ParentPoint,
+        BusinessActivation,
+        Vec<ActivationApproval>,
+        Option<crate::native_pipeline::consensus::business_activation::DirectorRelease>,
+    )>,
 }
 
 /// The controller authorization as it appears at the certified cache head.
@@ -788,8 +793,9 @@ impl InstalledNovRecipientState {
         if self
             .approved_payment_activation
             .as_ref()
-            .is_some_and(|(at, subject, votes)| {
-                *at == parent
+            .is_some_and(|(at, subject, votes, release)| {
+                *release == certificate.director_release
+                    && *at == parent
                     && subject.previous == previous
                     && *subject == certificate.activation
                     && votes.len() == certificate.approvals.len()
@@ -807,6 +813,7 @@ impl InstalledNovRecipientState {
             parent,
             certificate.activation,
             certificate.approvals.clone(),
+            certificate.director_release.clone(),
         ));
         Ok(())
     }
