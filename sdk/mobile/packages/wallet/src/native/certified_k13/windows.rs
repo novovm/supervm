@@ -2,8 +2,12 @@
 use super::*;
 use crate::enrollment_reward::installed::{BusinessActivationConfig, InstalledEnrollment};
 use crate::enrollment_reward::{check_private_path, read_protected_packet, store_windows};
-use novovm_node::native_pipeline::consensus::business_activation::GenesisB2;
-use novovm_protocol::{private_nov_b2 as b2, uca_spend::spend_key_ref_v1};
+use novovm_node::native_pipeline::{
+    consensus::business_activation::GenesisB2, service::network::CertifiedNovRecipientAuthority,
+};
+use novovm_protocol::{
+    private_nov_b2 as b2, private_nov_k13::statement, uca_spend::spend_key_ref_v1,
+};
 use novovm_relay::purpose_keys::{load_mldsa, PurposeKeyMaterialV3, PurposeV1};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -223,19 +227,19 @@ impl EnrolledPayment<'_> {
                     packet_sha256: Sha256::digest(&raw).into(),
                     receipt: tx.public.digest()?,
                 };
-                let seal = payment_seal(
+                let record = payment_record(
                     &slot,
                     review,
                     &parent,
                     payment.packet_sha256,
                     payment.receipt,
                 )?;
-                reserve_once(&slot.with_extension("payment-review"), &seal)?;
+                reserve_once(&slot.with_extension("payment-review"), &record)?;
                 Ok((
                     ReviewedDelivery {
                         parent,
                         marker: slot.with_extension("payment-delivery"),
-                        binding: seal,
+                        binding: Sha256::digest(&record).into(),
                         body: Zeroizing::new(raw),
                     },
                     payment,
@@ -285,7 +289,6 @@ impl EnrolledPayment<'_> {
             state,
             &mut verifier,
             |state, runtime, verifier, _, prepared| {
-                use novovm_protocol::private_nov_k13::statement;
                 let keys = Keys::open(self.wallet.directory, runtime, &prepared, false)?;
                 let delivery = keys.slot.with_extension("payment-delivery");
                 check_private_path(&delivery)?;
@@ -295,7 +298,7 @@ impl EnrolledPayment<'_> {
                 );
                 let review = self.delivery_review(&prepared)?;
                 let parent = state.verified_payment_parent(&prepared.public)?;
-                let seal = payment_seal(
+                let record = payment_record(
                     &keys.slot,
                     review,
                     &parent,
@@ -304,7 +307,7 @@ impl EnrolledPayment<'_> {
                 )?;
                 ensure!(
                     read_protected_packet(&keys.slot.with_extension("payment-review"))?.as_slice()
-                        == seal,
+                        == record,
                     "different approved B2 payment"
                 );
                 let raw = read_protected_packet(&keys.slot.with_extension("payment"))?;
@@ -344,7 +347,7 @@ impl EnrolledPayment<'_> {
                 Ok(ReviewedDelivery {
                     parent,
                     marker: delivery,
-                    binding: seal,
+                    binding: Sha256::digest(&record).into(),
                     body: raw,
                 })
             },
@@ -389,16 +392,15 @@ impl Keys {
             spend_key_ref_v1(pk)? == intent.spend_key_ref,
             "wrong enrollment controller"
         );
-        let id = Sha256::new()
-            .chain_update(b"NOV/wallet/local/B2/1")
-            .chain_update(intent.chain_id.to_be_bytes())
-            .chain_update(intent.genesis)
-            .chain_update(&intent.payer)
-            .chain_update(intent.authorization_epoch.to_be_bytes())
-            .chain_update(intent.spend_key_ref)
-            .chain_update(spent.output.note_commitment)
-            .finalize();
-        let slot = dir.join(format!("b2-{id:x}.sealed"));
+        let id = local_id(
+            intent.chain_id,
+            &intent.genesis,
+            &intent.payer,
+            intent.authorization_epoch,
+            &intent.spend_key_ref,
+            &spent.output.note_commitment,
+        );
+        let slot = local_slot(dir, id);
         check_private_path(&slot)?;
         // Keep the original per-note name to detect prior reservations. Never
         // recover, regenerate or silently replace a retired delegation.
@@ -464,26 +466,152 @@ fn payment_review(prepared: &PreparedOfflinePayment<'_>) -> Result<[u8; 32]> {
         .into())
 }
 
-// This digest stays in the owner's DPAPI store. It is not a wire field.
-fn payment_seal(
+fn local_id(
+    chain: u64,
+    genesis: &[u8; 32],
+    payer: &[u8],
+    epoch: u64,
+    controller: &[u8; 32],
+    note: &[u8; 32],
+) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"NOV/wallet/local/B2/1")
+        .chain_update(chain.to_be_bytes())
+        .chain_update(genesis)
+        .chain_update(payer)
+        .chain_update(epoch.to_be_bytes())
+        .chain_update(controller)
+        .chain_update(note)
+        .finalize()
+        .into()
+}
+
+fn local_slot(dir: &Path, id: [u8; 32]) -> PathBuf {
+    let id = sha2::digest::Output::<Sha256>::from(id);
+    dir.join(format!("b2-{id:x}.sealed"))
+}
+
+impl funding::RecoveredHolding {
+    /// Keep locally before approval. Never include in the payment wire.
+    pub fn payment_record_id(&self) -> [u8; 32] {
+        let at = &self.authority;
+        local_id(
+            at.chain_id,
+            &at.genesis,
+            at.account.as_bytes(),
+            at.authorization_epoch,
+            &at.management_key_ref,
+            &self.note.output.note_commitment,
+        )
+    }
+}
+
+// Retain the approved identifiers before delivery, even if the process never
+// reports a response. The delivery marker commits to this entire DPAPI record.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaymentRecord {
+    slot: String,
+    review: [u8; 32],
+    parent: ReviewedParent,
+    statement: [u8; 32],
+    packet_sha256: [u8; 32],
+    receipt: [u8; 32],
+}
+
+fn payment_record(
     slot: &Path,
     review: [u8; 32],
     parent: &ReviewedParent,
-    packet: [u8; 32],
+    packet_sha256: [u8; 32],
     receipt: [u8; 32],
-) -> Result<[u8; 32]> {
+) -> Result<Vec<u8>> {
     let statement = read_protected_packet(&slot.with_extension("statement"))?;
-    Ok(Sha256::new()
-        .chain_update(review)
-        .chain_update(parent.height.to_be_bytes())
-        .chain_update(parent.state_version.to_be_bytes())
-        .chain_update(parent.decision_hash)
-        .chain_update(parent.receipt_batch_commitment)
-        .chain_update(Sha256::digest(&*statement))
-        .chain_update(packet)
-        .chain_update(receipt)
-        .finalize()
-        .into())
+    Ok(serde_json::to_vec(&PaymentRecord {
+        slot: slot
+            .file_stem()
+            .context("missing B2 slot")?
+            .to_string_lossy()
+            .into_owned(),
+        review,
+        parent: *parent,
+        statement: Sha256::digest(&*statement).into(),
+        packet_sha256,
+        receipt,
+    })?)
+}
+
+impl RetainedPayment {
+    /// Recover the original local reference only. A delivery reservation does
+    /// not establish submission, and only independent certified replay can credit funds.
+    pub fn reopen_local(
+        dir: &Path,
+        id: [u8; 32],
+        at: &CertifiedNovRecipientAuthority,
+        runtime: &MldsaRuntime,
+    ) -> Result<(Self, bool)> {
+        let slot = local_slot(dir, id);
+        let review_path = slot.with_extension("payment-review");
+        check_private_path(&review_path)?;
+        ensure!(review_path.try_exists()?, "missing B2 payment review");
+        let bytes = read_protected_packet(&review_path)?;
+        let record: PaymentRecord = serde_json::from_slice(&bytes)?;
+        let marker = slot.with_extension("payment-delivery");
+        check_private_path(&marker)?;
+        let reserved = marker.try_exists()?;
+        if reserved {
+            let binding: [u8; 32] = Sha256::digest(&*bytes).into();
+            ensure!(
+                read_protected_packet(&marker)?.as_slice() == binding,
+                "B2 delivery marker mismatch"
+            );
+        }
+        let path = slot.with_extension("payment");
+        let raw = read_protected_packet(&path)?;
+        let signed = read_protected_packet(&slot.with_extension("statement"))?;
+        let tx =
+            PrivateNovTransactionV1::decode(&raw, PacketBudget::default().max_transaction_bytes)?;
+        let parent = record.parent;
+        ensure!(
+            slot.file_stem() == Some(std::ffi::OsStr::new(&record.slot))
+                && record.packet_sha256 == <[u8; 32]>::from(Sha256::digest(&*raw))
+                && record.statement == <[u8; 32]>::from(Sha256::digest(&*signed))
+                && signed.len() == 96
+                && tx.public.digest()? == record.receipt
+                && anchor(&tx.public)
+                    == (
+                        at.chain_id,
+                        at.genesis,
+                        parent.height,
+                        parent.block_hash,
+                        parent.state_root
+                    )
+                && tx.proof.starts_with(b2::CONTROLLER_ENVELOPE),
+            "B2 retained record mismatch"
+        );
+        let auth = b2::Authorization::decode(tx.proof).map_err(anyhow::Error::msg)?;
+        ensure!(
+            spend_key_ref_v1(auth.public_key)? == at.management_key_ref
+                && signed.as_slice()
+                    == statement(&tx.public, signed[32..64].try_into()?, auth.public_key)?,
+            "B2 retained controller mismatch"
+        );
+        runtime.verify(
+            auth.public_key,
+            &signed,
+            b2::PAYMENT_CONTEXT,
+            auth.signature,
+        )?;
+        Ok((
+            Self {
+                path,
+                parent,
+                packet_sha256: record.packet_sha256,
+                receipt: record.receipt,
+            },
+            reserved,
+        ))
+    }
 }
 
 /// Unlike idempotent packet storage, even an identical prior reservation

@@ -17,7 +17,7 @@ use novovm_protocol::{
 use novovm_wallet::{
     enrollment_reward::installed::{BusinessActivationConfig, InstalledEnrollment},
     native::{
-        certified_k13::windows::{EnrolledPayment, SpendSource},
+        certified_k13::windows::{EnrolledPayment, RetainedPayment, SpendSource},
         funding::{IncomeSource, ReviewedIncome},
         verify_current_view_at, InstalledNovRecipientState, PrivatePaymentProofSessions,
         ReviewedParent,
@@ -79,11 +79,14 @@ pub(super) fn check_action(input: &Input) -> Result<()> {
         );
         return Ok(());
     }
+    let lookup = action == "b2-retained";
     ensure!(
-        input.node_enrollment.is_none() && input.signature.is_none() && input.digest.is_none(),
+        input.node_enrollment.is_none()
+            && input.signature.is_none()
+            && input.digest.is_some() == lookup,
         "unexpected B2 input"
     );
-    if action == "b2-contact" {
+    if action == "b2-contact" || lookup {
         ensure!(
             input.payment.is_none() && input.received.is_none() && input.activation.is_none(),
             "unexpected contact input"
@@ -165,7 +168,10 @@ pub(super) fn run(
     // need to authenticate the enrollment and open a directory here.
     let (bytes, packet, signed);
     let mut inspection = None;
-    if matches!(input.action.as_str(), "b2-contact" | "b2-review") {
+    if matches!(
+        input.action.as_str(),
+        "b2-contact" | "b2-review" | "b2-retained"
+    ) {
         ensure!(owner.identity_status()?.1, "missing identity delivery");
         bytes = owner.delivered_packet()?;
         packet = packet::decode(&bytes)?;
@@ -207,6 +213,19 @@ pub(super) fn run(
             &payer,
             &view,
         )?;
+        if input.action == "b2-retained" {
+            let (saved, reserved) = RetainedPayment::reopen_local(
+                owner.directory,
+                input.digest.context("missing B2 record ID")?,
+                &at,
+                &runtime,
+            )?;
+            return Ok(
+                json!({"parent":saved.parent,"packet_sha256":saved.packet_sha256,
+                "receipt":saved.receipt,"retained_payment":saved.path,"delivery_reserved":reserved,
+                "scope":"local_only","finality":"unverified"}),
+            );
+        }
         let original: Hash = Sha256::digest(&*bytes).into();
         if input.action == "b2-contact" {
             state.read_local_enrollment_reward(&at, &bytes)?;
@@ -385,6 +404,7 @@ pub(super) fn run(
             "amount_atoms":amount.to_string(),"fee_atoms":charge.to_string(),"change_atoms":change.to_string(),
             "certificate_verified":rules.is_some(),"prover_capability_checked":rules.is_some(),
             "recipient":dest.number,"current_depths":depths,"proof_prepared":false,
+            "local_record_id":holding.payment_record_id(),
             "elapsed_ms":started.elapsed().as_millis(),"signed":false,"submitted":false}),
         );
     }
