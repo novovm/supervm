@@ -562,6 +562,18 @@ fn replacement_after_retirement(retired: SocketAddr, next: Option<SocketAddr>) -
     next.is_some_and(|address| address != retired)
 }
 
+// The authenticated UDP subscription expired with no live standby. Only
+// when no IPC frame is pending can the discovery carrier skip its drain.
+// Keep the terminal stdio error and never replay the desktop request.
+fn no_native_standby(subscribed: bool, input_pending: bool) -> anyhow::Error {
+    let error = anyhow::anyhow!("native unavailable; no replay");
+    if subscribed && !input_pending {
+        error.context(IdleCarrierLost)
+    } else {
+        error
+    }
+}
+
 // Only read-only transport preparation can be rearmed. Never retry a
 // rejected offer, a grant check, a login proof or a desktop operation.
 async fn prepare_replacement<T>(
@@ -3332,8 +3344,12 @@ impl<'a> ClientOwnerV1<'a> {
                     } else if !io_failed {
                         eprintln!("ASAS native idle deadline");
                     }
-                    let (mut spare, route, wake) =
-                        standby.take().context("native unavailable; no replay")?;
+                    let (mut spare, route, wake) = standby.take().ok_or_else(|| {
+                        no_native_standby(
+                            subscribed_worker.is_some(),
+                            read.is_some() || !frame.is_empty(),
+                        )
+                    })?;
                     ensure!(
                         spare
                             .login
@@ -3609,6 +3625,20 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[test]
+    fn native_expiry_skips_drain_only_on_an_idle_subscription() {
+        for (subscribed, pending) in [(false, false), (false, true), (true, true), (true, false)] {
+            let error = no_native_standby(subscribed, pending).context(ClientFailureStage::Stdio);
+            assert_eq!(error.is::<IdleCarrierLost>(), subscribed && !pending);
+            assert!(!error.is::<NativePathUnavailable>());
+            assert!(error.is::<ClientFailureStage>());
+            assert_eq!(
+                error.root_cause().to_string(),
+                "native unavailable; no replay"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn only_pre_admission_transport_loss_can_rearm_a_spare() -> Result<()> {
