@@ -1,0 +1,19 @@
+{
+  "release": "8b83a3f9c2a854837871344642d0d731fbb2838fae3656141d126202210dec2d",
+  "director_sha256": "0dbd662e61dfd6d313a8433be0a9e4ffa7219d32176e4fab3a72f952f54747ca",
+  "director_bytes": 19752,
+  "novovm_commit": "4714ff808f14863d9bc6b3762bb1c336d8bbdc9a",
+  "aoem_commit": "684ee91811dcb58c69b6302386059d4bb4741cb1",
+  "windows": {
+    "name": "novovm-windows-x86_64-4714ff80.zip",
+    "bytes": 258763659,
+    "unpacked_bytes": 465134860,
+    "sha256": "efa9a4bb305461dfa3a3b7b7aef7b3ce8d7d51177a79376c9836cf55e34ec418"
+  },
+  "linux": {
+    "name": "novovm-linux-x86_64-4714ff80.tar.gz",
+    "bytes": 294582156,
+    "unpacked_bytes": 594780752,
+    "sha256": "fcabcd6b261bef35b4b29cf1baf962ea6487a5c9f73ec03fa348410fd9d1b28b"
+  }
+}

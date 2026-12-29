@@ -83,6 +83,100 @@ recomputes its own rules and verifies the issuer independently.
    The wallet checks the issuer and the weighted consensus certificate
    against its certified chain. Upgrade signing is outside the payment path.
 
-The commands do not distribute files, change running services or schedule
-a fleet rollout. The existing deployment owner performs that work. An
-installed older binary cannot enforce the new issuer policy until updated.
+## Install and activate the signed V17 release on the existing chain
+
+Use `scripts/novovm-upgrade.py` with Python 3.11 or later under the original
+deployment supervisor. An older node has no downloader. The UCA deployment
+owner must provision the trusted script, verifier, `scripts/novovm-v17.json`
+and protected site settings once on each host. Neither the mirror nor the
+node account may modify these tools, settings or application binaries.
+The plan identifies the unchanged release archives. The chain's director
+key authorizes the actual installed content.
+
+### Local inputs
+
+Keep the site JSON outside the release and Git. Use absolute paths and
+lowercase SHA-256 hex. Do not copy one validator's site to a second machine.
+
+- `source` is a direct HTTPS directory or absolute local mirror containing
+  `DirectorRelease.json` and the named platform archive. Use normal TLS
+  verification, no redirects or credentials in URLs.
+- `root` is an existing private installation directory for this transition.
+  Use a local filesystem with hard links. Grant the deployment account
+  write access and the original service account read and execute access.
+  Protect all ancestors, native dependencies and the supervisor environment.
+- `trusted_aoem` and `trusted_aoem_sha256` identify the previously trusted
+  independent local library. Never use a download as its own trust anchor.
+- `node_config` and `node_config_sha256` identify the original V16 config.
+  Keep its absolute storage, NOVONET and protected key paths unchanged.
+  `progress` identifies the original resident progress report. `validator_id`
+  is the local validator's authenticated 32-byte identifier in hex.
+- `preceding_parent`, `anchor` and `profile` are the verified preceding
+  parent JSON, finalized header proof and payment profile respectively.
+  Each requires a companion field with the suffix `_sha256`. Refresh the
+  first two from the authenticated chain if the head changes.
+- Only the validator confirmation job needs `outbox`, an absolute,
+  durable, protected directory writable by that original validator.
+
+### Deployment events
+
+Run these actions from the trusted tool directory. Each failed command stops
+that transition. Retain the original database, service and signing journals.
+Never authorize a rollback, partial fleet restart or mixed-version run.
+
+1. On an issued release event, invoke the following as the installer on each
+   host. The script checks the director's signature before fetching the
+   archive, validates all files, installs by release digest, binds the loader
+   and derives the next subject from the local authenticated parent. Existing
+   installations are reverified offline. Compare all four receipts.
+
+   ```text
+   python -IB novovm-upgrade.py prepare --site SITE
+   ```
+
+2. After reconciling existing votes and reservations, the authorized
+   validator job can run `acknowledge --site SITE` under the existing
+   protected service identity. This invokes the native validator signer.
+   Never remove a reservation to retry an interrupted signer. Reconcile the
+   original output first. The director does not sign again. Collect the
+   original public responses for the same subject. Use the native weighted
+   threshold and publish the resulting certificate under its exact subject.
+
+   ```text
+   python -IB novovm-upgrade.py assemble --site SITE --approval VOTE1 --approval VOTE2 --approval VOTE3 --certificate V17-SUBJECT.json
+   ```
+
+3. On certificate availability, each host derives `SUBJECT` from its own
+   tip and fetches only `V17-<subject_sha256>.json` from the configured source.
+   A local certificate may instead be passed with `--certificate FILE`.
+   The packaged CLI independently validates the schedule, signatures and
+   recovery on an isolated copy of the database. The live database is
+   forbidden as `COPY`. If the parent changes discard the obsolete subject
+   and its votes. The same director release can cover the new subject if
+   the binaries, manifests and rules remain identical.
+
+   ```text
+   python -IB novovm-upgrade.py qualify --site SITE --database-copy COPY
+   ```
+
+4. After all members qualify and the first payment is ready, the UCA
+   coordinator drains the four processes at the same parent. The privileged
+   pre-start hook below rechecks local state and detached recovery, then
+   publishes `selected.json` atomically without overwriting another selection.
+   The coordinator waits for all four successful selections before starting
+   any new process. Keep the original identity, network restrictions,
+   environment and stop mechanism. Start the foreground hook as the original
+   service user. It verifies the local installation and opens only the
+   existing chain, including on subsequent offline restarts.
+
+   ```text
+   python -IB novovm-upgrade.py switch --site SITE --database-copy COPY
+   python -IB novovm-upgrade.py run --site SITE
+   ```
+
+The hooks do not install a scheduler, stop a peer or change service manager
+configuration. A successful selection alone is insufficient to declare
+activation. Require all four running image and core hashes, the certified
+boundary, fresh peer authentication and matching finalized heads before
+reporting the rollout. The wallet independently verifies the certificate
+and actual payment receipts.

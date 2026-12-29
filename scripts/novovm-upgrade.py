@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Install an issued release beside the running node. Only the deployment owner switches."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler
+import zipfile
+
+verify = SimpleNamespace(**{k: v for k, v in runpy.run_path(
+    str(Path(__file__).with_name("novovm-verify-release.py"))).items() if not k.startswith("_")})
+require = verify.require
+digest = verify.digest
+OS = {"win32": "windows", "linux": "linux"}.get(sys.platform)
+EXE = ".exe" if OS == "windows" else ""
+
+
+def read(path, limit=4 << 20):
+    info = verify.plain(path)
+    require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, "Invalid or oversized input")
+    return verify.load_json(path.read_bytes())
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def durable(path, data):
+    with path.open("xb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def sync_dir(path):
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError("Use a direct HTTPS distribution endpoint")
+
+
+def distribution_file(source, name):
+    # Only deployment-controlled locations. The remote cannot name another URL,
+    # script, installation path, signing key or recovery database.
+    require(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]+", name), "Invalid artifact name")
+    if Path(source).is_absolute():
+        path = Path(source) / name
+        require(stat.S_ISREG(verify.plain(path).st_mode), "Expected a local release file")
+        stream = path.open("rb")
+    else:
+        parts = urlsplit(source)
+        require(parts.scheme == "https" and parts.hostname and not
+                (parts.username or parts.password or parts.query or parts.fragment),
+                "Expected an HTTPS directory or absolute local mirror")
+        stream = build_opener(NoRedirect()).open(source.rstrip("/") + "/" + name, timeout=60)
+        if stream.status != 200:
+            stream.close()
+            raise ValueError("Incomplete release download")
+    return stream
+
+
+def fetch(source, name, output, size, pin):
+    h = hashlib.sha256()
+    with distribution_file(source, name) as stream, output.open("xb") as out:
+        left = size
+        while left:
+            chunk = stream.read(min(left, 1 << 20))
+            require(chunk, "Truncated release")
+            left -= len(chunk)
+            h.update(chunk)
+            out.write(chunk)
+        require(not stream.read(1) and h.hexdigest() == pin, "Release length or SHA-256 mismatch")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def unpack(archive, root, remaining):
+    # The transport archive is already pinned. Extract regular files only, then
+    # match the entire resulting tree to the director-signed manifest.
+    seen = set()
+    root.mkdir()
+    windows = OS == "windows"
+    with (zipfile.ZipFile(archive) if windows else tarfile.open(archive, "r:gz")) as src:
+        for item in (src.infolist() if windows else src):
+            if windows:
+                name, size = item.filename, item.file_size
+                require(not item.is_dir() and stat.S_IFMT(item.external_attr >> 16)
+                        in (0, stat.S_IFREG), "Unexpected ZIP entry")
+            else:
+                name, size = item.name, item.size
+                require(item.isreg() and not item.sparse, "Unexpected tar entry")
+            parts = name.split("/")
+            require(all(p and p not in (".", "..") and not p.endswith((".", " "))
+                        and not any(c in p for c in "\\:\x00")
+                        and p.split(".")[0].upper() not in {"CON", "AUX", "PRN", "NUL",
+                            *(f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10))}
+                        for p in parts) and name.casefold() not in seen, "Unsafe or duplicate member")
+            seen.add(name.casefold())
+            require(0 <= size <= remaining, "Unpacked size exceeds release")
+            remaining -= size
+            dest = root.joinpath(*parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with (src.open(item) if windows else src.extractfile(item)) as inp, dest.open("xb") as out:
+                shutil.copyfileobj(inp, out, 1 << 20)
+                require(out.tell() == size, "Truncated archive member")
+                if not windows:
+                    os.fchmod(out.fileno(), 0o755 if item.mode & 0o111 else 0o644)
+                out.flush()
+                os.fsync(out.fileno())
+    require(remaining == 0, "Wrong unpacked size")
+    if not windows:
+        for folder, _, _ in os.walk(root, topdown=False):
+            sync_dir(folder)
+
+
+def validate_issuer(site, plan, folder):
+    path = folder / "DirectorRelease.json"
+    require(digest(path) == plan["director_sha256"], "Unexpected issuance")
+    lib = Path(site["trusted_aoem"])
+    require(lib.is_absolute() and not lib.resolve().is_relative_to(Path(site["root"]).resolve()),
+            "Verification must use an independent installed AOEM")
+    args = SimpleNamespace(director_release=path, trusted_aoem=lib,
+                           trusted_aoem_sha256=site["trusted_aoem_sha256"])
+    signed = verify.verify_director(args, {})
+    require(hashlib.sha256(signed).hexdigest() == plan["release"], "Wrong upgrade")
+    issued = read(path, 32768)["upgrade"]
+    require((issued["previous"], issued["next"]) == (16, 17), "Expected V16 to V17")
+    return issued
+
+
+def validate_package(plan, issued, folder):
+    package = folder / "package"
+    args = SimpleNamespace(novovm_commit=plan["novovm_commit"], aoem_commit=plan["aoem_commit"])
+    setattr(args, OS, package)
+    _, data = verify.verify_package(args, OS)
+    require(verify.platform_pins(data) == issued[OS], "Package differs from signed upgrade")
+    return data
+
+
+def install(site, plan, root, allow_fetch):
+    dest = root / plan["release"]
+    if dest.exists():
+        require(stat.S_ISDIR(verify.plain(dest).st_mode), "Invalid installation")
+        issued = validate_issuer(site, plan, dest)
+        return dest, issued, validate_package(plan, issued, dest)
+    require(allow_fetch, "Release not installed")
+    src = site["source"]
+    archive = plan[OS]
+    require(shutil.disk_usage(root).free > archive["bytes"] + archive["unpacked_bytes"],
+            "Insufficient space for this release")
+    with tempfile.TemporaryDirectory(dir=root, prefix=".pending-") as temp:
+        stage = Path(temp) / "release"
+        stage.mkdir()
+        fetch(src, "DirectorRelease.json", stage / "DirectorRelease.json",
+              plan["director_bytes"], plan["director_sha256"])
+        issued = validate_issuer(site, plan, stage)
+        blob = Path(temp) / "archive"
+        fetch(src, archive["name"], blob, archive["bytes"], archive["sha256"])
+        unpack(blob, stage / "package", archive["unpacked_bytes"])
+        data = validate_package(plan, issued, stage)
+        sync_dir(stage)
+        stage.rename(dest)
+        sync_dir(root)
+    return dest, issued, data
+
+
+def native_env(package, loader, pin):
+    env = os.environ.copy()
+    for name in ("AOEM_DLL_MANIFEST", "NOVOVM_AOEM_MANIFEST"):
+        env[name], env[name + "_REQUIRED"] = str(loader), "1"
+    env["NOVOVM_B2_AOEM_SHA256"] = pin
+    env["NOVOVM_AOEM_DLL"] = str(core(package))
+    env["NOVOVM_AOEM_ROOT"] = str(package / "aoem")
+    env["NOVOVM_AOEM_RUNTIME_PROFILE"] = str(package / "aoem/config/aoem-runtime-profile.json")
+    for name in ("NOVOVM_AOEM_PLUGIN_DIR", "NOVOVM_AOEM_PLUGIN_DIRS", "AOEM_FFI_PLUGIN_DIR",
+                 "AOEM_FFI_PLUGIN_DIRS", "AOEM_FFI_PERSIST_PLUGIN_DIR", "AOEM_FFI_WASM_PLUGIN_DIR",
+                 "AOEM_FFI_ZKVM_PLUGIN_DIR", "AOEM_FFI_MLDSA_PLUGIN_DIR"):
+        env[name] = str(package / "aoem" / OS / "core/plugins")
+    env["NOVOVM_AOEM_VARIANT"] = "core"
+    return env
+
+
+def core(package):
+    return package / "aoem" / OS / "core/bin" / ("aoem_ffi.dll" if EXE else "libaoem_ffi.so")
+
+
+def original(site):
+    path = Path(site["node_config"])
+    require(path.is_absolute() and digest(path) == site["node_config_sha256"],
+            "Original node configuration changed")
+    cfg = read(path)
+    require(cfg["profile"] == "native_execution_tick" and cfg["key_storage"] == "protected_v1"
+            and cfg["genesis"]["chain_id"] == verify.CHAIN
+            and cfg["business_activation"]["activation"]["next"]["semantic_version"] == 16,
+            "Expected original protected V16 node")
+    require(all(Path(cfg[key]).is_absolute() for key in
+                ("database", "signing_key_file", "transport_key_file", "novonet_config_file")),
+            "Relocating a relative custody or state path is forbidden")
+    local = [v for v in cfg["genesis"]["validators"]
+             if all(v["public_key"] != p["public_key"] for p in cfg["peers"])]
+    require(len(local) == 1 and hashlib.sha256(
+        b"novovm-round-bft/v2/mldsa65/validator-id\0" +
+        verify.octets(local[0]["public_key"], 1952)).hexdigest() == site["validator_id"],
+        "Site is not the original validator")
+    return cfg
+
+
+def progress(site):
+    p = read(Path(site["progress"]))
+    head = p["head"]
+    require(p["chain_id"] == verify.CHAIN and p["rpc_indexed_height"] == head["height"]
+            and p["current_height"] == head["height"] + 1 and not p["projection_error"]
+            and not p["recovery_in_progress"] and p["execution_failures"] == p["pending"] == 0,
+            "Unready node, outstanding work or recovery in progress")
+    state = p["consensus_diagnostic"]["local_progress"]
+    require(state["height"] == p["current_height"] and not any(state[k] for k in
+            ("business_active", "business_failures", "pending_journal", "outbox_pending",
+             "recovering", "frozen")), "Outstanding consensus work")
+    return head
+
+
+def same_parent(transition, head):
+    ctx = transition["context"]
+    require(ctx["height"] == head["height"] + 1 and ctx["parent_block_hash"] == head["block_hash"]
+            and ctx["parent_decision_hash"] == head["decision_hash"]
+            and transition["parent_state_root"] == head["state_root"]
+            and transition["parent_receipt_root"] == head["receipt_batch_commitment"]
+            and transition["parent_state_version"] == head["state_version"],
+            "Certified activation parent moved")
+
+
+def once(path, data):
+    if path.exists():
+        require(stat.S_ISREG(verify.plain(path).st_mode) and path.read_bytes() == data,
+                "Conflicting retained file")
+    else:
+        durable(path, data)
+        sync_dir(path.parent)
+
+
+def run_cli(base, command, params, env):
+    proc = subprocess.run([*base, command, *params], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode:
+        reason = f"native exit {proc.returncode}"
+        try:
+            reason = verify.load_json(proc.stderr)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise ValueError(f"{command}: {reason}")
+    result = verify.load_json(proc.stdout)
+    require(result["ok"] is True and result["command"] == "native-business-activation"
+            and result["data"]["action"] == command, "Unexpected native receipt")
+    return result["data"]
+
+
+def activation(args, site, root, directory, issued, info, cfg, env):
+    package = directory / "package"
+    pre = directory / "predecessor.json"
+    config = {**cfg, "library": str(core(package))}
+    # Privileged installation writes only side-by-side files. The validator
+    # account can read them but never needs write access to executable files.
+    if args.action in ("prepare", "switch"):
+        once(pre, encode(config))
+    require(read(pre) == config, "Changed predecessor")
+    anchor = Path(site["anchor"])
+    require(digest(anchor) == site["anchor_sha256"], "Anchor changed")
+    base = [package / "bin" / ("novovmctl" + EXE), "native-business-activation",
+            "--node-config", pre, "--library-sha256", info["aoem_runtime_sha256"],
+            "--preceding-parent", site["preceding_parent"], "--preceding-parent-sha256",
+            site["preceding_parent_sha256"].lower(), "--finalized-anchor", anchor,
+            "--target-semantic-version", "17"]
+    profile = ["--profile", site["profile"], "--profile-sha256", site["profile_sha256"].lower()]
+    head = progress(site)
+    review = run_cli(base, "prepare-private-payment", profile, env)
+    same_parent(review["activation"], head)
+    require(review["rules_sha256"] == issued["rules_sha256"], "Unsigned rule transition")
+    subject = review["subject_sha256"]
+    require(progress(site) == head, "Head advanced during prepare")
+    result = dict(subject_sha256=subject, height=head["height"] + 1)
+    if args.action == "prepare":
+        return result
+    bound = [*base, "--director-release", directory / "DirectorRelease.json",
+             "--node-binary", package / "bin" / ("novovm-node" + EXE),
+             "--release-manifest", package / verify.MANIFEST]
+    common = [*profile, "--subject-sha256", subject]
+    if args.action == "acknowledge":
+        require("outbox" in site and Path(site["outbox"]).is_absolute(),
+                "Confirmation requires the validator's original protected outbox")
+        # A crash after the protected operation starts is ambiguous. Never
+        # auto-sign again, even if the signature file has not appeared yet.
+        output = Path(site["outbox"]) / (directory.name + "-" + subject + ".json")
+        require(not output.exists() and not output.with_suffix(".reserved").exists(),
+                "Existing confirmation or unresolved reservation: reconcile without signing")
+        durable(output.with_suffix(".reserved"), encode(result))
+        sync_dir(output.parent)
+        vote = run_cli(bound, "approve-private-payment", [*common, "--output", output], env)
+        require(vote["subject_sha256"] == subject and progress(site) == head,
+                "Stale confirmation, do not use")
+        return dict(result, confirmation=str(output), sha256=digest(output))
+    if args.action in ("assemble", "switch") and args.approval:
+        require(args.certificate, "Provide a new certificate output")
+        votes = [arg for f in args.approval for arg in ("--approval", f)]
+        reply = run_cli(bound, "assemble-private-payment",
+                        [*common, *votes, "--output", args.certificate], env)
+        require(reply["subject_sha256"] == subject and progress(site) == head,
+                "Stale certificate, do not distribute")
+        result.update(certificate_sha256=digest(args.certificate),
+                      confirmations=reply["approval_count"])
+        if args.action == "assemble":
+            return result
+
+    if args.certificate:
+        certificate = read(args.certificate, 1 << 20)
+    else:
+        # Derive the only candidate from the authenticated local tip. The
+        # distributor has no role in selecting the boundary or its signers.
+        require(re.fullmatch(r"[0-9a-f]{64}", subject), "Invalid transition digest")
+        with distribution_file(site["source"], f"V17-{subject}.json") as stream:
+            raw = stream.read((1 << 20) + 1)
+        require(len(raw) <= 1 << 20, "Oversized activation certificate")
+        certificate = verify.load_json(raw)
+    require(isinstance(certificate, dict)
+            and certificate.get("director_release") == read(directory / "DirectorRelease.json")
+            and certificate["activation"] == review["activation"]
+            and certificate["private_payment_profile"] == review["profile"]
+            and certificate["predecessor"] == config["business_activation"],
+            "Certificate, release, profile or history differs")
+    # Snapshot the exact certificate being checked. Never re-read a downloaded
+    # file between detached recovery and publication of the selected config.
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        pinned = Path(temp) / "certificate.json"
+        durable(pinned, encode(certificate))
+        recovered = run_cli(base, "review-existing", [
+            "--subject-sha256", subject, "--certificate", pinned,
+            "--database-copy", args.database_copy, "--validator-id", site["validator_id"]], env)["recovered"]
+        require(recovered["head"] == head and recovered["semantic_version"] == 17
+                and bytes(recovered["validator"]).hex() == site["validator_id"]
+                and progress(site) == head, "Detached recovery mismatch or stale parent")
+        if args.action == "switch":
+            require(progress(site) == head and original(site) == cfg,
+                    "Node changed during qualification")
+            # Only the deployment coordinator invokes this after all owners
+            # drained. Never edit the original service, journal or database.
+            chosen = Path(temp) / "selected.json"
+            durable(chosen, encode({**config, "business_activation": certificate}))
+            selected = root / "selected.json"
+            if selected.exists():
+                require(read(selected) == read(chosen), "Different selection already exists")
+            else:
+                os.link(chosen, selected)
+                sync_dir(root)
+    return dict(result, selected=args.action == "switch", recovered=True)
+
+
+def launch(site, root, directory, issued, config, env):
+    # Called by the original foreground supervisor. Restart is intentionally
+    # independent of distribution availability and the current tip height.
+    path = root / "selected.json"
+    selected = read(path)
+    cert = selected["business_activation"]
+    package = directory / "package"
+    require(cert["director_release"] == read(directory / "DirectorRelease.json")
+            and cert["predecessor"] == config["business_activation"]
+            and cert["activation"]["next"]["semantic_version"] == issued["next"]
+            and selected == {**config, "library": str(core(package)), "business_activation": cert},
+            "Selected owner, image or release differs")
+    node = package / "bin" / ("novovm-node" + EXE)
+    env.update(NOVOVM_NODE_MODE="native_execution_tick", NOVOVM_NATIVE_EXECUTION_START="existing",
+               NOVOVM_NATIVE_EXECUTION_CONFIG=str(path),
+               NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=site["progress"])
+    # Resident startup independently checks the image, release, signatures,
+    # activation history and journal. No shell, init path or fallback.
+    if OS == "linux":
+        os.execve(node, [str(node)], env)
+    return subprocess.run([node, "--foreground-stop"], env=env).returncode
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("action", choices=("install", "prepare", "acknowledge", "assemble",
+                                        "qualify", "switch", "run"))
+    cli.add_argument("--site", required=True, type=Path, help="Trusted local operator settings")
+    cli.add_argument("--plan", type=Path, default=Path(__file__).with_name("novovm-v17.json"))
+    cli.add_argument("--approval", type=Path, action="append")
+    cli.add_argument("--certificate", type=Path)
+    cli.add_argument("--database-copy", type=Path)
+    args = cli.parse_args()
+    try:
+        require(OS and platform.machine().lower() in {"amd64", "x86_64"}, "Unsupported host")
+        plan, site = read(args.plan), read(args.site)
+        require((not args.approval or args.action in ("assemble", "switch"))
+                and (not args.certificate or args.action in ("assemble", "qualify", "switch"))
+                and (not args.database_copy or args.action in ("qualify", "switch")),
+                "Unexpected activation input")
+        if args.action in ("qualify", "switch"):
+            require(args.database_copy, "Missing detached database")
+            require(not args.approval or args.certificate, "Missing certificate output")
+        if args.action == "assemble":
+            require(args.approval and args.certificate, "Missing votes or output")
+        require(re.fullmatch("[a-f0-9]{64}", plan["release"]), "Invalid release name")
+        root = Path(site["root"])
+        require(root.is_absolute() and ".." not in root.parts, "Expected protected absolute root")
+        for path in (root, *root.parents):
+            require(stat.S_ISDIR(verify.plain(path).st_mode), "Expected plain release directory")
+        directory, issued, info = install(site, plan, root, args.action in ("install", "prepare", "switch"))
+        package = directory / "package"
+        pin = info["aoem_runtime_sha256"]
+        loader = directory / "loader.json"
+        mapping = encode({"entries": [{"name": "core", "dll": str(core(package)), "sha256": pin}]})
+        if args.action in ("install", "prepare", "switch"):
+            once(loader, mapping)
+        require(read(loader) == verify.load_json(mapping), "Changed AOEM loader")
+        env = native_env(package, loader, pin)
+        result = dict(action=args.action, platform=OS, release=directory.name, **info)
+        if args.action != "install":
+            cfg = original(site)
+            if args.action == "run":
+                return launch(site, root, directory, issued, cfg, env)
+            result.update(activation(args, site, root, directory, issued, info, cfg, env))
+        print(encode(result).decode())
+        return 0
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError,
+            zipfile.BadZipFile, tarfile.TarError, EOFError) as error:
+        print(f"Upgrade stopped: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
