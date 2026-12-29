@@ -1319,7 +1319,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         result = &mut probe => match result {
             Ok((mut client, addr)) => {
                 let (stdin, startup) = client.native_startup(config, &identity).await?;
-                client.remember_authenticated_native(config, identity.public_key(), addr);
+                client.remember_authenticated_native(config, identity.public_key());
                 if Some(addr) == config.server_address {
                     eprintln!("ASAS B transport selected: native-udp (explicit authenticated route)");
                 } else {
@@ -1437,9 +1437,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             && bound.as_ref().is_some_and(Result::is_ok);
         if let Some(result) = if paired_ready { None } else { ready.take() } {
             match result {
-                Ok((mut client, addr)) => {
+                Ok((mut client, _)) => {
                     let (stdin, startup) = client.native_startup(config, &identity).await?;
-                    client.remember_authenticated_native(config, identity.public_key(), addr);
+                    client.remember_authenticated_native(config, identity.public_key());
                     eprintln!("ASAS B transport selected: native-udp (during carrier bind)");
                     return client.serve_io_upgrading(stdin, tokio::io::stdout(), None, None, startup)
                         .await.context(ClientFailureStage::Stdio);
@@ -1505,7 +1505,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 |(_, lane, _)| race_stale && lane.is_some()).await {
                                 paired::Selected::Native(Ok((mut client, addr))) => {
                                     let (stdin, startup) = client.native_startup(&config, &identity).await?;
-                                    client.remember_authenticated_native(&config, identity.public_key(), addr);
+                                    client.remember_authenticated_native(&config, identity.public_key());
                                     eprintln!("route-ms recovered-during-discovery={}", started.elapsed().as_millis());
                                     eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
                                     let route = paired.filter(|_| scope.is_relay_only()).map(|key| NativeRecovery {
@@ -1635,7 +1635,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     return client.serve_stdio().await;
                                 }
                                 let (stdin, startup) = client.native_startup(&config, &identity).await?;
-                                client.remember_authenticated_native(&config, identity.public_key(), addr);
+                                client.remember_authenticated_native(&config, identity.public_key());
                                 restore_hint();
                                 let route = current_pair.filter(|_| carrier.is_relay_only()).map(|key| NativeRecovery {
                                     config: &config, identity: &identity, scope: carrier,
@@ -1786,9 +1786,7 @@ impl ClientOwnerV1<'static> {
         .await?;
         if let Some(uca) = &config.uca {
             owner.login(config, uca, &key).await?;
-            if let Some(addr) = config.server_address {
-                owner.remember_authenticated_native(config, key.public_key(), addr);
-            }
+            owner.remember_authenticated_native(config, key.public_key());
         }
         Ok(owner)
     }
@@ -1907,13 +1905,22 @@ impl ClientOwnerV1<'static> {
     }
 }
 impl<'a> ClientOwnerV1<'a> {
-    // Call only after the UCA login or an authenticated promotion. Remember
-    // the socket which won, even when the remote IP and port did not change.
-    fn remember_authenticated_native(&self, config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
+    // A return handshake can replace the original dial target. Only the
+    // authenticated receive owner knows the address that actually won.
+    fn authenticated_udp_address(&self) -> Option<SocketAddr> {
+        use novovm_network::novorudp::carrier::NativeRoute;
+        match self.link.peer_route(0).ok()? {
+            NativeRoute::Udp(addr) => Some(addr),
+            NativeRoute::Carrier(_) => None,
+        }
+    }
+
+    fn remember_authenticated_native(&self, config: &ClientConfigV1, device: &[u8]) {
         let Readiness::Udp(socket) = &self.readiness else { return };
         if self.login.is_none() {
             return;
         }
+        let Some(addr) = self.authenticated_udp_address() else { return };
         let local = if addr.is_ipv4() && config.bind_address.port() == 0 {
             socket.local_addr().ok().filter(SocketAddr::is_ipv4).map(|a| a.port())
         } else {
@@ -3069,7 +3076,7 @@ impl<'a> ClientOwnerV1<'a> {
                     if let Some(result) = ready.take() { result } else { (&mut promote).await }
                 }, if probing && subscribed_worker.is_some() && matches!(self.readiness, Readiness::Carrier(_)) => {
                     probing = false;
-                    let Ok((direct, worker, addr, route, wake, continuation)) = upgraded else {
+                    let Ok((direct, worker, _, route, wake, continuation)) = upgraded else {
                         eprintln!("ASAS probe stopped");
                         eprintln!("ASAS native promotion failed; candidate discarded");
                         continue;
@@ -3098,7 +3105,7 @@ impl<'a> ClientOwnerV1<'a> {
                     standby = Some((std::mem::replace(self, native), route, wake));
                     watch.changed_path();
                     if let Some(route) = recovery {
-                        self.remember_authenticated_native(route.config, route.identity.public_key(), addr);
+                        self.remember_authenticated_native(route.config, route.identity.public_key());
                     }
                     eprintln!("ASAS B transport promoted: native-udp");
                     // The same authorized worker remains subscribed. Only actual
@@ -3328,6 +3335,7 @@ impl<'a> ClientOwnerV1<'a> {
                     );
                     self.application.authenticated_peer()?.enable_idle_pulse();
                     self.pulse_timeout = Some(pulse_deadline(health["nativeIdlePulseMs"].as_u64()));
+                    self.remember_authenticated_native(cfg, route.identity.public_key());
                     eprintln!("ASAS B transport promoted: native-udp");
                     eprintln!("route-ms reverse-recovered={}", last.elapsed().as_millis());
                     output.write_all(b"{\"changed\":3}\n").await?;
@@ -4732,6 +4740,7 @@ mod tests {
                     matches!(&owner.readiness, Readiness::Udp(_)),
                     "reachable native route must win even when backup is authorized"
                 );
+                assert_eq!(owner.authenticated_udp_address(), Some(address));
                 let (io, mut harness) = tokio::io::duplex(65536);
                 let (reader, writer) = tokio::io::split(io);
                 let serving = owner.serve_io(BufReader::new(reader), writer);
