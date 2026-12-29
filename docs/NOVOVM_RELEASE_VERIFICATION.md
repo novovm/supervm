@@ -180,3 +180,58 @@ activation. Require all four running image and core hashes, the certified
 boundary, fresh peer authentication and matching finalized heads before
 reporting the rollout. The wallet independently verifies the certificate
 and actual payment receipts.
+
+## Five-host V17 deployment
+
+The deployment includes A, B, C, D and G. A through D have the original
+validator role. B and G also serve discovery and follow the authenticated
+chain. Include these services in the upgrade and in the restart receipts.
+Keep one discovery endpoint available while the other is being updated.
+
+Use the same signed Linux client, verifier and installer on G. Retain the
+pinned discovery contacts, original transport identities, certified chain
+cache, observer settings and state paths. Reverify the original local prefix
+with the packaged client. Refuse an incomplete existing service profile.
+Never initialize a fresh identity, assign a fifth vote or move validator
+keys to a read service. Count a host as updated only after the running
+process, identity, publication and latest authenticated head are confirmed.
+
+### B and G read services
+
+Use a dedicated read-service site with the same protected `root`, `source`,
+`trusted_aoem` and `trusted_aoem_sha256` settings described above. Supply
+`reader_profile` and `reader_profile_sha256` from the host's established
+discovery profile. For discovery also include the live `bootstrap` and
+`bootstrap_sha256`. Its `uca_state` must already reference that exact profile
+and pin. Never substitute an old pre-registration file. The read-service
+site needs no voting or management credentials.
+
+The deployment owner runs the installer, then uses the original service
+account's state directory to check the cached headers against the independent
+canonical parent export. Set `XDG_STATE_HOME` to the existing absolute path
+inside the service's filesystem namespace. Keep the original protected
+systemd credentials, network restrictions and filesystem namespace.
+
+```text
+python3 -IB novovm-upgrade.py prepare-reader --site READER
+python3 -IB novovm-upgrade.py verify-reader --site READER --height HEIGHT --parent-sha256 PARENT_FILE_SHA256
+```
+
+For read-only following set `public_read` to false and use the first command
+below. An established public state provider instead sets it to true and
+uses the second command with the existing launcher's host-derived capacity
+and original absolute stop file if present. The third command is for the
+separate discovery unit. Use the service manager's existing stop and start
+sequence. Each launch replaces the hook with the signed Linux client.
+
+```text
+python3 -IB novovm-upgrade.py run-follower --site READER
+python3 -IB novovm-upgrade.py run-follower --site READER --public-read-max-state-nodes "$capacity"
+python3 -IB novovm-upgrade.py run-discovery --site READER
+```
+
+After each restart compare the running image and loaded core, confirm the
+original transport fingerprint and a fresh authenticated discovery response
+from that source, and repeat `verify-reader` for the latest certified
+height. A reply from the other contact alone does not qualify this one.
+Keep the two discovery services separate from B's consensus process.

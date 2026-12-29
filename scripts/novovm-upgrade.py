@@ -395,15 +395,116 @@ def launch(site, root, directory, issued, config, env):
     return subprocess.run([node, "--foreground-stop"], env=env).returncode
 
 
+READER_ACTIONS = ("prepare-reader", "verify-reader", "run-follower", "run-discovery")
+
+
+def pinned_config(path, pin):
+    require(path.is_absolute() and stat.S_ISREG(verify.plain(path).st_mode),
+            "Expected original read-service configuration")
+    with path.open("rb") as f:
+        raw = f.read((1 << 20) + 1)
+    require(len(raw) <= 1 << 20 and hashlib.sha256(raw).hexdigest() == pin,
+            "Read-service configuration changed")
+    value = verify.load_json(raw)
+    require(value["chain_id"] == verify.CHAIN and verify.octets(value["genesis"]) == verify.GENESIS
+            and verify.octets(value["protocol"]) == verify.PROTOCOL, "Wrong read-service chain")
+    return value
+
+
+def reader(args, site, directory, result, env):
+    # G and the discovery side of B use the already signed client. They
+    # never need a validator configuration, signer, or voting database.
+    package = directory / "package"
+    client = package / "bin" / ("novovm-native-client" + EXE)
+    pins = dict(library=str(core(package)), library_sha256=result["aoem_runtime_sha256"])
+    source = Path(site["reader_profile"])
+    profile = pinned_config(source, site["reader_profile_sha256"])
+    for seed in profile["seeds"]:
+        if seed.get("locator"):
+            seed["locator"] = str(source.parent / seed["locator"])
+
+    def staged(name, config):
+        raw = encode(config)
+        pin = hashlib.sha256(raw).hexdigest()
+        path = directory / f"{name}-{pin}.json"
+        if args.action == "prepare-reader":
+            once(path, raw)
+        require(stat.S_ISREG(verify.plain(path).st_mode) and digest(path) == pin,
+                "Expected the prepared read-service configuration")
+        return path, pin
+
+    path, pin = staged("reader", {**profile, **pins})
+    result.update(client_sha256=digest(client), reader_profile_sha256=pin)
+    if "bootstrap" in site:
+        boot = pinned_config(Path(site["bootstrap"]), site["bootstrap_sha256"])
+        state = Path(boot["state_directory"])
+        attached = boot.get("uca_state") or {}
+        require(state.is_absolute() and attached.get("profile") == str(source)
+                and attached.get("profile_sha256", "").lower() == site["reader_profile_sha256"]
+                and set(attached) == {"profile", "profile_sha256"},
+            "Bootstrap must already follow this certified profile")
+        boot["uca_state"] = dict(profile=str(path), profile_sha256=pin)
+        bootstrap, boot_pin = staged("bootstrap", {**boot, **pins})
+        result.update(bootstrap_sha256=boot_pin)
+
+    def check(*params):
+        p = subprocess.run([client, path, *params], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=False)
+        require(p.returncode == 0, f"Native reader check failed ({p.returncode})")
+        return verify.load_json(p.stdout)
+
+    if args.action == "prepare-reader":
+        receipt = check("check-installed-profile", pin)
+        require(receipt["kind"] == "validated-installed-discovery-profile"
+                and receipt["chain_id"] == verify.CHAIN and receipt["trusted_height"] == 0,
+                "Invalid installed discovery profile")
+    elif args.action == "verify-reader":
+        # The original client verifies the complete cached proof prefix from
+        # genesis. Never fetch, provision or substitute a locally asserted tip.
+        with tempfile.TemporaryDirectory() as temp:
+            export = Path(temp) / "parent.json"
+            receipt = check("activation-parent", str(args.height), pin, export)
+            require(receipt["kind"] == "pinned_native_chain_checkpoint"
+                    and receipt["height"] == args.height
+                    and receipt["sha256"] == digest(export) == args.parent_sha256,
+                    "Reader checkpoint differs from the independently verified parent")
+            result.update(height=args.height, parent_sha256=args.parent_sha256)
+    else:
+        require(OS == "linux", "Read-service launch requires the original Linux supervisor")
+        if args.action == "run-discovery":
+            require("bootstrap" in site, "Missing original bootstrap configuration")
+            required = ("transport.protected", "carrier.protected", "locator.json")
+            command = [bootstrap, "run-discovery-bootstrap", boot_pin]
+        else:
+            base = Path(os.environ["XDG_STATE_HOME"])
+            require(base.is_absolute(), "Use the original follower state location")
+            state = base / "NOVOVM" / "native-discovery" / (
+                f"{verify.CHAIN}-0x{verify.GENESIS.hex()}-0x{verify.PROTOCOL.hex()}")
+            required = ("transport.protected", "transport.sha256")
+            command = [path, "follow-state", pin]
+            if args.public_read_max_state_nodes is not None:
+                command += ["--public-read-max-state-nodes", str(args.public_read_max_state_nodes)]
+                if args.stop_file:
+                    command.append(args.stop_file)
+        require(stat.S_ISDIR(verify.plain(state).st_mode)
+                and all(stat.S_ISREG(verify.plain(state / name).st_mode) for name in required),
+                "Missing existing Linux service identity or state")
+        os.execve(client, [str(client), *command], env)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=("install", "prepare", "acknowledge", "assemble",
-                                        "qualify", "switch", "run"))
+                                        "qualify", "switch", "run", *READER_ACTIONS))
     cli.add_argument("--site", required=True, type=Path, help="Trusted local operator settings")
     cli.add_argument("--plan", type=Path, default=Path(__file__).with_name("novovm-v17.json"))
     cli.add_argument("--approval", type=Path, action="append")
     cli.add_argument("--certificate", type=Path)
     cli.add_argument("--database-copy", type=Path)
+    cli.add_argument("--height", type=int)
+    cli.add_argument("--parent-sha256")
+    cli.add_argument("--public-read-max-state-nodes", type=int)
+    cli.add_argument("--stop-file", type=Path)
     args = cli.parse_args()
     try:
         require(OS and platform.machine().lower() in {"amd64", "x86_64"}, "Unsupported host")
@@ -412,6 +513,18 @@ def main():
                 and (not args.certificate or args.action in ("assemble", "qualify", "switch"))
                 and (not args.database_copy or args.action in ("qualify", "switch")),
                 "Unexpected activation input")
+        if args.public_read_max_state_nodes is not None or args.stop_file:
+            require(args.action == "run-follower" and site.get("public_read") is True
+                    and (args.public_read_max_state_nodes or 0) > 0
+                    and (not args.stop_file or args.stop_file.is_absolute()),
+                    "Public read serving requires the original role and host capacity")
+        elif args.action == "run-follower":
+            require(site.get("public_read") is False, "Specify the existing follower role and capacity")
+        if args.action == "verify-reader":
+            require(args.height and args.height > 0 and re.fullmatch(
+                "[0-9a-f]{64}", args.parent_sha256 or ""), "Missing certified checkpoint")
+        else:
+            require(args.height is None and args.parent_sha256 is None, "Unexpected reader checkpoint")
         if args.action in ("qualify", "switch"):
             require(args.database_copy, "Missing detached database")
             require(not args.approval or args.certificate, "Missing certificate output")
@@ -422,17 +535,20 @@ def main():
         require(root.is_absolute() and ".." not in root.parts, "Expected protected absolute root")
         for path in (root, *root.parents):
             require(stat.S_ISDIR(verify.plain(path).st_mode), "Expected plain release directory")
-        directory, issued, info = install(site, plan, root, args.action in ("install", "prepare", "switch"))
+        installing = args.action in ("install", "prepare", "switch", "prepare-reader")
+        directory, issued, info = install(site, plan, root, installing)
         package = directory / "package"
         pin = info["aoem_runtime_sha256"]
         loader = directory / "loader.json"
         mapping = encode({"entries": [{"name": "core", "dll": str(core(package)), "sha256": pin}]})
-        if args.action in ("install", "prepare", "switch"):
+        if installing:
             once(loader, mapping)
         require(read(loader) == verify.load_json(mapping), "Changed AOEM loader")
         env = native_env(package, loader, pin)
         result = dict(action=args.action, platform=OS, release=directory.name, **info)
-        if args.action != "install":
+        if args.action in READER_ACTIONS:
+            reader(args, site, directory, result, env)
+        elif args.action != "install":
             cfg = original(site)
             if args.action == "run":
                 return launch(site, root, directory, issued, cfg, env)
