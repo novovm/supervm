@@ -404,6 +404,9 @@ fn b2_controller_reuse_reserves_inputs_not_signers() -> Result<()> {
         business_program: payment_program_id(),
         receipt_codec: payment_receipt_codec(),
         parent_block_hash: [3; 32],
+        parent_height: 1,
+        height: 2,
+        slot: 2,
         ..context([4; 32])
     };
     let receipt = vec![0; b2::proof_bytes_for_depth(16).unwrap()];

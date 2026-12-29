@@ -23,9 +23,9 @@
 
 ### 验证记录与待办
 
-AOEM `nov-b2-wallet` 的 `direct_b2_geometry` 和 `adaptive_b2_verification_key` 通过。协议全档长度检查和 Windows 钱包 `cargo check --locked --offline -p novovm-wallet --bin novovm-enrollment --features windows-b2` 通过。C 机现役头与本地跟链认证头在 H23 的区块哈希和状态根相同，已留收款记录与原报价摘要匹配。该报价使用此前的宿主，不算新版运行。
+基线 `e9734398`，C 机 Windows x64 已解决上轮构建空间不足和系统库链接错误。首次执行命中 2 项，证明长度用例通过，控制钥复用用例因非零锚点搭配创世父高度在上下文检查处退出。仅修正用例为 H1 父、H2 批次，保持节点校验和断言不变。复跑以下命令命中 2 项、通过 2 项，退出 0。同一公钥配不同输入可以规划，重复输入拒绝，逐笔检查证明长度。签名和证明未在该规划用例准入，真实付款和冷重启验收仍待办。
 
-节点测试在 Windows 补齐 RocksDB 所需的 Rpcrt4 和 Shlwapi 后，构建卷耗尽，最后一次链接报 `LNK1000`。两个用例均未运行。请在有足够空间的正式构建机沿原缓存执行下列命令，另用真实受保护输入核对签署钥替换、金额或密文篡改、错误根、重复花费全部拒绝，不能用规划通过代替独立验真。
+AOEM `nov-b2-wallet` 的 `direct_b2_geometry` 和 `adaptive_b2_verification_key` 通过。协议全档长度检查和 Windows 钱包 `cargo check --locked --offline -p novovm-wallet --bin novovm-enrollment --features windows-b2` 通过。下一步用同源 Release 宿主和 AOEM 复核原钱包，真实受保护输入仍需核对签署钥替换、金额或密文篡改、错误根、重复花费全部拒绝。保持 V16，不沿用旧票。
 
 ```text
 cargo test --locked --offline -p novovm-node --features iroh-transport --lib -- b2_controller_reuse_reserves_inputs_not_signers b2_receipt_width_must_match_the_parent_tier_for_every_payment
