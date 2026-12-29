@@ -58,6 +58,9 @@ struct NumberPolicy {
     #[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
     #[serde(skip)]
     proofs: std::sync::Mutex<authority_cache::ProofCache>,
+    #[cfg(all(feature = "iroh-transport", feature = "uca-record-layouts"))]
+    #[serde(skip)]
+    snapshot: std::sync::OnceLock<PathBuf>,
     // Accept the old field so existing pinned profiles remain readable.
     #[serde(default, rename = "max_age_ms")]
     _legacy_max_age_ms: Option<std::num::NonZeroU64>,
@@ -179,20 +182,41 @@ impl NumberPolicy {
             #[cfg(feature = "uca-record-layouts")]
             {
                 // Cache only proof bytes. Verify the exact claim again on every use.
-                let key = serde_json::to_vec(&(number, &review, view.state_root))?;
+                let key: [u8; 32] =
+                    Sha256::digest(serde_json::to_vec(&(number, &review, view.state_root))?).into();
                 let mut proofs = self
                     .proofs
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proof cache unavailable"))?;
                 if let Some(bytes) = proofs.get(&key) {
-                    trace("number_proof_cached");
-                    bytes
-                } else {
-                    let bytes = authority.prove_origin(&review, origin)?;
-                    proofs.insert(key, bytes.clone());
-                    trace("number_proof_created");
-                    bytes
+                    if let Ok(verified) = authority.verify_origin(&review, origin, &bytes) {
+                        ensure!(
+                            verified.authority.state_root == view.state_root,
+                            "cached proof differs from followed root"
+                        );
+                        trace("number_proof_cached");
+                        trace("number_proof_verified");
+                        return Ok(verified.authority);
+                    }
+                    // Corruption cannot authorize a login or cause a retry of
+                    // an application request. Rebuild only from followed state.
+                    trace("number_proof_cache_invalid");
                 }
+                let bytes = authority.prove_origin(&review, origin)?;
+                trace("number_proof_created");
+                let verified = authority.verify_origin(&review, origin, &bytes)?;
+                ensure!(
+                    verified.authority.state_root == view.state_root,
+                    "new proof differs from followed root"
+                );
+                trace("number_proof_verified");
+                proofs.insert(key, bytes);
+                if let Some(path) = self.snapshot.get() {
+                    if proofs.save(path).is_err() {
+                        trace("proof_snapshot_unavailable");
+                    }
+                }
+                return Ok(verified.authority);
             }
             #[cfg(not(feature = "uca-record-layouts"))]
             unreachable!()
@@ -433,6 +457,17 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                         && state.profile_sha256 == policy.profile_sha256),
             "local proof requires the pinned background follower"
         );
+        let path = policy
+            .proof_directory
+            .join(format!("asas-{expected_sha256}.proofs"));
+        if let Ok(cache) = authority_cache::ProofCache::restore(&path) {
+            *policy
+                .proofs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proof cache unavailable"))? = cache;
+            timing(timing_until, 0, "proof_snapshot_loaded");
+        }
+        let _ = policy.snapshot.set(path);
     }
     #[cfg(feature = "iroh-transport")]
     let warm_path = local_state
