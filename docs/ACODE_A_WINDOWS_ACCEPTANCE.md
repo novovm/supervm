@@ -82,3 +82,16 @@ R21 与 R22 均保留。沿用启动前暂停条件，未操作原窗口、账�
 原账户主进程未运行，另一账户窗口保留。未见新授权投递文件或在途原生客户端。实包 package.json 的 main 是 apps/desktop/main.cjs，没有 bin 或 exports。asas-address.cjs 与 uca-registration.cjs 只存在于该 Electron 主进程包的内部模块表，未作为独立 Node 文件交付。无法按源码路径直接导入这两个模块。未改包、未提取执行内部授权逻辑。
 
 workbench.js 中非空旧会话换服务可在 importConnection 前抛出 newSessionRequired。此为静态检查，未在本机触发。桌面 Connect 次数仍为 0，尚无登录或恢复计时。
+
+### R22 跨机单次授权与原生登录 · 2026-12-29 UTC
+
+A 端 R22 原账户，未强制物理出口。09:12:00.284 仅点击一次 Connect。09:12:06 收到 H26 证明，09:13:22 观察到首轮 follow-state 结束，09:13:25 出现一份新授权原件，点击后 98 秒界面显示 Waiting for device authorization to be finalized. No need to submit again. 09:13:40 收到 H27 证明。09:14:12 主进程记录 DesktopWorkbench.connectAccount 错误，界面显示 Choose a new session to switch services. 旧会话与默认服务未改。
+
+09:14:58.495 独立 check-asas-scope 用时 203 ms，H27 authorized=true revision=1。新服务档与旧档使用同一设备和账户，已匹配新目标服务公钥。无需再次授权。设备授权成功不代表 ASAS 登录成功。
+
+使用随包 novovm-asas-client（309c1e1e…）和新生成的目标服务档，通过正式 stdin capabilities 健康检查，无模型消息。下列时间从各进程启动计。
+
+- 09:16:17.945 仅服务档，297 ms verified-record 和 native-probe，4297 ms relay-connected，5203 ms relay-quic，6391 ms 退出 1，stage=discovery。
+- 09:16:57.680 同档加 --installed-directory-sha256（5adfa924…），added=0，2422 ms directory verified，5422 ms paired-selection、verified-record、native-probe 与 paired-retained，6187 ms carrier-stream，11797 ms carrier-auth 和 ASAS auth carrier login_begin queued，14312 ms 退出 1，stage=login_begin。请按 09:17:09–09:17:12 UTC 对照服务端有无收到登录与设备许可。不能从客户端判定拒绝原因。
+
+未收到 capabilities 成功响应，未达到空闲后重连前提，首连及重连均未通过。没有再次点击、重签、重投、改网络或迁移聊天。
