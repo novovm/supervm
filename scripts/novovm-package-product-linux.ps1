@@ -11,6 +11,9 @@ param(
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$VerifiedBaseManifestSha256,
   [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
   [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseAoemCommit,
+  # Opt in only on a matching Windows host so release builds can reuse
+  # the native dependency cache. The default explicit target is unchanged.
+  [switch]$NativeWindowsHost,
   [switch]$WindowsAcodeClientOnly,
   [switch]$Force
 )
@@ -458,6 +461,16 @@ try {
     throw "Rust target '$Target' is not installed. Install it with: rustup target add $Target. A Linux package was not generated."
   }
 
+  $targetArgs = @('--target', $Target)
+  if ($NativeWindowsHost) {
+    $version = @(rustc -vV)
+    if ($LASTEXITCODE -ne 0 -or !$windowsPackage -or !$IsWindows -or
+        $version -cnotcontains "host: $Target" -or $env:CARGO_BUILD_TARGET) {
+      throw 'Native Windows packaging requires the selected Windows compiler host without a target override.'
+    }
+    $targetArgs = @()
+  }
+
   $nodeBins = @(
     "novovm-node",
     "novovm-native-client",
@@ -503,7 +516,7 @@ try {
   foreach ($contract in $buildContracts) {
     $bin = $contract.binary
     $featureArgs = if ($contract.features.Count) { @('--features', ($contract.features -join ',')) } else { @() }
-    $buildMessages = @(cargo build --locked -p $contract.package --release --target $Target --bin $bin @featureArgs --message-format=json-render-diagnostics)
+    $buildMessages = @(cargo build --locked -p $contract.package --release @targetArgs --bin $bin @featureArgs --message-format=json-render-diagnostics)
     if ($LASTEXITCODE -ne 0) {
       throw "Build failed for '$bin'; refusing to package possibly stale binaries."
     }
