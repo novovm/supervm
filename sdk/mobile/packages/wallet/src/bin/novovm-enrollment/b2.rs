@@ -11,6 +11,7 @@ use novovm_node::native_pipeline::{
 use novovm_protocol::{
     native_economics::{reward::packet, SignedEconomicEnrollmentV1},
     native_query::AccountId,
+    uca_receiving_number::UcaReceivingNumberV2,
     uca_spend::AssetSpendIntentV3,
 };
 use novovm_wallet::{
@@ -208,9 +209,14 @@ pub(super) fn run(
         let original: Hash = Sha256::digest(&*bytes).into();
         if input.action == "b2-contact" {
             state.read_local_enrollment_reward(&at, &bytes)?;
-            let account = directory.resolve_receiving_public_key(&signed.receiving_public_key)?;
+            // The verified enrollment already fixes the position. Resolving
+            // it checks the reverse index and the current controller once.
+            let number = UcaReceivingNumberV2::for_enrollment(identity.origin);
+            let account = directory.resolve_receiving_number(&number.to_string())?;
             ensure!(
-                account.account == payer
+                account.position == number.receiving()
+                    && account.public_key == signed.receiving_public_key
+                    && account.account == payer
                     && account.certified_height == parent.height
                     && account.state_root == parent.state_root,
                 "receiving account differs"
