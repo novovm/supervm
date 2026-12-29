@@ -10,6 +10,27 @@ AOEM `a4a561dd` 和 SUPERVM `c47acd8d` 只保留为已提交的实现记录，�
 
 下一步只核对[最小必要证明](NOV-PRIVATE-PAYMENT-ARCHITECTURE.md#最小必要证明2026-12-05)和既有认证来源。节点必须能独立确认一次性钥获准花费同一隐藏票据，绑定当前控制者、有效代次和本笔支付。不得公开稳定身份、只验钱包签名或删掉绑定。原 B2 从已终局父状态读取授权，不能把同笔新建的授权当作父状态事实。AOEM `8c6db113` 的 K13 裁剪实测只覆盖保留的关系。未核实独立授权如何接管前，不作已闭环结论。
 
+## UCA 收款号与 B2 付款授权复核
+
+基线为 SUPERVM `4463e809`、AOEM `a4a561dd`、NOVOCHAT `3abba2f`。先厘清收款定位、认证状态的可见性和实际支出权限，再改钱包导出联系资料的入口。原账户、卡号、创世和节点规则不变。
+
+| 时间 | Git 依据 | 当时解决的问题 |
+| --- | --- | --- |
+| 10 月 25–28 日 | [588fe3d4](https://github.com/novovm/supervm/commit/588fe3d4)、[c6810b49](https://github.com/novovm/supervm/commit/c6810b49) | UCA 管理账户，具体资产账户负责支出。原计划已把隐藏账户关系列为独立要求。 |
+| 11 月 29 日、12 月 6 日 | [a5774715](https://github.com/novovm/supervm/commit/a5774715)、[9c3067c6](https://github.com/novovm/supervm/commit/9c3067c6)、[bee782af](https://github.com/novovm/supervm/commit/bee782af) | 永久号取自终局位置。早期收款号区分所有者和另一次签发位置，设计允许多个资产账户。 |
+| 12 月 6 日 | [d4835020](https://github.com/novovm/supervm/commit/d4835020) | V2 把身份、默认收款凭据放在同一笔开户里，同时引入 `receiving_key_index`、`resolve_receiving_public_key`。原测试要求按号码和完整公钥得到同一账户、同一位置。写入时拒绝一把收款钥重复占用。 |
+| 12 月 10 日 | [2eb9b1b7](https://github.com/novovm/supervm/commit/2eb9b1b7)、[108f3c38](https://github.com/novovm/supervm/commit/108f3c38)、[2a05426a](https://github.com/novovm/supervm/commit/2a05426a) | 另开账户已有号码编解码和[归属设计](../research/NOV-UCA-NATIVE-MULTI-ASSET-ACCOUNT-V1.md)。完整号码也含身份位置，方案拟只用新开户位置查询。不能由解析成功推断已开放签发。 |
+| 12 月 14–15 日 | [7c06dbd7](https://github.com/novovm/supervm/commit/7c06dbd7)、[509ff648](https://github.com/novovm/supervm/commit/509ff648) | 旧分配退役后保留解析入口，后续收款凭据读回核对当前有效管理钥，拒绝过期或已撤销记录。 |
+| 12 月 28 日 | [dd57cb33](https://github.com/novovm/supervm/commit/dd57cb33) | Windows 的 `b2-contact` 导出本人收款资料时使用公钥反查。付款目的账户走收款号解析。 |
+
+**谁能查。** [本地解析器](../../crates/novovm-node/src/native_pipeline/service/network/discovery/join/chain_sync/uca_first_enrollment.rs)需要同域、新鲜认证头和相应状态节点。持有这些数据的验证者或同步客户端用完整收款公钥就能查到默认收款号和资产账户，无需收款人私钥。沿编号正查也能读完整公钥。读取网络状态还要通过会话准入，并受 [public_state_sync 和快照范围](../../crates/novovm-node/src/native_pipeline/service/rpc/native_query/state_nodes.rs)限制。此处没有按姓名搜索、列出某人全部卡或解密余额的接口。删掉 SDK 查询函数也无法抹去已同步记录。
+
+**去掉前缀的效果。** [V2 号码](../../crates/novovm-protocol/src/uca_receiving_number.rs)的两半共享高度和块内交易序号，末位 0 为身份，1 为收款。只截取后半段会被当前解析器拒绝，且仍可反推前半段。仅凭区块高度会在同块多笔时冲突。姓名不参与定位。当前默认账户绑定依靠同域原签名、实际位置、当前资产公钥和授权状态。看到几张公开卡只能关联已见的卡，不能据此断言全部持卡数量。
+
+**本轮改动范围。** 钱包已经核定本人开户原件和真实位置。直接用该位置按原 V2 编码定位，逐字节核对收款公钥、账户与当前父头。保留节点的唯一索引、撤销检查和对外按公钥解析能力。避免先按公钥读一次反向索引再在凭据校验里重读。这样减少本地读取，不改变历史可见性。
+
+**付款边界。** 已登记收款公钥与有效资产管理钥引用一致才可用这条收款凭据。用该稳定钥在证明外直接验签，能看到付款原件及认证状态的人就能关联同一付款人并反查默认 UCA。[12 月 8 日的复核](../research/NOV-UCA-PSEUDONYMOUS-ACCOUNT-PAYMENT.md)也记录了该取舍。现有三种权限必须区分，身份登录、NOVONET 设备授权均不能替代资产支出授权。一次性钥能否移除取决于允许公开什么，以及节点如何确认同一签署者控制本笔隐藏输入。不得仅关闭电路内验签或删除委托校验。
+
 ## 2026-12-29 架构复核与工作顺序
 
 复核基线为 SUPERVM `4db0bb83`、AOEM `a4a561dd`、NOVOCHAT `3abba2f`。本轮计划沿用证明外独立验签。先从原票据和控制者记录核对一次性钥授权来源，再把 Windows 付款和恢复的重复开户校验收回 SDK，接通同一钱包对已终局实收和找零的再消费。每次提交核对是否减少重复计算、是否保留独立验权、是否新增可关联信息。未能独立验权不签投、不激活。
