@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify signed NOVOVM Windows and Linux releases without running them."""
+"""Check NOVOVM packages against the technical director UCA without executing package code."""
 
 import argparse
 import hashlib
@@ -14,7 +14,12 @@ import sys
 
 MANIFEST = "release-manifest.json"
 CHECKSUMS = "CHECKSUMS.sha256"
-NAMESPACE = "novovm-release"
+# The verifier and these H0/H26 pins come from the trusted checkout, never
+# from an archive or an operator-selected issuer. See nov_network.rs.
+CHAIN = 4342385803560443
+GENESIS = bytes.fromhex("831e497a8eceec46c0f562d434054e3b0d09e24df85672cf626b6f2f9f88bcfe")
+PROTOCOL = bytes.fromhex("3350b78d77d78fc4ebf24f2caf32488113a983f17c3ab2889fd847f13c7970ef")
+DIRECTOR = bytes.fromhex("9045484ad67146d3109302b47edaf735e0394500b8aead135b225dc2b818b995")
 TARGETS = {
     "windows": ("x86_64-pc-windows-msvc", "novovm_unified_windows_release_v1"),
     "linux": ("x86_64-unknown-linux-gnu", "novovm_unified_linux_release_v3"),
@@ -24,6 +29,14 @@ TARGETS = {
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def load_json(document):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "Duplicate JSON field")
+        return obj
+    return json.loads(document.decode("utf-8-sig"), object_pairs_hook=unique)
 
 
 def digest(path):
@@ -74,7 +87,7 @@ def verify_aoem(root, platform, source, runtime, hashes):
                if path.startswith(prefix) and path != index}
     require(inventory == payload, f"{platform} AOEM inventory differs from signed package contents")
 
-    manifest = json.loads((root / prefix / "manifest.json").read_text(encoding="utf-8-sig"))
+    manifest = load_json((root / prefix / "manifest.json").read_bytes())
     require(manifest["platform"] == platform and manifest["profile"] == "fullmax"
             and manifest["source_commit"] == manifest["source"]["commit"] == source["aoem_commit"]
             and manifest["source"]["dirty"] is False
@@ -83,7 +96,7 @@ def verify_aoem(root, platform, source, runtime, hashes):
     require(manifest["proof_scope"] == "native-uca-v1"
             and manifest["sample_signing_providers_included"] is False,
             f"Incorrect {platform} AOEM proof or signing scope")
-    sdk = json.loads((root / "aoem/aoem-sdk-manifest.json").read_text(encoding="utf-8-sig"))
+    sdk = load_json((root / "aoem/aoem-sdk-manifest.json").read_bytes())
     library = sdk["platforms"][platform_id]
     require(runtime["platform"] == platform_id and runtime["path"] == prefix + core
             and manifest["core_dll"] == core and library["library"] == f"{platform}/{core}"
@@ -97,13 +110,7 @@ def verify_package(args, platform):
     files = package_files(root)
     require({MANIFEST, CHECKSUMS} <= files, f"Missing {platform} package metadata")
     document = (root / MANIFEST).read_bytes()
-    result = subprocess.run(
-        ["ssh-keygen", "-Y", "verify", "-f", str(args.allowed_signers), "-I", args.signer,
-         "-n", NAMESPACE, "-s", str(getattr(args, f"{platform}_signature"))],
-        input=document, capture_output=True, check=False,
-    )
-    require(result.returncode == 0, f"Untrusted {platform} release manifest signature")
-    manifest = json.loads(document.decode("utf-8-sig"))
+    manifest = load_json(document)
     target, scope = TARGETS[platform]
     require(manifest["target"] == target and manifest["scope"] == scope,
             f"Incorrect {platform} base release target or scope")
@@ -141,49 +148,116 @@ def verify_package(args, platform):
         "aoem_runtime_sha256": runtime["sha256"],
         "artifacts_verified": len(rows),
     }
-    if getattr(args, "activation_review", None):
-        binary = "novovm-node.exe" if platform == "windows" else "novovm-node"
-        nodes = [sha for path, sha in hashes.items() if Path(path).name == binary]
-        require(len(nodes) == 1, f"Expected one verified {platform} node")
-        report["node_sha256"] = nodes[0]
+    binary = "novovm-node.exe" if platform == "windows" else "novovm-node"
+    nodes = [name for name in hashes if Path(name).name == binary]
+    require(nodes == [f"bin/{binary}"], f"Expected one verified {platform} node in bin")
+    report["node_sha256"] = hashes[nodes[0]]
     return locks, report
 
 
-def upgrade_review(review_path, releases):
-    """Material for the isolated signer, never a signature or an activation."""
-    require(set(releases) == set(TARGETS), "Upgrade requires both verified platforms")
-    review = json.loads(review_path.read_text(encoding="utf-8-sig"))
-    review = review.get("data", review)
-    require(review["action"] == "prepare-private-payment", "Wrong activation review")
+def octets(value, size=32):
+    require(type(value) is list and len(value) == size and any(value)
+            and all(type(b) is int and 0 <= b <= 255 for b in value), "Invalid release bytes")
+    return bytes(value)
+
+
+def platform_pins(result):
+    return {name: list(bytes.fromhex(result[source])) for name, source in (
+        ("manifest_sha256", "release_manifest_sha256"),
+        ("node_sha256", "node_sha256"),
+        ("aoem_sha256", "aoem_runtime_sha256"),
+    )}
+
+
+def signing_bytes(plan):
+    # NetworkUpgrade::signing_bytes, with fixed platform and field order.
+    require(set(plan) == {"previous", "next", "rules_sha256", *TARGETS}
+            and plan["windows"] != plan["linux"], "Invalid upgrade targets")
+    prev, nxt = plan["previous"], plan["next"]
+    require(type(prev) is int and type(nxt) is int and 0 < prev < nxt <= 0xffffffff,
+            "Invalid version transition")
+    body = bytearray(b"NOVOVM/technical-director/upgrade/v1\0")
+    body.extend(CHAIN.to_bytes(8, "big") + GENESIS + PROTOCOL + b"3012600\0" + DIRECTOR)
+    body.extend(prev.to_bytes(4, "big") + nxt.to_bytes(4, "big") + octets(plan["rules_sha256"]))
+    keys = ("manifest_sha256", "node_sha256", "aoem_sha256")
+    for platform in ("windows", "linux"):
+        require(set(plan[platform]) == set(keys), "Invalid target fields")
+        for key in keys:
+            body.extend(octets(plan[platform][key]))
+    return bytes(body)
+
+
+def upgrade_review(path, releases):
+    require(set(releases) == set(TARGETS), "Review requires both platform packages")
+    record = load_json(path.read_bytes())
+    review = record["data"]
+    require(record["ok"] is True and record["command"] == "native-business-activation"
+            and review["action"] == "prepare-private-payment", "Expected a successful native review")
     activation = review["activation"]
-    previous = activation["previous"]["semantic_version"]
-    nxt = activation["next"]["semantic_version"]
-    rules = review["rules_sha256"]
-    require(type(previous) is int and type(nxt) is int and 0 < previous < nxt <= 0xffffffff
-            and isinstance(rules, list) and len(rules) == 32 and any(rules)
-            and all(type(b) is int and 0 <= b <= 255 for b in rules), "Invalid upgrade rules")
-    plan = {"previous": previous, "next": nxt, "rules_sha256": rules}
-    for platform, result in releases.items():
-        plan[platform] = {
-            "manifest_sha256": list(bytes.fromhex(result["release_manifest_sha256"])),
-            "node_sha256": list(bytes.fromhex(result["node_sha256"])),
-            "aoem_sha256": list(bytes.fromhex(result["aoem_runtime_sha256"])),
-        }
+    ctx = activation["context"]
+    require(type(ctx["chain_id"]) is int and ctx["chain_id"] == CHAIN
+            and octets(ctx["genesis_config_commitment"]) == GENESIS
+            and octets(ctx["protocol_commitment"]) == PROTOCOL, "Wrong network")
+    rules = hashlib.sha256(b"NOVOVM/business-rule-transition/v1\0")
+    plan = {"rules_sha256": review["rules_sha256"]}
+    for stage in ("previous", "next"):
+        rule = activation[stage]
+        version = rule["semantic_version"]
+        require(type(version) is int and 0 < version <= 0xffffffff, "Invalid rule version")
+        rules.update(octets(rule["program"]) + version.to_bytes(4, "big")
+                     + octets(rule["effects"]) + octets(rule["receipts"]))
+        plan[stage] = version
+    require(octets(plan["rules_sha256"]) == rules.digest(), "Changed rule transition")
+    plan.update({platform: platform_pins(result) for platform, result in releases.items()})
     return plan
+
+
+def verify_director(args, releases):
+    # Use the existing AOEM ML-DSA-65 verifier on the local trusted host.
+    import ctypes as c
+
+    record = load_json(args.director_release.read_bytes())
+    require(set(record) == {"upgrade", "public_key", "signature"}, "Expected a DirectorRelease")
+    key = octets(record["public_key"], 1952)
+    sig = octets(record["signature"], 3309)
+    require(hashlib.sha256(b"uca-primary-key-ref-v2mldsa65\0" + key).digest() == DIRECTOR,
+            "Wrong director key")
+    plan = record["upgrade"]
+    message = signing_bytes(plan)
+    for platform, result in releases.items():
+        require(plan[platform] == platform_pins(result), f"Unsigned or changed {platform} package")
+    require(args.trusted_aoem and args.trusted_aoem_sha256, "Missing local verification runtime pin")
+    runtime = args.trusted_aoem.resolve(strict=True)
+    for platform in releases:
+        require(not runtime.is_relative_to(getattr(args, platform).resolve()),
+                "Do not execute code from a package being checked")
+    require(stat.S_ISREG(plain(runtime).st_mode) and digest(runtime) == args.trusted_aoem_sha256,
+            "Untrusted verification runtime")
+    lib = c.CDLL(str(runtime))
+    verify = lib.aoem_mldsa_verify
+    verify.argtypes = [c.c_uint32, c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t,
+                       c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
+    verify.restype = c.c_int32
+    context = b"NOVOVM/consensus/ML-DSA-65/v2"
+    framed = bytes((0, len(context))) + context + message
+    valid = c.c_uint32()
+    rc = verify(65, key, len(key), framed, len(framed), sig, len(sig), c.byref(valid))
+    require(rc == 0 and valid.value == 1, "Director signature verification failed")
+    return message
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allowed-signers", required=True, type=Path,
-                        help="Independently obtained OpenSSH allowed signers file")
-    parser.add_argument("--signer", required=True, help="Expected publisher principal")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare-director", type=Path, metavar="NATIVE_REVIEW",
+                      help="Inspect both builds for the owner. Never authorizes installation.")
+    mode.add_argument("--director-release", type=Path, help="Public signed DirectorRelease JSON")
+    parser.add_argument("--trusted-aoem", type=Path, help="Already trusted local AOEM library")
+    parser.add_argument("--trusted-aoem-sha256", help="Independent SHA-256 pin of that library")
     parser.add_argument("--novovm-commit", required=True)
     parser.add_argument("--aoem-commit", required=True)
-    parser.add_argument("--activation-review", type=Path,
-                        help="Include the director's upgrade review using both verified packages")
     for platform in TARGETS:
         parser.add_argument(f"--{platform}", type=Path, help="Extracted standard base package")
-        parser.add_argument(f"--{platform}-signature", type=Path)
     args = parser.parse_args()
     try:
         require(all(re.fullmatch(r"[0-9a-f]{40}", item) for item in (args.novovm_commit, args.aoem_commit)),
@@ -191,19 +265,29 @@ def main():
         releases = {}
         lock_pairs = set()
         for platform in TARGETS:
-            package, signature = getattr(args, platform), getattr(args, f"{platform}_signature")
-            require(bool(package) == bool(signature), f"{platform} directory and signature are required together")
-            if package:
+            if getattr(args, platform):
                 locks, releases[platform] = verify_package(args, platform)
                 lock_pairs.add(locks)
         require(releases, "Provide at least one platform package")
         require(len(lock_pairs) == 1, "Release Cargo locks differ across platforms")
-        if args.activation_review:
-            plan = upgrade_review(args.activation_review, releases)
+        locks = lock_pairs.pop()
+        report = {"novovm_commit": args.novovm_commit, "aoem_commit": args.aoem_commit,
+                  "novovm_cargo_lock_sha256": locks[0], "aoem_cargo_lock_sha256": locks[1],
+                  "issuer": "3012600", **releases}
+        if args.prepare_director:
+            plan = upgrade_review(args.prepare_director, releases)
+            message = signing_bytes(plan)
+            report.update(verified=False, status="unsigned_review", upgrade_review=plan)
+        else:
+            message = verify_director(args, releases)
+            report.update(verified=True, status="director_verified")
+        report["upgrade_sha256"] = hashlib.sha256(message).hexdigest()
     except (KeyError, OSError, TypeError, ValueError, AttributeError) as error:
         print(f"Release verification failed: {error}", file=sys.stderr)
         return 1
-    # Only register after every requested signature and the cross-platform lock check.
+    print(json.dumps(report, indent=2))
+    if not report["verified"]:
+        return 0
     helper = Path(__file__).with_name("verified_retention.py")
     managed = Path(__file__).resolve().parents[1] / "artifacts" / "product-overlay"
     for platform in releases:
@@ -211,10 +295,6 @@ def main():
         if helper.is_file() and folder.parent == managed:
             subprocess.run([sys.executable, "-B", str(helper), "signed", str(folder),
                             releases[platform]["release_manifest_sha256"]], check=False)
-    if args.activation_review:
-        releases["upgrade_review"] = plan
-    print(json.dumps({"novovm_commit": args.novovm_commit, "aoem_commit": args.aoem_commit,
-                      **releases}, indent=2))
     return 0
 
 
