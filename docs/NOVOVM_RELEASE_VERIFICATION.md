@@ -266,7 +266,35 @@ may opt in with `directory_profile`, the absolute path to the public
 missing direct addresses. The chain, genesis, protocol, transport keys,
 endpoint keys and relay lists must match. Local locators, explicit routes,
 verification pins and identity stay in the original profile. Leave this
-option unset for a relay-only policy. The current input adds no G address.
+option unset for a relay-only policy. The frozen 5971b7cc deployment plan
+pins the earlier B-only supplement. Keep the same plan bytes on all four
+validators during activation.
+
+For G, the [renewed contact review](NOVOVM_UCA_NATIVE_HANDOFF.md) covers
+the original discovery identity on UDP 42054. The Windows reader verified
+the following public source files from that review.
+
+| File | SHA256 |
+| --- | --- |
+| `installed-discovery.json` | `8b8db72da0aadbbfbbe9e480d7ec007dda88dd40aa142c0d081fd7ac297d5854` |
+| `bootstrap-1.json` | `5e4a55403d57f7f18286db499464f67032ff88da8e43e5f10208a21bbf83e9a2` |
+| `bootstrap-2.json` | `5f0db885b4287a59ce974b6a3e8aa311b80fa1f5fed9e08e920338024590bafa` |
+
+A reader already using the exact `5adfa924` input can stage those files
+together in a separate protected directory. Compare the complete parsed
+profile with the installed source. Only the empty direct list for the G
+transport key may gain the single verified address. In a separate reader
+site file pin this input as `reader_profile` and `reader_profile_sha256`.
+Use the original state and the same signed package. On a different host
+retain the host's own profile and verify that same one-field change against
+its own pins. Preserve the discovery unit's matching `uca_state` reference.
+
+The operator should retain the fixed bind and public announcement across
+service restarts. Check the original transport fingerprint, UDP 42054
+listener, separate witness and approved relay. Verify discovery after
+the short locator leases expire to exercise the fixed contacts. Check
+`path` per source. Successful direct access gives no evidence of relay
+availability. Verify the certified parent independently.
 
 From the original reader account run the following after `prepare-reader`.
 Use the same site, on-disk contacts and existing identity as the follower.
