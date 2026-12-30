@@ -12,6 +12,8 @@ use novovm_protocol::{
     },
 };
 
+pub mod service;
+use service::ArchiveHour;
 type Id = [u8; 32];
 
 /// The finalized state pins the epoch, draw size and eligibility policy before
@@ -19,6 +21,7 @@ type Id = [u8; 32];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DrawWindow {
     pub height: u64,
+    pub block: Id,
     pub root: Id,
     pub policy: Id,
     pub epoch: u64,
@@ -30,6 +33,11 @@ pub struct DrawWindow {
 /// candidate's registration request. A hash match alone cannot prove uptime.
 pub struct ServiceCheck<'a> {
     pub assignment: Id,
+    /// Issued after work was assigned. Consume once under that assignment.
+    pub challenge: Id,
+    /// Key reference assigned by the verified service plan.
+    pub witness: Id,
+    pub archive: Option<ArchiveHour>,
     pub assigned_device: Id,
     pub expected_result: Id,
     pub observed_device: &'a [u8],
@@ -53,6 +61,7 @@ pub struct EligibilityRow {
     window: DrawWindow,
     device: Id,
     fields: [u8; 128],
+    archive: Option<(ArchiveHour, Id)>,
 }
 
 impl EligibilityRow {
@@ -97,11 +106,11 @@ impl AoemExecFacade {
 
     /// No host hashing and no conversion of an unauthenticated service claim
     /// into a voting right. Port changes do not change a device's exit group.
-    pub fn check_draw_row(
+    fn check_service_facts(
         &self,
         window: DrawWindow,
-        facts: DeviceFacts<'_>,
-        work: ServiceCheck<'_>,
+        facts: &DeviceFacts<'_>,
+        work: &ServiceCheck<'_>,
     ) -> Result<EligibilityRow> {
         self.check_draw_device_grant(
             &window,
@@ -143,6 +152,7 @@ impl AoemExecFacade {
         Ok(EligibilityRow {
             window,
             device: facts.selector.device,
+            archive: None,
             fields,
         })
     }
@@ -156,6 +166,7 @@ impl AoemExecFacade {
     ) -> Result<DrawIndex<'a>> {
         ensure!(
             window.root != [0; 32]
+                && window.block != [0; 32]
                 && window.policy != [0; 32]
                 && window.height != 0
                 && (1..=rows.len()).contains(&window.seats),
@@ -163,7 +174,13 @@ impl AoemExecFacade {
         );
         let mut bytes = b"NOVONET/validator-roster/v1\0".to_vec();
         bytes.extend_from_slice(&CHAIN_ID.to_be_bytes());
-        for field in [&GENESIS, &PROTOCOL, &window.root, &window.policy] {
+        for field in [
+            &GENESIS,
+            &PROTOCOL,
+            &window.block,
+            &window.root,
+            &window.policy,
+        ] {
             bytes.extend_from_slice(field);
         }
         for number in [window.height, window.epoch, window.seats as u64] {
@@ -218,20 +235,41 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
         "library digest"
     );
     let runtime = AoemExecFacade::open(&dll, Default::default())?;
+    use novovm_protocol::native_economics::contribution::{
+        content::{ContributionPolicy, Service},
+        Day,
+    };
+    use service::{ServiceSignatures, RECEIPT_CONTEXT, RESPONSE_CONTEXT};
+    let signer = runtime.mldsa_runtime_v1(crate::pq_signature::AoemMldsaParameterSet::MlDsa65)?;
+    let verify = runtime.service_verifier()?;
+    let witness = signer.generate_keypair()?;
+    let devices = [
+        signer.generate_keypair()?,
+        signer.generate_keypair()?,
+        signer.generate_keypair()?,
+    ];
+    let policy = ContributionPolicy {
+        rules: [9; 32],
+        compute: None,
+        storage: Some(2),
+        delivery: None,
+    };
     let window = DrawWindow {
         height: 40,
+        block: [13; 32],
         root: [8; 32],
-        policy: [9; 32],
+        policy: policy.commitment()?,
         epoch: 5,
         seats: 2,
     };
     let row = |id: u8, endpoint: &str, authorized_id: u8, revoked: bool, response: &[u8]| {
-        let device = vec![authorized_id; novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES];
+        let pair = &devices[usize::from(authorized_id - 1)];
+        let device = &pair.public_key;
         let selector = ApplicationGrantSelectorV1::novonet_self_device(
             CHAIN_ID,
             GENESIS,
             UcaIdentityIdV1::new(&format!("test-{authorized_id}")).unwrap(),
-            &device,
+            device,
         );
         let grant = ApplicationGrantReceiptV1 {
             command_id: [authorized_id; 32],
@@ -243,32 +281,127 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
             not_before_height: 20,
             expires_at_height: 50,
         };
-        runtime.check_draw_row(
-            window,
-            DeviceFacts {
-                selector: &selector,
-                grant: &grant,
-                revision: 1,
-                platform_nullifier: [id; 32],
-                voting_key: [id + 30; 32],
-                endpoint: endpoint.parse().unwrap(),
-            },
-            ServiceCheck {
-                assignment: [id + 60; 32],
-                assigned_device: selector.device,
-                expected_result: runtime.sha256_v1(b"expected")?,
-                observed_device: &device,
-                observed_result: response,
-                measured_height: 39,
-                valid_until: 41,
-            },
-        )
+        let facts = DeviceFacts {
+            selector: &selector,
+            grant: &grant,
+            revision: 1,
+            platform_nullifier: [id; 32],
+            voting_key: [id + 30; 32],
+            endpoint: endpoint.parse().unwrap(),
+        };
+        let hour = ArchiveHour {
+            certification: [22; 32],
+            replica: [id; 32],
+            beneficiary: [id + 1; 32],
+            day: 4,
+            hour: 9,
+            through: window.height,
+            block: [13; 32],
+            archive_digest: [10; 32],
+            archive_bytes: 1024,
+            recovered_bytes: 1024,
+            qualified_seconds: 100,
+            growth_bytes: 500,
+            recovery_bytes: 200,
+            available_bytes: 700,
+            restore_ms: 90,
+            maximum_restore_ms: 100,
+        };
+        let mut work = ServiceCheck {
+            assignment: [id + 60; 32],
+            challenge: [id + 42; 32],
+            witness: runtime.sha256_v1(&witness.public_key)?,
+            assigned_device: selector.device,
+            expected_result: runtime.sha256_v1(b"expected")?,
+            observed_device: device,
+            observed_result: response,
+            measured_height: 39,
+            valid_until: 41,
+            archive: (id == 1).then_some(hour),
+        };
+        let statement = work.statement(&window, &facts)?;
+        let proof = signer.sign(
+            device,
+            &pair.expanded_secret_key,
+            &statement,
+            RESPONSE_CONTEXT,
+        )?;
+        let receipt = signer.sign(
+            &witness.public_key,
+            &witness.expanded_secret_key,
+            &statement,
+            RECEIPT_CONTEXT,
+        )?;
+        if id == 4 {
+            work.challenge[0] ^= 1;
+        }
+        if id == 5 {
+            work.archive = Some(hour);
+        }
+        if id == 6 {
+            work.archive = Some(ArchiveHour {
+                recovered_bytes: 1023,
+                ..hour
+            });
+        }
+        if id == 7 {
+            work.archive = Some(ArchiveHour {
+                available_bytes: 699,
+                ..hour
+            });
+        }
+        let signatures = ServiceSignatures {
+            response: &proof,
+            witness_public: &witness.public_key,
+            acceptance: if id == 8 { &proof } else { &receipt },
+        };
+        verify.check_draw_row(window, facts, work, signatures)
     };
     let mut rows = vec![
         row(1, "1.1.1.1:10", 1, false, b"expected")?,
         row(2, "1.1.1.1:20", 2, false, b"expected")?,
         row(3, "8.8.8.8:10", 3, false, b"expected")?,
     ];
+    let mut day = Day {
+        chain: CHAIN_ID,
+        genesis: GENESIS,
+        parent_root: window.root,
+        policy: window.policy,
+        day: 4,
+        annual_limit: 100,
+        cumulative_limit: 10,
+        prior_in_year: 0,
+        daily_limit: 10,
+        actual: 0,
+    };
+    let credit = rows[0].archive_work(&day, &policy)?;
+    assert_eq!(credit.weight, 204800);
+    assert!(rows[1].archive_work(&day, &policy).is_err());
+    let same = policy.review(
+        &day,
+        Service::Storage {
+            replica: [1; 32],
+            slot: 105,
+            assigned_bytes: 1024,
+            retrievable_bytes: 1024,
+            eligible_seconds: 100,
+        },
+        [42; 32],
+        [2; 32],
+    )?;
+    assert_eq!(credit.slice, same.slice);
+    assert!(matches!(
+        day.review(&[credit, same], &[], |_, _| Ok::<
+            _,
+            novovm_protocol::native_economics::contribution::ReviewError,
+        >(false)),
+        Err(novovm_protocol::native_economics::contribution::ReviewError::Replay)
+    ));
+    day.day += 1;
+    assert!(rows[0].archive_work(&day, &policy).is_err());
+    for id in 4..=8 {
+        assert!(row(id, "1.1.1.1:10", 1, false, b"expected").is_err());
+    }
     assert!(runtime.prepare_draw(&window, &rows[..2]).is_err());
     rows.sort_by(|a, b| a.order_key().cmp(b.order_key()));
     let index = runtime.prepare_draw(&window, &rows)?;
