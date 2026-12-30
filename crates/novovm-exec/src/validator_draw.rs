@@ -61,7 +61,8 @@ pub struct EligibilityRow {
     window: DrawWindow,
     device: Id,
     fields: [u8; 128],
-    archive: Option<(ArchiveHour, Id)>,
+    evidence: Id,
+    archive: Option<ArchiveHour>,
 }
 
 impl EligibilityRow {
@@ -111,7 +112,7 @@ impl AoemExecFacade {
         window: DrawWindow,
         facts: &DeviceFacts<'_>,
         work: &ServiceCheck<'_>,
-    ) -> Result<EligibilityRow> {
+    ) -> Result<[u8; 128]> {
         self.check_draw_device_grant(
             &window,
             facts.selector,
@@ -149,12 +150,7 @@ impl AoemExecFacade {
         fields[32..64].copy_from_slice(&facts.platform_nullifier);
         fields[64..96].copy_from_slice(&facts.voting_key);
         fields[96..].copy_from_slice(&work.assignment);
-        Ok(EligibilityRow {
-            window,
-            device: facts.selector.device,
-            archive: None,
-            fields,
-        })
+        Ok(fields)
     }
 
     /// Canonical rows ordered by (exit, physical nullifier). An entry repeated
@@ -172,7 +168,7 @@ impl AoemExecFacade {
                 && (1..=rows.len()).contains(&window.seats),
             "invalid draw window"
         );
-        let mut bytes = b"NOVONET/validator-roster/v1\0".to_vec();
+        let mut bytes = b"NOVONET/validator-roster/v2\0".to_vec();
         bytes.extend_from_slice(&CHAIN_ID.to_be_bytes());
         for field in [
             &GENESIS,
@@ -186,7 +182,13 @@ impl AoemExecFacade {
         for number in [window.height, window.epoch, window.seats as u64] {
             bytes.extend_from_slice(&number.to_be_bytes());
         }
-        let context = self.sha256_v1(&bytes)?;
+        // Bind the exact verified device and service statement in canonical
+        // row order. Randomized signature bytes must not affect the draw.
+        bytes.try_reserve_exact(
+            rows.len()
+                .checked_mul(32)
+                .ok_or_else(|| anyhow::anyhow!("roster overflow"))?,
+        )?;
         let mut encoded = Vec::new();
         encoded.try_reserve_exact(rows.len())?;
         // One authorized NOVONET transport cannot represent several platforms.
@@ -194,10 +196,21 @@ impl AoemExecFacade {
         devices.try_reserve(rows.len())?;
         for row in rows {
             ensure!(row.window == *window, "mixed eligibility windows");
-            ensure!(devices.insert(&row.device), "duplicate NOVONET device");
+            ensure!(
+                devices.insert(row.device.as_slice()),
+                "duplicate NOVONET device"
+            );
+            bytes.extend_from_slice(&row.evidence);
             encoded.push(row.fields);
         }
+        ensure!(
+            rows.iter()
+                .all(|row| !devices.contains(&row.fields[64..96])),
+            "a NOVONET transport key cannot also be a voting key"
+        );
         drop(devices);
+        let context = self.sha256_v1(&bytes)?;
+        drop(bytes);
         let index = self.dynlib.grouped_sample(&context, &encoded)?;
         ensure!(
             window.seats <= index.groups(),
@@ -433,6 +446,20 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
     );
     let reopened = runtime.prepare_draw(&window, &rows)?;
     assert_eq!(picked, reopened.replay(index.commitment(), [77; 32])?);
+    // Same assignments, voting keys, hardware tags and address groups. A
+    // different pair of valid device signatures cannot replace the roster.
+    let mut swapped = vec![
+        row(1, "1.1.1.1:10", 2, false, &recovered)?,
+        row(2, "1.1.1.1:20", 1, false, b"expected")?,
+        row(3, "8.8.8.8:10", 3, false, b"expected")?,
+    ];
+    swapped.sort_by(|a, b| a.order_key().cmp(b.order_key()));
+    assert!(rows.iter().zip(&swapped).all(|(a, b)| a.fields == b.fields));
+    let changed = runtime.prepare_draw(&window, &swapped)?;
+    assert!(changed.replay(index.commitment(), [77; 32]).is_err());
+    let other = swapped[1].device;
+    swapped[0].fields[64..96].copy_from_slice(&other);
+    assert!(runtime.prepare_draw(&window, &swapped).is_err());
     assert!(row(1, "1.1.1.1:10", 1, false, b"wrong").is_err());
     assert!(row(1, "10.0.0.1:10", 1, false, &recovered).is_err());
     assert!(row(1, "1.1.1.1:10", 1, true, &recovered).is_err());

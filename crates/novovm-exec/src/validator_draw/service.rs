@@ -202,7 +202,7 @@ impl ServiceVerifier<'_> {
             self.owner.sha256_v1(signatures.witness_public)? == work.witness,
             "wrong service witness"
         );
-        let mut row = self.owner.check_service_facts(window, &facts, &work)?;
+        let fields = self.owner.check_service_facts(window, &facts, &work)?;
         if let Some(hour) = work.archive {
             // The independently assigned task result is the exact full archive
             // commitment plus its body byte count. Do not account for unrelated
@@ -227,10 +227,13 @@ impl ServiceVerifier<'_> {
             RECEIPT_CONTEXT,
             signatures.acceptance,
         )?;
-        if let Some(hour) = work.archive {
-            row.archive = Some((hour, self.owner.sha256_v1(&message)?));
-        }
-        Ok(row)
+        Ok(EligibilityRow {
+            window,
+            device: facts.selector.device,
+            fields,
+            evidence: self.owner.sha256_v1(&message)?,
+            archive: work.archive,
+        })
     }
 }
 
@@ -238,7 +241,7 @@ impl EligibilityRow {
     /// Returns an audit input only. Day::review checks all work, spent marks,
     /// issued amounts and output conservation together before any settlement.
     pub fn archive_work(&self, day: &Day, policy: &ContributionPolicy) -> Result<Work> {
-        let (hour, evidence) = self
+        let hour = self
             .archive
             .ok_or_else(|| anyhow::anyhow!("no full archive service"))?;
         ensure!(
@@ -263,7 +266,7 @@ impl EligibilityRow {
                 retrievable_bytes: hour.recovered_bytes,
                 eligible_seconds: hour.qualified_seconds,
             },
-            evidence,
+            self.evidence,
             hour.beneficiary,
         )?)
     }
