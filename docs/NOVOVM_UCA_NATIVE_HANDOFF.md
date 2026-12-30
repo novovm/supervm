@@ -21,6 +21,10 @@ C 机 Windows 开发件 3ea4c650…2d77，原 profile e876a66b、原 AOEM 7c6de6
 
 本机 CAB 的 SHA256 为 df1693d826ba89967f3cbf96d6b3fdcf6ff25c2f802032355b636bb93fa4a96b，签发人为 Microsoft Corporation。Windows PCP 返回 3 张厂商中间证书。只信任已固定的 Intel OnDie 根，按 Intel CRL 分发点核对全链直接和间接撤销状态，严格验证成功。只保留根撤销列表时验证失败。该结果取代先前仅用 Windows 默认证书路径的缺链判断。仍缺设备持有证明、跨多 TPM 和换钥防重的物理平台证明及其隐私验证，绝不以本地成功状态授票。
 
+**2026-12-30 · H27 完整归档本地核验**　沿同一客户端校验已安装配置、从 H0 起的每份终局头、每个对应的原始区块正文和末端状态树。运行 `novovm-native-client <profile> audit-archive <profile-sha256> <height> <data-root> <max-state-nodes> <budget-ms> <detached-db>`。两个目录均用绝对路径，最后一项只给同域离线数据库副本。归档摘要覆盖域和连续的高度、区块哈希、正文长度与正文。只输出摘要、数量、根及耗时，不能将数据库或正文发给普通客户端。
+
+C 机 Windows 开发件 1d0d184e…1be4，原 profile 和 AOEM 同上。H27 副本复制前后十个文件长度和 SHA256 一致，验证前后分离库内容一致。H1–H27 可取回正文共 1158562 字节，摘要 `3480bf81caa081b59da0408b84b3af7d612eec463fcad9bc6d4b51f953b1739b`，核验 3700 ms、含启动 4294 ms。相同终局头与当前状态独立重开 3257 ms，919 个状态节点，缺失归档库时 audit-archive 退出 1、无回执。证据留在 C 机受限目录 `D:/NOVOVM-4342385803560443-archive-review`。本地检查不能证明远端持续托管。下一步由 UCA 线接入经认证的存储分配、独立节点请求和交付挑战，确认可恢复后再允许普通投票节点裁剪历史。未改动现役库、签票日志、激活高度或收益分配。
+
 **L1 归档与当前状态**　见[归档与贡献计划](../crates/novovm-protocol/src/native_economics/contribution/CONTENT-REWARDS.md)。支付线负责原贡献复核、服务凭据和独立状态读取，UCA 线负责认证资格来源、投票节点冷恢复与部署。保留现役库和签票日志。V17 待 H27 对应的生效证书及五端回执，不把开发版资格规则装入现有签发包。
 
 **2026-12-30 · 资格与抽样交接（SUPERVM 63ca729c，AOEM 2fab4513）**

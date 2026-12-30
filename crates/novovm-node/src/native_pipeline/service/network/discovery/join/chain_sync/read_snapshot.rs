@@ -38,6 +38,13 @@ struct Scan<'a> {
     deadline: Instant,
     cancelled: Option<Arc<AtomicBool>>,
     export: Option<&'a Path>,
+    archive: Option<(&'a Path, &'a mut ArchiveAudit)>,
+}
+
+#[derive(Default)]
+struct ArchiveAudit {
+    body_bytes: u64,
+    digest: Sha256,
 }
 
 // Only the hashes reached by the existing authenticated Patricia traversal
@@ -138,6 +145,7 @@ impl ReadSnapshot {
                 deadline: verify_deadline,
                 cancelled,
                 export: None,
+                archive: None,
             },
         )
         .map(|(snapshot, _)| snapshot)
@@ -182,6 +190,7 @@ impl ReadSnapshot {
                 deadline: verify_deadline,
                 cancelled: None,
                 export: stage.as_ref().map(|dir| dir.path()),
+                archive: None,
             },
         )?;
         let mut result = serde_json::json!({
@@ -205,6 +214,45 @@ impl ReadSnapshot {
         Ok(result)
     }
 
+    /// Operator-only check of an offline, same-domain archive. Verify every
+    /// canonical body against its own authenticated header as that header is
+    /// read. Never copy private transactions into the public state snapshot.
+    pub fn audit_archive(
+        data: &Path,
+        profile_path: &Path,
+        profile_sha256: &str,
+        height: u64,
+        max_state_nodes: NonZeroUsize,
+        deadline: Instant,
+        archive: &Path,
+    ) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        let mut audit = ArchiveAudit::default();
+        let (snapshot, nodes) = Self::scan(
+            data,
+            profile_path,
+            profile_sha256,
+            height,
+            max_state_nodes,
+            Scan {
+                deadline,
+                cancelled: None,
+                export: None,
+                archive: Some((archive, &mut audit)),
+            },
+        )?;
+        Ok(serde_json::json!({
+            "kind":"verified_detached_archive",
+            "height":height,
+            "block_hash":hex(&snapshot.tip.block_hash),
+            "state_root":hex(&snapshot.tip.state_root),
+            "state_nodes":nodes,
+            "body_bytes":audit.body_bytes,
+            "archive_digest":format!("{:x}", audit.digest.finalize()),
+            "local_verify_ms":start.elapsed().as_millis(),
+        }))
+    }
+
     fn scan(
         data: &Path,
         profile_path: &Path,
@@ -217,6 +265,7 @@ impl ReadSnapshot {
             deadline: verify_deadline,
             cancelled,
             export,
+            archive,
         } = scan;
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
         let (domain, anchor) = profile.verification_domain()?;
@@ -268,6 +317,27 @@ impl ReadSnapshot {
         if let Some(path) = &destination {
             fs::create_dir_all(path.join("state-nodes"))?;
         }
+        let mut audit = if let Some((path, result)) = archive {
+            ensure!(
+                anchor.height == 0 && path.is_absolute() && plain_directory(path),
+                "full archive requires the genesis anchor and a detached directory"
+            );
+            let store = DetachedCandidateArchive::open(
+                path,
+                StorageDomain {
+                    chain_id: profile.chain_id,
+                    genesis_config_commitment: profile.genesis,
+                    protocol_commitment: profile.protocol,
+                },
+            )?;
+            result.digest.update(b"NOVONET/full-archive/v1\0");
+            result.digest.update(profile.genesis);
+            result.digest.update(profile.protocol);
+            result.digest.update(profile.chain_id.to_be_bytes());
+            Some((store, result))
+        } else {
+            None
+        };
         let mut proof_index = BufWriter::new(tempfile::tempfile()?);
         let first_height = anchor.height + 1;
         let mut tip = anchor;
@@ -296,7 +366,27 @@ impl ReadSnapshot {
             if let Some(path) = &destination {
                 store_new(&header_path(path, next), &bytes)?;
             }
-            proof_index.write_all(&Sha256::digest(bytes))?;
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            if let Some((store, result)) = &mut audit {
+                let body = finalized_header::archived_body(&bytes, digest, |id, context| {
+                    store.read_finalized_body(id, context)
+                })
+                .with_context(|| format!("archive body verification failed at height {next}"))?;
+                ensure!(
+                    !body.is_empty() && body.len() <= MAX_ARCHIVE_PROOF_BYTES,
+                    "archive body cannot be served"
+                );
+                let length = u64::try_from(body.len())?;
+                result.body_bytes = result
+                    .body_bytes
+                    .checked_add(length)
+                    .context("archive size overflow")?;
+                result.digest.update(next.to_be_bytes());
+                result.digest.update(tip.block_hash);
+                result.digest.update(length.to_be_bytes());
+                result.digest.update(&body);
+            }
+            proof_index.write_all(&digest)?;
         }
         let writer = destination.as_ref().map(|path| CopyNodes {
             input: &nodes,
