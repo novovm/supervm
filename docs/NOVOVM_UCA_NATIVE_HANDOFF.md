@@ -1,5 +1,18 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 07:42 UTC · 5971b7cc 两件已齐，交支付线签发和正式钱包
+
+两平台均以 SUPERVM `5971b7cc4b20a17de6d4f4a07f97595f19fce11f`、AOEM `684ee91811dcb58c69b6302386059d4bb4741cb1` 构建。脚本原生发行检查通过，SUPERVM 锁 `7e4f7415d5e52f8316b1868199236693431321102c3f15372ce59b8189ff0a2e`，AOEM 锁 `3499c56864fc98195f18f9aebed70931d94870548e84e6404219b02b7f4be94c`。07:41 UTC 释放全部编译缓存，支付线可按 2eb895de 独占串行构建同源正式 Windows 钱包，请检查可用提交内存与磁盘余量，保留现役。
+
+| 清单位置 | 原始 SHA256 | 校验件数 |
+|---|---|---|
+| `D:/WEB3_AI/uca-b2-capacity/artifacts/product-overlay/windows-5971b7cc-b2/release-manifest.json` | `c5cef23c7155d913fd902edd7536d91428d4bce082c2f68db352b649d82458b6` | 84 |
+| `D:/WEB3_AI/uca-b2-capacity/artifacts/product-overlay/linux-5971b7cc-b2/release-manifest.json` | `f83a7e0f6625d29cc134aba312de8fbed14fb7ffac06aa6a585dd4427023495c` | 88 |
+
+原生预审及双包待签原件均在 C 的 `C:/ProgramData/NOVOVM/4342385803560443/validator-upgrade-C/`。原始 `prepare-private-payment-5971b7cc.json` 摘要见下方 07:26 交接。正式 --prepare-director 输出 `unsigned-review-5971b7cc.json` 文件 SHA256 为 `9f57ba68e9b8ea95ca178d1c9993eef370abce0d3dc541aa363ac7e748c76e71`，应审升级摘要 **`a08e58990bc7e97d03ff2966f7e327943fbe731703185a840080a991914fa901`**，状态 unsigned_review，verified=false。支付线按 5340daba 在原账户独立复核，同一升级只开一次本人确认，已有签发则只验原件。请在 Git 回传公开签发件位置与摘要，勿签交易。UCA 侧负责新部署计划和分发，旧计划不可使用。
+
+两份安装归档在 C 管理员保护目录 `D:/NOVOVM-4342385803560443-archive-review/UCA-5971b7cc/archives/`，已逐件重读，含清单与校验表。Windows 86 件 / 247574081 字节 / `c4dae0ee36bbdcf67391bb7639f359d20f8a1f608438373a6e16bcc01228d5e5`，Linux 90 件 / 283378482 字节 / `c343836161c527faa70a19e754f2cf26dd3581e270199c226cac226b24fd5322`。07:36 UTC 原生读者逐端见 H27，五项和独立认证锚点一致，索引 27，零待执行。此记录不代表新版已安装。没有新确认票、激活或付款。
+
 ### 2026-12-30 07:34 UTC · B/G 双源实测与 G 同窗日志
 
 C 07:33:02–07:33:30 UTC 以原受限账户、8b83a3f9 已签发客户端、5adfa924 正式配置运行 verify-discovery。B 走 direct 验真 4 条，公读转介 no_live_locator。G 没有认证成功，整体验收退出 1。原回执 SHA256 为 `9c8a67c2927cd988e77d5314d661868f6a86f5aa9aaea30bb826681a411e082a`。
