@@ -203,6 +203,11 @@ def core(package):
     return package / "aoem" / OS / "core/bin" / ("aoem_ffi.dll" if EXE else "libaoem_ffi.so")
 
 
+def validator_id(member):
+    return hashlib.sha256(b"novovm-round-bft/v2/mldsa65/validator-id\0" +
+                          verify.octets(member["public_key"], 1952)).hexdigest()
+
+
 def original(site):
     path = Path(site["node_config"])
     require(path.is_absolute() and digest(path) == site["node_config_sha256"],
@@ -217,9 +222,7 @@ def original(site):
             "Relocating a relative custody or state path is forbidden")
     local = [v for v in cfg["genesis"]["validators"]
              if all(v["public_key"] != p["public_key"] for p in cfg["peers"])]
-    require(len(local) == 1 and hashlib.sha256(
-        b"novovm-round-bft/v2/mldsa65/validator-id\0" +
-        verify.octets(local[0]["public_key"], 1952)).hexdigest() == site["validator_id"],
+    require(len(local) == 1 and validator_id(local[0]) == site["validator_id"],
         "Site is not the original validator")
     return cfg
 
@@ -273,6 +276,29 @@ def run_cli(base, command, params, env):
     return result["data"]
 
 
+def collect_confirmations(mirror, members, release, subject, staging):
+    """Snapshot only the current native outbox files. The CLI checks signature and weight."""
+    votes = []
+    for signer in sorted(validator_id(m) for m in members):
+        folder = mirror / signer
+        path = folder / f"{release}-{subject}.json"
+        # The original 64-hex signer and two digests exceed MAX_PATH on C.
+        # Use the full local path. Never shorten a signer or follow a link.
+        if os.name == "nt" and not str(path).startswith("\\\\"):
+            path = Path("\\\\?\\" + str(path))
+        try:
+            require(stat.S_ISDIR(verify.plain(folder).st_mode), "Invalid confirmation directory")
+            vote = read(path, 32 << 10)
+        except FileNotFoundError:
+            continue
+        require(verify.octets(vote["signer"]).hex() == signer, "Misfiled confirmation")
+        copy = staging / f"{signer}.json"
+        durable(copy, encode(vote))
+        votes.extend(("--approval", copy))
+    require(votes, f"No confirmations for release {release} and subject {subject}")
+    return votes
+
+
 def activation(args, site, root, directory, issued, info, cfg, env):
     package = directory / "package"
     pre = directory / "predecessor.json"
@@ -296,7 +322,8 @@ def activation(args, site, root, directory, issued, info, cfg, env):
     require(review["rules_sha256"] == issued["rules_sha256"], "Unsigned rule transition")
     subject = review["subject_sha256"]
     require(progress(site) == head, "Head advanced during prepare")
-    result = dict(subject_sha256=subject, height=head["height"] + 1)
+    require(re.fullmatch(r"[0-9a-f]{64}", subject), "Invalid transition digest")
+    result = dict(subject_sha256=subject, height=head["height"] + 1, validator_id=site["validator_id"])
     if args.action == "prepare":
         return result
     bound = [*base, "--director-release", directory / "DirectorRelease.json",
@@ -329,12 +356,35 @@ def activation(args, site, root, directory, issued, info, cfg, env):
         if args.action == "assemble":
             return result
 
-    if args.certificate:
+    publish = None
+    if args.action == "assemble":
+        # Mirror receives public confirmations only. A delayed event must
+        # requalify the existing certificate, never replace a quorum in use.
+        mirror = Path(site["source"])
+        require(mirror.is_absolute() and ".." not in mirror.parts,
+                "Automatic assembly requires a protected local distribution directory")
+        for path in (mirror, *mirror.parents):
+            require(stat.S_ISDIR(verify.plain(path).st_mode), "Invalid distribution directory")
+        target = mirror / f"V17-{subject}.json"
+        if target.exists():
+            certificate = read(target, 1 << 20)
+        else:
+            with tempfile.TemporaryDirectory(dir=root) as temp:
+                stage = Path(temp)
+                votes = collect_confirmations(mirror, cfg["genesis"]["validators"],
+                                              directory.name, subject, stage)
+                candidate = stage / "certificate.json"
+                reply = run_cli(bound, "assemble-private-payment",
+                                [*common, *votes, "--output", candidate], env)
+                require(reply["subject_sha256"] == subject and progress(site) == head,
+                        "Parent changed during assembly")
+                certificate = read(candidate, 1 << 20)
+                publish = target
+    elif args.certificate:
         certificate = read(args.certificate, 1 << 20)
     else:
         # Derive the only candidate from the authenticated local tip. The
         # distributor has no role in selecting the boundary or its signers.
-        require(re.fullmatch(r"[0-9a-f]{64}", subject), "Invalid transition digest")
         with distribution_file(site["source"], f"V17-{subject}.json") as stream:
             raw = stream.read((1 << 20) + 1)
         require(len(raw) <= 1 << 20, "Oversized activation certificate")
@@ -356,6 +406,20 @@ def activation(args, site, root, directory, issued, info, cfg, env):
         require(recovered["head"] == head and recovered["semantic_version"] == 17
                 and bytes(recovered["validator"]).hex() == site["validator_id"]
                 and progress(site) == head, "Detached recovery mismatch or stale parent")
+        if args.action == "assemble":
+            if publish is not None:
+                # Same filesystem, never expose partial bytes or replace another event.
+                with tempfile.TemporaryDirectory(dir=mirror) as work:
+                    ready = Path(work) / target.name
+                    durable(ready, pinned.read_bytes())
+                    require(original(site) == cfg and progress(site) == head,
+                            "Original node or parent changed before publication")
+                    os.link(ready, publish)
+                    sync_dir(mirror)
+            require(read(target, 1 << 20) == certificate and progress(site) == head,
+                    "Reconcile distribution and parent before rollout")
+            result.update(certificate_sha256=digest(target), confirmations=len(certificate["approvals"]),
+                          published=publish is not None)
         if args.action == "switch":
             require(progress(site) == head and original(site) == cfg,
                     "Node changed during qualification")
@@ -548,7 +612,7 @@ def main():
         plan, site = read(args.plan), read(args.site)
         require((not args.approval or args.action in ("assemble", "switch"))
                 and (not args.certificate or args.action in ("assemble", "qualify", "switch"))
-                and (not args.database_copy or args.action in ("qualify", "switch")),
+                and (not args.database_copy or args.action in ("assemble", "qualify", "switch")),
                 "Unexpected activation input")
         if args.public_read_max_state_nodes is not None or args.stop_file:
             require(args.action == "run-follower" and site.get("public_read") is True
@@ -566,7 +630,9 @@ def main():
             require(args.database_copy, "Missing detached database")
             require(not args.approval or args.certificate, "Missing certificate output")
         if args.action == "assemble":
-            require(args.approval and args.certificate, "Missing votes or output")
+            require((args.approval and args.certificate and not args.database_copy) or
+                    (not args.approval and not args.certificate and args.database_copy),
+                    "Supply approvals and an output, or a detached copy for automatic assembly")
         require(re.fullmatch("[a-f0-9]{64}", plan["release"]), "Invalid release name")
         root = Path(site["root"])
         require(root.is_absolute() and ".." not in root.parts, "Expected protected absolute root")

@@ -146,6 +146,27 @@ Never authorize a rollback, partial fleet restart or mixed-version run.
    python -IB novovm-upgrade.py assemble --site SITE --approval VOTE1 --approval VOTE2 --approval VOTE3 --certificate V17-SUBJECT.json
    ```
 
+   For event-driven assembly the UCA coordinator uses a protected local
+   `source` directory. Mirror only the public native confirmation from each
+   original outbox, unchanged, under
+   `<source>/<validator_id>/<release>-<subject_sha256>.json`. Use full lowercase
+   hex as returned by prepare or acknowledge. Never mirror reservations,
+   credentials or the database. The complete Windows path may exceed 260
+   characters. Use a long-path-aware copier. On each complete arrival run
+
+   ```text
+   python -IB novovm-upgrade.py assemble --site SITE --database-copy COPY
+   ```
+
+   This action never signs. It reads the exact current subject for the
+   configured original validators, stages the public votes privately and
+   lets the native CLI enforce signatures and weighted quorum. A separate
+   native review must recover the same tip from the detached copy before
+   atomic publication of `V17-<subject_sha256>.json`. A later notification
+   rechecks that certificate without replacing it. A failed run leaves the
+   old service running. Reconcile missing votes at their original outboxes.
+   The assembler cannot select or restart the fleet.
+
 3. On certificate availability, each host derives `SUBJECT` from its own
    tip and fetches only `V17-<subject_sha256>.json` from the configured source.
    A local certificate may instead be passed with `--certificate FILE`.
