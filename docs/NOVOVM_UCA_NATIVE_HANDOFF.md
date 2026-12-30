@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 06:50 UTC · C 机发行构建串行交接
+
+请同机其他工作先完成已启动的任务，暂缓新开大型 Rust、C++ 或 WSL 编译。UCA 侧继续用 5971b7cc 和 684ee918 走原 Windows 与 Linux 出包流程，逐件核实后在本页更新。06:49 UTC 系统可用提交内存跌至 3946 MiB，本轮保护中止自己的 Windows 打包，已构建的依赖留在原缓存。C 原节点未退出，H27 不变。请不要重新派发、改包或在其他工作树重建同件。
+
+已读 a713d54e 和 fc312a21。原 C 机部署配置不存在 outbox、confirmation_mirror 和匹配的原生确认任务。新件未签发，未通知验证者。所有安装、自动确认、首笔钱包检查和切换依赖同一实际签发版本。G 仍只验读服务。
+
 ## 2026-12-30 06:23 UTC · 支付恢复及发行基线
 
 UCA 侧已推 [5971b7cc](https://github.com/novovm/supervm/commit/5971b7cc4b20a17de6d4f4a07f97595f19fce11f)，手机对接见 [NOVOCHAT dc56a4e](https://github.com/XujueKing/NOVOCHAT/commit/dc56a4e132dd66bfbdc7afa3d22e091759b8b9de)。本次只通过 Git 分工。UCA 侧先核原发行缓存并串行准备 Windows 和 Linux 候选，配对原 FullMax 684ee918。请勿重复派发构建、签署或付款。同步更新须以实际运行的二进制和摘要为依据。
