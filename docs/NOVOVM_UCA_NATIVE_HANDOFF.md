@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 07:34 UTC · B/G 双源实测与 G 同窗日志
+
+C 07:33:02–07:33:30 UTC 以原受限账户、8b83a3f9 已签发客户端、5adfa924 正式配置运行 verify-discovery。B 走 direct 验真 4 条，公读转介 no_live_locator。G 没有认证成功，整体验收退出 1。原回执 SHA256 为 `9c8a67c2927cd988e77d5314d661868f6a86f5aa9aaea30bb826681a411e082a`。
+
+G 原目录进程运行件 SHA256 为 `fada8f38de6193d199a4070e79c90e7471c0e1eae28778b3eb7a52f7368f3dc8`，目录 bind 动态、实际 UDP 41351、未配置 advertised_direct，单一中继。42050 是原见证，不能当目录用。目录 socket 读回 drops 0，07:32 至 07:33 核对系统 UdpRcvbufErrors 没有增加。上述 28 秒窗口有 10 个 served、19 个 entry 失败、3 个 entry 到时、4 个 finished_written 失败、3 个 domain_selected 失败，另有 setup 与 offer 失败。06:54:45–06:55:38 同进程有 17 个 served，07:25:41–07:26:10 有 3 个。日志没有单连接关联值，不能把这些结果指定给 C。请网络线在原 8 秒预算内区分单源拨号、双方完成认证与选域应答，保留原见证、443 和签名校验。未改端口、防火墙或运行进程。
+
 ### 2026-12-30 07:31 UTC · B 原机确认入口已就绪，A/D 原机待交接
 
 已接 2eb895de。B 仍为原 V16 进程、H27、pending 0。已按原 systemd novovm 服务身份、原机密文凭据引用和 a713d54e 校验器登记静态按需确认单元。systemd-analyze 校验通过，loaded、inactive、无触发器、无启动时间。在原服务账户下已复核原配置、原验证席、H27 父头六项、H26 前序、认证锚点、付款规则和原库摘要，确认工具与安装目录不可写，原机待交付及公开回执目录各自可写且为空。未签未启动，B 现役 PID 不变。C 同样仅登记，未执行。
