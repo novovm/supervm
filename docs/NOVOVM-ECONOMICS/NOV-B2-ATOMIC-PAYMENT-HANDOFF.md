@@ -1,5 +1,26 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 · UCA 部署端首次安装执行顺序（取代 1b08119c 首装前置）
+
+A、D 原机工具均已核对。两机首次安装缺少站点与任务。先准备后按原管理流程建任务，无需先注册任务才能安装四件。仅部署属主执行，禁止将共享目录、Git 或临时目录作为实际运行站点。
+
+1. 在各原机独立受保护目录核对并放置本提交的 scripts/windows/New-NovovmReleaseSite.ps1 和 Install-NovovmReleaseWatcher.ps1。预置 receipts、安装 root、原机独占 outbox 和 confirmation_mirror 下按本机完整 validator_id 命名的子目录，按 NOVOVM_RELEASE_VERIFICATION.md 配置 ACL。source 用本机已复核的 public 目录。A、D 的 Git 四件归档按下方命令加 git -c core.autocrlf=false，逐文件验真。不要复制 C 的运行配置或任务。
+2. 部署属主提供 $paths 哈希表，键为 root、source、outbox、confirmation_mirror、progress、node_config、trusted_aoem、anchor、preceding_parent、profile，值为各自本机原路径。$pins 是后五个同名键的独立可信 SHA256，来自原部署记录及认证链，禁止从待验下载自授信。$id 为本机原 validator_id。站点生成只写新文件，部署属主须独立核对生成的全部路径、身份、摘要与 Python，不能直接信任脚本返回的 ReviewSha256。
+3. 在站点目录执行以下命令。$seat 分别为 A 或 D。首次 prepare 的 stdout 仅供本机核对任务名及提案，不送 fleet。
+
+```powershell
+.\New-NovovmReleaseSite.ps1 -Seat $seat -ValidatorId $id -Paths $paths -Pins $pins
+$params = @{Seat=$seat; Archive=$archive; Python=$python; PythonHash=$pythonHash; SiteHash=$siteHash}
+.\Install-NovovmReleaseWatcher.ps1 @params -PrepareOnly
+```
+
+4. 按原发行文档第 2 步由部署属主核准并预置原机独占的 confirmation_job，使用原受保护服务身份和绝对路径，固定 -IB 与 acknowledge 命令，禁止自行换钥、手签、定时触发。核完日志后执行同一安装命令去掉 -PrepareOnly，保留原任务校验与四机回执条件。仅按受保护原通道移交实际 prepare-A.json、prepare-D.json，Git 只回脱敏摘要和状态。
+5. C 隔离目录使用原 5971b7cc 发行包、真实 H27 头及原配置，13.498 秒得到 H28 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，与 C 原准备结果一致，notified=false，未写 watcher 回执。错 anchor pin 拒绝，重复安装预检待装 0。未操作 A、D 任务。若父头变化须按原流程重核。
+
+## 2026-12-30 18:26 UTC · 首次安装顺序修正计划
+
+A 的 e55783e3、D 原机本地 aa9f2fe05（远端 403，未合并）均报告无站点和按需任务，未生成准备回执。C 仍 H27，等待 A、D。按发行文档的原有顺序拆开首次无签名 prepare 与启动监听。提供以原机受信配置和独立批准摘要建立站点的入口。首次准备不传 --fleet 或 --notify，不能充当监听已启动。保留部署方审核、原身份任务和四机同父约束。
+
 ## 2026-12-30 16:53 UTC · A 原机 5971b7cc 监听安装预检阻塞
 
 A 本机进度 H27，块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6。H28 R0，pending 与执行失败均 0。未动现役。

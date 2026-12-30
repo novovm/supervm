@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('A','C','D')][string]$Seat,
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PythonHash,
-    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$SiteHash
+    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$SiteHash,
+    [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -60,16 +61,19 @@ try {
 } finally { $zip.Dispose() }
 
 $job = "NOVOVM-4342385803560443-confirm-$($config.validator_id)"
-$scheduler = New-Object -ComObject Schedule.Service
-$scheduler.Connect()
-$task = $scheduler.GetFolder('\').GetTask($job)
-$actions = $task.Definition.Actions
-# TASK_STATE_READY, single TASK_ACTION_EXEC
-if ($task.State -ne 3 -or $actions.Count -ne 1 -or $actions.Item(1).Type -ne 0 -or
-    $actions.Item(1).Path -ne $Python -or $actions.Item(1).Arguments -notmatch '\sacknowledge\s') {
-    throw 'Reconcile the original on-demand validator job before installation'
+if (!$PrepareOnly) {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $task = $scheduler.GetFolder('\').GetTask($job)
+    $actions = $task.Definition.Actions
+    # TASK_STATE_READY, single TASK_ACTION_EXEC
+    if ($task.State -ne 3 -or $actions.Count -ne 1 -or $actions.Item(1).Type -ne 0 -or
+        $actions.Item(1).Path -ne $Python -or $actions.Item(1).Arguments -notmatch '\sacknowledge\s') {
+        throw 'Reconcile the original on-demand validator job before installation'
+    }
 }
-if (!$PSCmdlet.ShouldProcess($site, "Install $($files.Count) missing files and start the original watcher")) { return }
+$operation = if ($PrepareOnly) { 'prepare without notification' } else { 'start the original watcher' }
+if (!$PSCmdlet.ShouldProcess($site, "Install $($files.Count) missing files and $operation")) { return }
 $guard = [IO.File]::Open((Join-Path $PSScriptRoot 'watcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "prepare-$Seat.json")) { throw "Already prepared" }
@@ -80,6 +84,18 @@ try {
             try { $output.Write($files[$dest], 0, $files[$dest].Length); $output.Flush($true) } finally { $output.Dispose() }
             [IO.File]::Move($tmp, $dest)
         } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+    }
+    if ($PrepareOnly) {
+        # The original prepare derives the job name before the task exists.
+        # Never pass --fleet/--notify or write a watcher receipt here.
+        $raw = & $Python -IB (Join-Path $PSScriptRoot 'novovm-upgrade.py') prepare --site $site
+        if ($LASTEXITCODE -ne 0) { throw "Preparation failed ($LASTEXITCODE)" }
+        $result = $raw | ConvertFrom-Json
+        if ($result.action -ne 'prepare' -or $result.notified -isnot [bool] -or $result.notified -or
+            $result.validator_id -cne $config.validator_id -or $result.confirmation_job -cne $job -or
+            $result.missing.Count -ne 0) { throw 'Incomplete non-signing preparation' }
+        $raw
+        return
     }
     & (Join-Path $PSScriptRoot 'Watch-NovovmRelease.ps1') -Seat $Seat -Python $Python -PythonHash $PythonHash -SiteHash $SiteHash
 } finally { $guard.Dispose() }
