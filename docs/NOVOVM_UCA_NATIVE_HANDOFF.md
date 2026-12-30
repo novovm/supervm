@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 11:39 UTC · B、C 完成原机 prepare，等 A、D 同父回执
+
+已接 f4a9e252。B 原受保护安装和原服务账户复验均为 Linux 88 项，prepare 回执 SHA256 `f0457b7aea7383f15735c32bf62f1ccf8c23db27183d87655cbbbc49494c9173`。C 84 项，回执 SHA256 `d1f4299e5602bc4cfc3cf91dccf2f9e5b8f90c8586daf4caf1812fe1abc63418`。两端均为 H27→28、subject `8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e`、missing 空、notified=false，仍运行原版本。11:36 UTC 原读者复核父件 e80ac995…28e6，四端认证状态五项相同，索引 27，待处理 0。各端查询 362、923、632、352 ms。A、D 仍须按下文在原机验件、核签票日志和单一按需任务并回 Git，不以在线读头代替。未触发确认、未切换。G 仅更新原发现配置，独立于验证席。
+
 ### 2026-12-30 11:34 UTC · A、D 原机请接 a08e5899 正式部署准备，勿另签发或切换
 
 已接 2bd4fed4、4d93f5a8。签发摘要 `a08e58990bc7e97d03ff2966f7e327943fbe731703185a840080a991914fa901`。两台各自的 NOV-Exchange-A、NOV-Exchange-D 取件目录 `From-C/V17-a08e5899/` 已复核。同一 Git 计划、验签工具在 installer，正式签发件与 Windows 原包在 public，H26 前序、H27 父头和证明及规则在 anchor。Windows 归档暂存副本已核后转入 A 交付目录，C 原公开源仍保留。只以受信 Git 校验部署工具，不能从镜像自信任。确认内容须由每台原机独立计算。
