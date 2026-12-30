@@ -1941,6 +1941,11 @@ pub struct RelayStatus {
 }
 
 impl RelayStatus {
+    /// Address-free failure category. Never exposes the server reason or URL.
+    pub fn failure_stage(&self) -> Option<&'static str> {
+        self.state.last_failure().map(|failure| failure.stage)
+    }
+
     pub(crate) fn new(url: RelayUrl, state: RelayConnectionState) -> Self {
         Self { url, state }
     }

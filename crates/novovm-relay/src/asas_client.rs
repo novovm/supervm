@@ -1520,10 +1520,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     } else {
                         let lookup = async {
                             if let Some(key) = contact {
-                                let result = discovery.resolve_paired_routes_v1(
+                                let result = scope.observe_relay_failures(discovery.resolve_paired_routes_v1(
                                     scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
                                     allow_direct_directory,
-                                ).await?;
+                                ), |stage| eprintln!("route-ms pairing-home-{stage}={}", started.elapsed().as_millis())).await?;
                                 eprintln!("route-ms paired-selection={}", started.elapsed().as_millis());
                                 return Ok(result);
                             }
@@ -1704,7 +1704,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         tokio::pin!(measure);
                         let mut measured = None;
                         let prepare = async {
-                            let (stream, path, pending, expires) = dial.await?;
+                            let (stream, path, pending, expires) = carrier.observe_relay_failures(
+                                dial, |stage| eprintln!("route-ms service-home-{stage}={}", started.elapsed().as_millis())
+                            ).await?;
                             ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
                             eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                             let auth = ClientOwnerV1::connect_carrier(&config, &identity, stream, pending);

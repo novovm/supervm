@@ -1042,6 +1042,7 @@ impl Eq for RelayConnectionState {}
 /// while the concrete error type was still at hand.
 #[derive(Debug)]
 pub(crate) struct RelayConnectionFailure {
+    pub(crate) stage: &'static str,
     error: AnyError,
     auth_denied_reason: Option<String>,
 }
@@ -1049,6 +1050,29 @@ pub(crate) struct RelayConnectionFailure {
 impl RelayConnectionFailure {
     fn new(error: RelayConnectionError) -> Self {
         Self {
+            stage: match &error {
+                RelayConnectionError::Established { .. } => "lost",
+                RelayConnectionError::Handshake { .. } => "pong",
+                RelayConnectionError::Dial { source: DialError::Timeout { .. }, .. } => "deadline",
+                RelayConnectionError::Dial { source: DialError::Connect { source, .. }, .. } => {
+                    use iroh_relay::client::DialError as Dial;
+                    match source {
+                        #[cfg(not(wasm_browser))]
+                        ConnectError::Dial { source: Dial::Dns { .. }, .. } => "dns",
+                        ConnectError::Dial { source: Dial::Timeout { .. }, .. } => "tcp-timeout",
+                        ConnectError::Dial { source: Dial::Io { .. }, .. } => "io",
+                        ConnectError::Dial { .. } => "dial",
+                        ConnectError::Tls { .. } => "tls",
+                        ConnectError::Websocket { .. }
+                        | ConnectError::UnexpectedUpgradeStatus { .. }
+                        | ConnectError::Upgrade { .. }
+                        | ConnectError::BadVersionHeader { .. } => "upgrade",
+                        ConnectError::Handshake { .. } if auth_denied_reason(&error).is_some() => "denied",
+                        ConnectError::Handshake { .. } => "handshake",
+                        _ => "setup",
+                    }
+                }
+            },
             auth_denied_reason: auth_denied_reason(&error).map(ToOwned::to_owned),
             error: AnyError::from(error),
         }
@@ -1159,6 +1183,14 @@ impl RelayActor {
         mut receiver: mpsc::Receiver<RelayActorMessage>,
         mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
     ) {
+        // A restricted single-relay endpoint has no choice to rank. Start the
+        // approved connection immediately so the first dial and its failures
+        // are observable even when network probes cannot elect a home.
+        if let Some(url) = self.only_approved_relay() {
+            self.config.my_relay.set(url.clone(), RelayConnectionState::Connecting);
+            self.set_home_relay(url).await;
+        }
+
         // When this future is present, it is sending pending datagrams to an
         // ActiveRelayActor.  We can not process further datagrams during this time.
         let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
@@ -1256,7 +1288,17 @@ impl RelayActor {
         }
     }
 
+    fn only_approved_relay(&self) -> Option<RelayUrl> {
+        let approved = self.config.approved_relay_urls.as_ref()?;
+        if approved.len() == 1 { approved.first().cloned() } else { None }
+    }
+
     async fn on_network_change(&mut self, report: Report) {
+        // An empty probe report must not discard the sole configured URL.
+        // Only the existing authenticated actor may mark it connected.
+        if self.only_approved_relay().is_some() {
+            return;
+        }
         let prev = self.config.my_relay.get();
         let prev_url = prev.as_ref().map(RelayStatus::url);
         if report.preferred_relay.as_ref() == prev_url {

@@ -1605,6 +1605,40 @@ impl IrohScopeV1 {
         Ok(self.confirmed_service_address(self.endpoint.addr()))
     }
 
+    /// Observe typed local relay failures during a dial, including retries that
+    /// clear the underlying error. No additional socket, dial or detached task.
+    pub async fn observe_relay_failures<T>(
+        &self,
+        operation: impl Future<Output = T>,
+        observe: impl Fn(&'static str),
+    ) -> T {
+        use futures_util::StreamExt;
+        use iroh::Watcher;
+        let statuses = self.endpoint.home_relay_status().stream();
+        tokio::pin!(statuses, operation);
+        let mut last = None;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                update = statuses.next() => {
+                    let Some(update) = update else { return operation.await };
+                    let stage = if update.iter().any(|s| s.is_connected()) {
+                        Some("online")
+                    } else {
+                        update.iter().find_map(|s| s.failure_stage())
+                    };
+                    if let Some(stage) = stage {
+                        if last != Some(stage) {
+                            observe(stage);
+                            last = Some(stage);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn confirmed_service_address(&self, endpoint: EndpointAddr) -> IrohAddressV1 {
         use iroh::Watcher;
         let mut address = self.filtered_address(endpoint);
@@ -3920,6 +3954,54 @@ mod tests {
             drop(owner);
             assert_eq!(ENDPOINT_LIMIT.get().unwrap().available_permits(), 4);
         });
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a free loopback TCP port 443"]
+    async fn relay_failure_observer_reports_tls_close_without_server_text() {
+        use tokio::io::AsyncReadExt;
+        let _permit = SERIAL.acquire().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:443").await.unwrap();
+        let url = "https://127.0.0.1/".to_owned();
+        let config = IrohConfigV1::new(&[url.clone()], "127.0.0.1".parse().unwrap())
+            .unwrap()
+            .with_relay_only()
+            .unwrap();
+        with_iroh_scope_v1(config, control(), move |scope| {
+            Box::pin(async move {
+                let peer = IrohAddressV1 {
+                    endpoint_key: *iroh::SecretKey::generate().public().as_bytes(),
+                    direct: vec![],
+                    relays: vec![url],
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                let exercise = async {
+                    // The endpoint can probe before it elects a home relay.
+                    loop {
+                        tokio::select! {
+                            socket = listener.accept() => {
+                                let (mut socket, _) = socket?;
+                                assert_eq!(socket.read_u8().await?, 22);
+                            }
+                            stage = rx.recv() => {
+                                assert_eq!(stage, Some("tls"));
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                        }
+                    }
+                };
+                let dial = scope.observe_relay_failures(scope.connect(&peer), |stage| {
+                    let _ = tx.try_send(stage);
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        result = exercise => result,
+                        _ = dial => panic!("unexpected completion before TLS failure"),
+                    }
+                }).await??;
+                Ok(())
+            })
+        }).await.unwrap();
     }
 
     fn local_relay_only_config() -> IrohConfigV1 {
