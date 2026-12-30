@@ -585,9 +585,14 @@ def reader(args, site, plan, directory, result, env):
                     and len(sources) == 2 and seen and seen <= sources,
                     "Unexpected identity, profile or source in discovery result")
             paths = receipt["discovery_paths_at_authentication_by_source"]
+            locators = receipt["signed_locators_by_source"]
+            referrals = receipt.get("public_read_status_by_source", {})
+            require(all(isinstance(table, dict) and set(table) <= seen
+                        for table in (paths, locators, referrals)),
+                    "Discovery evidence does not match authenticated sources")
             result["directories"] = {
                 key: dict(authenticated=key in seen, path=paths.get(key, {}).get("path", {}).get("kind"),
-                          locators=len(receipt["signed_locators_by_source"].get(key, [])))
+                          locators=len(locators.get(key, [])), public_read_referral=referrals.get(key))
                 for key in sorted(sources)}
             return
         os.execve(client, [str(client), *command], env)

@@ -245,7 +245,10 @@ python3 -IB novovm-upgrade.py verify-discovery --site READER
 
 The signed native client performs one discovery with its normal timeouts.
 The command reports both transport fingerprints, authentication, path
-kind if known and count of signed locators. Partial success returns 1
+kind if known, count of signed locators and the native public read referral
+status for each source. An absent referral is reported as null. Even a
+verified locator requires a separate authenticated state request to establish
+that the provider actually serves the requested data. Partial success returns 1
 with the per-source results. Zero authenticated sources fail in the
 native client. This check does not change how followers handle an outage.
 Verify the authenticated head separately. Do not infer installation or
