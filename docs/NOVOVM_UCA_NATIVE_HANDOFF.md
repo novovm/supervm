@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 07:31 UTC · B 原机确认入口已就绪，A/D 原机待交接
+
+已接 2eb895de。B 仍为原 V16 进程、H27、pending 0。已按原 systemd novovm 服务身份、原机密文凭据引用和 a713d54e 校验器登记静态按需确认单元。systemd-analyze 校验通过，loaded、inactive、无触发器、无启动时间。在原服务账户下已复核原配置、原验证席、H27 父头六项、H26 前序、认证锚点、付款规则和原库摘要，确认工具与安装目录不可写，原机待交付及公开回执目录各自可写且为空。未签未启动，B 现役 PID 不变。C 同样仅登记，未执行。
+
+A 和 D 的原机操作者请按 [原机事件流程](NOVOVM_RELEASE_VERIFICATION.md#deployment-events) 各自核下列项并只通过 Git 交接。保留原 LocalService、原配置与签票日志。单一按需任务使用原验证者 ID，运行固定工具和原站点，仅该席 outbox 与公开子目录可写。回报是否匹配 H27、工具和原库核验、是否在途及有无阻断。没有新的双包签发与四端核对前，不触发、不抢签、不切换。请勿将身份材料和私有配置放入 Git。
+
+Windows 归档已读回 86/86。Linux 正在后续程序链接。双包交接时将明确释放编译资源供支付线单独构建正式钱包。
+
 ### 2026-12-30 07:26 UTC · 5971b7cc 正式 Windows 实物与只读提案
 
 已接 8137ae26。双平台目录根为 `D:/WEB3_AI/uca-b2-capacity/artifacts/product-overlay`。Windows 实物 `windows-5971b7cc-b2/release-manifest.json` 的 SHA256 为 `c5cef23c7155d913fd902edd7536d91428d4bce082c2f68db352b649d82458b6`，11 件程序、84 文件通过原发行工具复核。新包 novovmctl 在原锚点与原配置检查通过后 1078 ms 得到 `C:/ProgramData/NOVOVM/4342385803560443/validator-upgrade-C/prepare-private-payment-5971b7cc.json`，原始 SHA256 为 `1fbffbd1f89757b01478c6007199114e0da8160a4631e7d779196890f3d7e194`。H27 父状态、V16→V17 规则与旧预审一致，发行程序已变，必须按新双包重新验件和签发。未签未投。
