@@ -3984,7 +3984,7 @@ mod tests {
                                 assert_eq!(socket.read_u8().await?, 22);
                             }
                             stage = rx.recv() => {
-                                assert_eq!(stage, Some("tls"));
+                                assert!(matches!(stage, Some("tls-eof" | "tls-reset" | "tls-closed")), "{stage:?}");
                                 return Ok::<_, anyhow::Error>(());
                             }
                         }

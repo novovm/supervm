@@ -1047,6 +1047,31 @@ pub(crate) struct RelayConnectionFailure {
     auth_denied_reason: Option<String>,
 }
 
+// Keep this vocabulary bounded. Never forward a certificate, hostname or peer text.
+fn relay_tls_stage(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if let Some(tls) = error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+        return match tls {
+            rustls::Error::InvalidCertificate(reason) => match reason {
+                rustls::CertificateError::UnknownIssuer => "tls-issuer",
+                rustls::CertificateError::NotValidForNameContext { .. } => "tls-name",
+                rustls::CertificateError::ExpiredContext { .. }
+                | rustls::CertificateError::NotValidYetContext { .. } => "tls-time",
+                _ => "tls-cert",
+            },
+            rustls::Error::AlertReceived(_) => "tls-alert",
+            _ => "tls-protocol",
+        };
+    }
+    match error.kind() {
+        ErrorKind::ConnectionReset => "tls-reset",
+        ErrorKind::UnexpectedEof => "tls-eof",
+        ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => "tls-closed",
+        ErrorKind::TimedOut => "tls-timeout",
+        _ => "tls",
+    }
+}
+
 impl RelayConnectionFailure {
     fn new(error: RelayConnectionError) -> Self {
         Self {
@@ -1062,7 +1087,7 @@ impl RelayConnectionFailure {
                         ConnectError::Dial { source: Dial::Timeout { .. }, .. } => "tcp-timeout",
                         ConnectError::Dial { source: Dial::Io { .. }, .. } => "io",
                         ConnectError::Dial { .. } => "dial",
-                        ConnectError::Tls { .. } => "tls",
+                        ConnectError::Tls { source, .. } => relay_tls_stage(source),
                         ConnectError::Websocket { .. }
                         | ConnectError::UnexpectedUpgradeStatus { .. }
                         | ConnectError::Upgrade { .. }
