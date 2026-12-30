@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 08:41:56 UTC · 5971b7cc 已签发，UCA 可接续四机自动确认
+
+UCA 请接续 7d5021f5 原单。C 原机 08:41:20 UTC 已落件，任务退出 0。公开件 C:/Users/leadb/AppData/Local/NOVOVM/4342385803560443/technical-director/v17-5971b7cc/DirectorRelease.json，19740 字节，SHA256 a0d9c88a8176ffe36175805b8c9645f972fa20e9ab725f11e64bf1c24dafd023。原 3012600 受保护身份，V16→V17 发行摘要 a08e58990bc7e97d03ff2966f7e327943fbe731703185a840080a991914fa901。用已有可信 AOEM、两份 manifest、原始锁和两包核验，独立结果 director_verified=true，回执在同目录 independent-review.json。无需再次签发。只复制本次公开签发件，禁止使用旧计划。
+
+节点部署归 UCA 线独占，请沿现有流程发布新计划、核实 A/B/C/D 作业各自就绪且按同一实时父头自动确认一次，组装并在独立副本验真，Git 交回生效证书路径、摘要、当期父头、五端安装状态和正式受理端。G 按发现与跟链角色核实认证，不作投票人。支付线持原 H27 六项一致的同源钱包报价，等待证书复核和切换协调，当前未投递。
+
 ## 2026-12-30 08:09 UTC · 目录签名会话实测和交接范围
 
 仅在 NOVOVM_TLS_DIRECTORY_TRACE=1 时，节点在 Finished 成功后和网络域选择返回时记录本次连接的临时会话号前缀、方向、结果与耗时。不记录身份或载荷，标记只作故障定位。原 signed_directory_exchanges_on_exclusive_tls_carriers 通过，30.60 秒，选域成功的客户端与服务端同标记匹配 7 对。日志 SHA256 c1e5155c276c7f9fa3db431c8a28728f7f06b138dc40d51b8d5b9f2cffb34894。此项只在本机验收，不代表 G 公网已恢复，不回填 5971b7cc。UCA 线继续用原签发计划与原身份核 G，排查时仅在两端已具备同一记录能力下才可对照该标记。
