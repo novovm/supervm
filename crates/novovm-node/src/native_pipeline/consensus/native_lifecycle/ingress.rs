@@ -100,6 +100,40 @@ impl NativeLifecycle {
         self.client_transactions.pop_front()
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn next_client_payment(&self) -> Option<&[u8]> {
+        let TransactionSource::Raw {
+            message,
+            origin: TransactionOrigin::Client,
+        } = self.client_transactions.front()?
+        else {
+            return None;
+        };
+        let Message::Transactions {
+            raw_transactions, ..
+        } = message.as_ref()
+        else {
+            return None;
+        };
+        let [row] = raw_transactions.as_slice() else {
+            return None;
+        };
+        Some(row)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn payment_limits(&self) -> DecodeLimits {
+        self.codec
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn payment_preparation(
+        &mut self,
+        offered: &std::sync::Weak<Message>,
+    ) -> std::task::Poll<bool> {
+        self.bodies.payment_preparation(offered)
+    }
+
     /// Reuse the native client's ordinary bounded source handoff. The input
     /// still needs independent signature/state admission by the product owner.
     #[cfg(feature = "iroh-transport")]

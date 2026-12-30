@@ -447,8 +447,11 @@ fn b2_controller_reuse_reserves_inputs_not_signers() -> Result<()> {
         transaction_bytes: first.len(),
         body_bytes: 2 * first.len(),
     };
-    let (plan, _) =
+    let (plan, forward) =
         PrivateNovBatchStatePlan::new(ctx, vec![first.clone(), packet(2, 20)?], budget)?;
+    let (_, reverse) =
+        PrivateNovBatchStatePlan::new(ctx, vec![packet(2, 20)?, first.clone()], budget)?;
+    assert_ne!(forward.commitment(), reverse.commitment());
     plan.check_b2_receipt_widths(16)?;
     assert!(plan.check_b2_receipt_widths(8).is_err());
     assert!(PrivateNovBatchStatePlan::new(ctx, vec![first, packet(1, 20)?], budget).is_err());

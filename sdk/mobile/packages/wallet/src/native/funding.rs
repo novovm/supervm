@@ -502,6 +502,8 @@ pub enum IncomeSource<'a> {
     Archive(&'a std::path::Path),
     #[cfg(all(windows, feature = "windows-b2"))]
     RetainedPayment(&'a std::path::Path),
+    #[cfg(all(windows, feature = "windows-b2"))]
+    RetainedBatch(&'a [std::path::PathBuf]),
 }
 
 /// Exact source selected by the receiver. The hash covers the signed NVNPAY01
@@ -554,6 +556,44 @@ impl ReviewedIncome<'_> {
                     session,
                 )?;
                 Zeroizing::new(packet)
+            }
+            #[cfg(all(windows, feature = "windows-b2"))]
+            IncomeSource::RetainedBatch(paths) => {
+                ensure!(
+                    paths.len() > 1
+                        && paths.len() <= budget.max_transactions
+                        && self.transaction < paths.len(),
+                    "invalid protected payment batch"
+                );
+                let mut packets = Vec::with_capacity(paths.len());
+                let mut remaining = budget.max_bytes;
+                for path in paths {
+                    ensure!(
+                        path.is_absolute() && path.extension().is_some_and(|ext| ext == "payment"),
+                        "expected protected B2 payment files"
+                    );
+                    let raw = crate::enrollment_reward::read_protected_packet(path)?;
+                    ensure!(
+                        raw.len() <= budget.max_transaction_bytes
+                            && PrivateNovTransactionV1::has_wire_tag(&raw),
+                        "invalid retained payment row"
+                    );
+                    remaining = remaining
+                        .checked_sub(raw.len())
+                        .context("payment batch too large")?;
+                    packets.push(raw);
+                }
+                let rows: Vec<&[u8]> = packets.iter().map(|raw| raw.as_slice()).collect();
+                resolver.verify_retained_private_batch(
+                    &rows,
+                    self.parent,
+                    (self.transaction, self.signed_packet_sha256),
+                    profile,
+                    budget,
+                    session,
+                )?;
+                // No reopening of mutable files between replay and decryption.
+                packets.swap_remove(self.transaction)
             }
             #[cfg(all(windows, feature = "windows-b2"))]
             IncomeSource::RetainedPayment(path) => {

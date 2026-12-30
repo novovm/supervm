@@ -575,6 +575,21 @@ impl B2Transfer<'_> {
         profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
         finish: impl FnOnce(&mut InstalledNovRecipientState, PreparedOfflinePayment<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.review_outputs(directory, resolver, verifier, profile, |_| Ok(()), finish)
+    }
+
+    // Only the protected wallet can reopen the exact three outputs approved
+    // before an interrupted proof. Always re-resolve the current recipients,
+    // fees, control paths and unspent input before invoking the finisher.
+    fn review_outputs<T>(
+        &self,
+        directory: &InstalledUcaAuthority,
+        resolver: &mut InstalledNovRecipientState,
+        verifier: &MldsaRuntime,
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        restore: impl FnOnce([&mut crate::PreparedPrivateNote; 3]) -> Result<()>,
+        finish: impl FnOnce(&mut InstalledNovRecipientState, PreparedOfflinePayment<'_>) -> Result<T>,
+    ) -> Result<T> {
         use novovm_protocol::{
             native_arithmetic::bounded_proportional_fee,
             private_nov::{
@@ -632,7 +647,7 @@ impl B2Transfer<'_> {
             .and_then(|v| v.checked_sub(charge))
             .filter(|v| *v > 0)
             .context("insufficient B2 change")?;
-        let recipient = prepare_recipient(
+        let mut recipient = prepare_recipient(
             directory,
             resolver,
             verifier,
@@ -669,8 +684,9 @@ impl B2Transfer<'_> {
                 amount,
             )
         };
-        let remainder = output(self.payer, change)?;
-        let vault = output(self.treasury, charge)?;
+        let mut remainder = output(self.payer, change)?;
+        let mut vault = output(self.treasury, charge)?;
+        restore([&mut recipient.note, &mut remainder, &mut vault])?;
         let produced = [recipient.witness(), remainder.witness(), vault.witness()];
         public.outputs = produced.iter().map(|n| n.output).collect();
         let next = at.height.checked_add(1).context("height overflow")?;

@@ -64,6 +64,17 @@ fn selection(
     }
 }
 
+fn ordered_slot(certified: u64, count: usize, index: usize, budget: PacketBudget) -> Result<()> {
+    ensure!(
+        count > 0
+            && count <= budget.max_transactions
+            && u64::try_from(count)? == certified
+            && index < count,
+        "incomplete or out-of-range retained payment block"
+    );
+    Ok(())
+}
+
 impl InstalledNovRecipientState {
     /// Recover inclusion of the exact locally approved NVNPAY01 transaction.
     /// Supply the SHA-256 of the full signed packet and the exact parent from
@@ -290,32 +301,72 @@ impl InstalledNovRecipientState {
         budget: PacketBudget,
         verifier: Option<&mut NovPaymentProofSession>,
     ) -> Result<ParentPoint> {
+        ensure!(
+            index == 0 && raw.len() <= budget.max_transaction_bytes,
+            "expected a single retained B2 payment"
+        );
+        self.verify_retained_private_batch(
+            &[raw],
+            reviewed,
+            (index, expected_hash),
+            profile,
+            budget,
+            verifier,
+        )
+    }
+
+    /// Ordered signed NVNPAY01 packets from the receiver's authorized source.
+    /// Nothing supplied by the distributor establishes order or finality. Bind
+    /// the *entire* plan to the locally verified header before using AOEM.
+    pub fn verify_retained_private_batch(
+        &mut self,
+        rows: &[&[u8]],
+        reviewed: &ParentPoint,
+        (index, expected_hash): (usize, [u8; 32]),
+        profile: (&PrivateNovPaymentRules<'_>, &dyn PaymentAuthority),
+        budget: PacketBudget,
+        verifier: Option<&mut NovPaymentProofSession>,
+    ) -> Result<ParentPoint> {
         use novovm_protocol::private_nov::PrivateNovTransactionV1;
         let (rules, _) = profile;
         ensure!(
-            index == 0 && rules.uses_b2() && raw.len() <= budget.max_transaction_bytes,
-            "expected a single retained B2 payment"
+            rules.uses_b2(),
+            "retained replay requires certified B2 rules"
         );
         let height = reviewed
             .height
             .checked_add(1)
             .context("payment height exhausted")?;
         let (parent, header) = self.payment_header(height, profile)?;
+        ordered_slot(header.transaction_count(), rows.len(), index, budget)?;
+        let mut remaining = budget.max_bytes;
+        for row in rows {
+            ensure!(
+                !row.is_empty() && row.len() <= budget.max_transaction_bytes,
+                "retained payment exceeds row limit"
+            );
+            remaining = remaining
+                .checked_sub(row.len())
+                .context("retained payment block exceeds budget")?;
+        }
+        let raw = rows[index];
         let rules = self.payment_rules_at(rules, parent.state_root, budget)?;
-        // Require whole-block coverage, even though the receiver selects row 0.
-        let _ = selection(None, header.transaction_count(), Some(&[expected_hash]))?;
         check_review(
             &parent,
             self.runtime.sha256_v1(raw)?,
             reviewed,
             expected_hash,
         )?;
+        let mut ordered = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let tx = PrivateNovTransactionV1::decode(row, budget.max_transaction_bytes)?;
+            let canonical = tx.encode(budget.max_transaction_bytes)?;
+            ensure!(canonical == row, "noncanonical retained payment");
+            ordered.push(canonical);
+        }
         let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
-        let canonical = payment.encode(budget.max_transaction_bytes)?;
-        ensure!(canonical == raw, "noncanonical retained payment");
         let context = *header.execution_context();
-        let (payments, plan) =
-            PrivateNovBatchStatePlan::new(context, vec![canonical], budget.plan())?;
+        let (payments, plan) = PrivateNovBatchStatePlan::new(context, ordered, budget.plan())?;
         header.bind_execution_plan(&plan)?;
         let input = plan.capture(&self.nodes, payment_capture_budget(budget))?;
         let executed =
@@ -428,6 +479,18 @@ fn payment_capture_budget(packet: PacketBudget) -> CaptureBudget {
 #[cfg(test)]
 mod tests {
     use super::{check_height, check_review, ParentPoint};
+
+    #[test]
+    fn b2_retained_replay_requires_whole_block_and_exact_slot() {
+        let mut budget = super::PacketBudget::default();
+        assert!(super::ordered_slot(2, 2, 1, budget).is_ok());
+        assert!(super::ordered_slot(2, 1, 0, budget).is_err());
+        assert!(super::ordered_slot(1, 2, 0, budget).is_err());
+        assert!(super::ordered_slot(2, 2, 2, budget).is_err());
+        assert!(super::ordered_slot(0, 0, 0, budget).is_err());
+        budget.max_transactions = 1;
+        assert!(super::ordered_slot(2, 2, 1, budget).is_err());
+    }
 
     #[test]
     fn payment_archive_batch_requires_exact_coverage() {

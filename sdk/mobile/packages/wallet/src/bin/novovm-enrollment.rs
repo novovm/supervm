@@ -98,6 +98,7 @@ struct Received {
     manifest: std::path::PathBuf,
     archive: Option<std::path::PathBuf>,
     retained_payment: Option<std::path::PathBuf>,
+    retained_batch: Option<Vec<std::path::PathBuf>>,
     parent: novovm_wallet::native::ReviewedParent,
     signed_packet_sha256: [u8; 32],
     transaction: usize,

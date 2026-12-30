@@ -83,7 +83,7 @@ pub(super) fn check_action(input: &Input) -> Result<()> {
     ensure!(
         input.node_enrollment.is_none()
             && input.signature.is_none()
-            && input.digest.is_some() == lookup,
+            && input.digest.is_some() == (lookup || action == "b2-resume-proof"),
         "unexpected B2 input"
     );
     if action == "b2-contact" || lookup {
@@ -95,7 +95,10 @@ pub(super) fn check_action(input: &Input) -> Result<()> {
     }
     let req = input.payment.as_ref().context("missing payment")?;
     let deliver = matches!(action, "b2-pay" | "b2-submit-payment");
-    ensure!(deliver || action == "b2-review", "invalid B2 action");
+    ensure!(
+        deliver || matches!(action, "b2-review" | "b2-resume-proof"),
+        "invalid B2 action"
+    );
     ensure!(
         deliver == req.delivery.is_some()
             && req.delivery.as_ref().is_none_or(|route| {
@@ -114,9 +117,18 @@ pub(super) fn check_action(input: &Input) -> Result<()> {
 
 impl Received {
     pub(super) fn income(&self) -> Result<ReviewedIncome<'_>> {
-        let source = match (self.archive.as_deref(), self.retained_payment.as_deref()) {
-            (Some(p), None) if p.is_absolute() => IncomeSource::Archive(p),
-            (None, Some(p)) if p.is_absolute() => IncomeSource::RetainedPayment(p),
+        let source = match (
+            self.archive.as_deref(),
+            self.retained_payment.as_deref(),
+            self.retained_batch.as_deref(),
+        ) {
+            (Some(p), None, None) if p.is_absolute() => IncomeSource::Archive(p),
+            (None, Some(p), None) if p.is_absolute() => IncomeSource::RetainedPayment(p),
+            (None, None, Some(paths))
+                if paths.len() > 1 && paths.iter().all(|p| p.is_absolute()) =>
+            {
+                IncomeSource::RetainedBatch(paths)
+            }
             _ => anyhow::bail!("expected exactly one absolute payment source"),
         };
         Ok(ReviewedIncome {
@@ -239,16 +251,26 @@ pub(super) fn run(
             &view,
         )?;
         if input.action == "b2-retained" {
-            let (saved, reserved) = RetainedPayment::reopen_local(
-                owner.directory,
-                input.digest.context("missing B2 record ID")?,
-                &at,
-                &runtime,
-            )?;
+            let id = input.digest.context("missing B2 record ID")?;
+            if let Some((original, continuation)) =
+                RetainedPayment::interrupted_parent(owner.directory, id, &at)?
+            {
+                return Ok(
+                    json!({"scope":"local_only", "state":"interrupted_before_seal",
+                    "parent":original,"current_parent":parent,"delivery_reserved":false,
+                    "continuation_present":continuation,"requires_fresh_review":original != parent,
+                    "finality":"unverified","resubmittable":false}),
+                );
+            }
+            let (saved, reserved) =
+                RetainedPayment::reopen_local(owner.directory, id, &at, &runtime)?;
             return Ok(
                 json!({"parent":saved.parent,"packet_sha256":saved.packet_sha256,
                 "receipt":saved.receipt,"retained_payment":saved.path,"delivery_reserved":reserved,
-                "scope":"local_only","finality":"unverified"}),
+                "scope":"local_only","finality":"unverified","current_parent":parent,
+                "state":if reserved {"delivery_unknown"} else if saved.parent != parent {
+                    "stale_unsubmitted"
+                } else {"sealed_unsubmitted"}}),
             );
         }
         let original: Hash = Sha256::digest(&*bytes).into();
@@ -451,6 +473,24 @@ pub(super) fn run(
     );
 
     match input.action.as_str() {
+        "b2-resume-proof" => {
+            let mut prover = state.b2_proof_session()?;
+            let mut verifier = state.b2_proof_session()?;
+            let payment = plan.resume_proof(
+                &mut state,
+                PrivatePaymentProofSessions {
+                    prover: &mut prover,
+                    verifier: &mut verifier,
+                },
+                input.digest.context("missing B2 record ID")?,
+            )?;
+            ensure!(payment.parent == parent, "resumed parent changed");
+            Ok(
+                json!({"packet_sha256":payment.packet_sha256,"receipt":payment.receipt,"parent":parent,
+                "retained_payment":payment.path,"state":"sealed_unsubmitted",
+                "elapsed_ms":started.elapsed().as_millis(),"submitted":false}),
+            )
+        }
         "b2-pay" => {
             let route = req.delivery.as_ref().context("missing payment route")?;
             let mut prover = state.b2_proof_session()?;

@@ -14,6 +14,8 @@ use crate::native_pipeline::pipeline::{
 
 #[cfg(feature = "consensus-qualification")]
 mod nuap_trace;
+#[cfg(feature = "iroh-transport")]
+mod payment;
 
 fn nuap_id(raw: &[u8]) -> Option<Hash> {
     novovm_protocol::uca_application::SignedApplicationGrantV1::decode(raw)
@@ -91,6 +93,8 @@ struct Work {
 
 #[derive(Default)]
 pub(super) struct AdmissionState {
+    #[cfg(feature = "iroh-transport")]
+    payment: payment::Collection,
     #[cfg(feature = "consensus-qualification")]
     trace: nuap_trace::Trace,
     pub(super) made_progress: bool,
@@ -1113,6 +1117,16 @@ impl RpcLifecycle {
 
     #[cfg(feature = "iroh-transport")]
     fn offer_b2(&mut self, rows: &[Vec<u8>]) -> Result<[u8; 32]> {
+        let (digest, message) = self.payment_candidate(rows)?;
+        ensure!(
+            self.node.controller.offer(&message)?,
+            "B2 candidate not queued"
+        );
+        Ok(digest)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    fn payment_candidate(&mut self, rows: &[Vec<u8>]) -> Result<([u8; 32], Arc<Message>)> {
         let parent = self.node.controller.parent();
         let position = Position {
             height: self.node.controller.context().height,
@@ -1155,14 +1169,13 @@ impl RpcLifecycle {
         )?;
         // Candidate execution performs independent authorization. No nonce pool or
         // successful receipt is created for an unverified submission.
-        anyhow::ensure!(
-            self.node.controller.offer(&Arc::new(Message::Body {
+        Ok((
+            digest,
+            Arc::new(Message::Body {
                 context,
-                raw_transactions: rows.to_vec()
-            }))?,
-            "B2 candidate not queued"
-        );
-        Ok(digest)
+                raw_transactions: rows.to_vec(),
+            }),
+        ))
     }
 
     fn prepare_http_admission(&mut self) -> Result<Option<Work>> {
@@ -1344,6 +1357,11 @@ impl RpcLifecycle {
             if raw_transactions.first().is_some_and(|raw| {
                 novovm_protocol::private_nov::PrivateNovTransactionV1::has_private_input_tag(raw)
             }) {
+                #[cfg(feature = "iroh-transport")]
+                if self.incoming_from_client {
+                    self.admit_client_payments(message, index)?;
+                    return Ok(None);
+                }
                 #[cfg(feature = "iroh-transport")]
                 if index == 0 && self.offer_b2(raw_transactions).is_ok() {
                     self.admission.incoming_origin = None;

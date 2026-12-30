@@ -229,6 +229,28 @@ impl CandidateBodies {
             .find_map(|(id, body)| Arc::ptr_eq(message, &body.message).then_some(*id))
     }
 
+    // Only split our own coalesced input on explicit authentication/prepare
+    // rejection. Retirement, a different leader and storage errors are not
+    // permission to re-offer anything.
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn payment_preparation(
+        &mut self,
+        offered: &std::sync::Weak<Message>,
+    ) -> std::task::Poll<bool> {
+        use std::task::Poll;
+        let Some(id) = offered.upgrade().and_then(|body| self.retained_id(&body)) else {
+            return Poll::Ready(false);
+        };
+        match self.bodies[&id].work {
+            Work::Failed => {
+                self.bytes -= self.bodies.remove(&id).expect("retained payment").charge;
+                Poll::Ready(true)
+            }
+            Work::Ready(_) | Work::Registered(_) => Poll::Ready(false),
+            _ => Poll::Pending,
+        }
+    }
+
     // A promoted grant can still have a foreground prepare ticket. A failed
     // prepare owns no durable result. Release only that exact local Arc so
     // normal selection can recheck it once, without retrying a storage error.
