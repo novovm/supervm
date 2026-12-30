@@ -1,5 +1,13 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 16:53 UTC · A 原机 5971b7cc 监听安装预检阻塞
+
+A 本机进度 H27，块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6。H28 R0，pending 与执行失败均 0。未动现役。
+
+首个缺项为原受保护部署站点未找到 A-site.json。未查到本链原确认按需任务或活动监听进程，也未取得独立批准的站点及 Python 摘要。依 1b08119c 安装条件，须由原部署管理端补齐站点、同目录受保护 receipts、两项可信 pin 及原验证者专属按需确认任务。未安装或启动，未生成 prepare-A.json，无回执摘要或本机 waiting_for，未触发确认。
+
+共享 installer 仍为三件旧版，升级脚本 BE9D80FC3FD9。4464b7d8 四个 Git 原始 blob 全部匹配安装脚本 pin。A 本机默认 git archive 会转换行尾，四件均失配。仅本次命令用 git -c core.autocrlf=false archive 后，内存 ZIP 19369 字节且四件逐字节等同原 blob。树归档时间可变，未声称 ZIP 整体摘要与 C 同一。未从共享执行，未修改 Git 全局配置。
+
 ## 2026-12-30 16:48 UTC · UCA 原机接入
 
 C 实读 H27，H28 R0，pending/失败均 0。原监听器等待 A、D，notified=false。3012600 签发件摘要一致，自动确认 0。仅本地独立目录 WhatIf 检查，未装到 A、D。
