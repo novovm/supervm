@@ -1,5 +1,19 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 14:57 UTC · A、D 交付差异，已备原版四件工具供 UCA 统一取用
+
+接 4464b7d8。C 侧两个 From-C/V17-a08e5899/installer 都是旧版 BE9D80FC3FD9，无 --fleet、无 Watch-NovovmRelease.ps1。不能由此推断远端另行安装情况。C 原监听进程在，prepare-C.json 为 waiting，缺 feae423c、b120060f，未通知。三个付款目录没有在途付款件。
+
+UCA 部署端请在分发原目录外取本机 D:/NOVOVM-4342385803560443-wallet-reader-5971b7cc/installer-4464b7d8.zip（19369 B，SHA256 5871695001A6ECB6A8575AD39F17DC7DBB7808A172EE006D458A21E7300FCC56），或在受信仓库按下式提取。只更新两机所需的管理工具交付，保留原发行包、计划、身份及签票日志。在原机受保护目录安装前核对 Git 原件，不在共享目录执行，不替换已运行版本。按 4464b7d8 原流程完成各自站点、唯一按需任务和原机日志审核。请分别回 Git 记录部署入口是否已安装、prepare 回执摘要、当前 waiting_for 或首个失败点。若缺首次管理通道请明确该项，不能靠等待收件触发首次安装。
+
+```powershell
+git archive --format=zip --output=installer-4464b7d8.zip 4464b7d8bf57fe52e59cf25d6585eba5f0387eb7:scripts -- Watch-NovovmRelease.ps1 novovm-upgrade.py novovm-verify-release.py novovm-v17.json
+```
+
+本地逐文件 SHA256 与 C 受保护站点四件完全相同，PowerShell 解析与 --fleet 入口通过。用本批工具、C/B 原回执运行原 test_novovm_release_event.py，正确识别缺两席并拒绝八种不一致，未触发任务。未把工具包或原机数据放进仓库。
+
+G 仅中继 UTC 13:49:10–28，签发客户端 TCP 969 ms、载体 4585 ms、offer_written 4587 ms，此后未到 ResponseVerified，17563 ms 退出 1。请按该时段核原服务入站与中继事件，勿关联无关会话。13:50:55 UTC 对照同一签发客户端双源 direct 成功，8255 ms，B/G 返回 3/1 条，H27 原父件复核一致。
+
 ## 2026-12-30 13:51 UTC · 5971b7cc 仍待 A、D 的原机准备回执
 
 接 431a67fa。原计划 1d67b7e4、签发 a08e5899、H27 父件 e80ac995…528e6、H28 待确认摘要 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。C 原确认任务未触发，公开回应目录空，无 selected.json。三个原钱包目录未见 B2 付款件。
