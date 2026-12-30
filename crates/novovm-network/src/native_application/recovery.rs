@@ -79,6 +79,7 @@ pub fn pulse_deadline(period: Option<u64>) -> Duration {
 #[derive(Default)]
 pub struct RecoveryFlight {
     pub private_path: bool,
+    racing_pair: bool,
     pub silent: bool,
     // The completed quiet window on a challenged, non-rejected flight.
     challenged_window: Option<Duration>,
@@ -89,6 +90,13 @@ pub struct RecoveryFlight {
 }
 
 impl RecoveryFlight {
+    /// Only the cached race sets this flag. A route change during an
+    /// established session must not be interpreted as a ready paired stream.
+    pub fn paired_ready_signal(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.racing_pair = true;
+        self.changed.clone()
+    }
+
     pub fn started(&mut self) {
         self.silent = false;
         self.challenged_window = None;
@@ -140,7 +148,7 @@ pub fn native_probe_budget(carrier_fallback: bool) -> Duration {
     Duration::from_secs(if carrier_fallback { 2 } else { 10 })
 }
 
-/// Bound a stalled *private* probe on a healthy authenticated carrier.
+/// Bound a stalled private probe or a cached probe racing a signed invitation.
 /// Keep the original hard deadline while fragments are arriving; no
 /// shortening on direct-only links, explicit pins, or auth rejection.
 struct FlightProgress {
@@ -154,6 +162,12 @@ impl FlightProgress {
             guard: (offer_retry(window) * 4).max(PULSE_INTERVAL * 2),
         }
     }
+    fn yield_to_pair(&self, now: Instant, flight: &RecoveryFlight, budget: Duration) -> bool {
+        flight.racing_pair
+            && flight.changed.load(std::sync::atomic::Ordering::Acquire)
+            && now.saturating_duration_since(self.last_input) >= offer_retry(budget) * 2
+    }
+
     fn stalled(&mut self, now: Instant, fresh_input: bool) -> bool {
         if fresh_input {
             self.last_input = now;
@@ -228,7 +242,7 @@ pub async fn connect_pinned(
     let mut rejected = false;
     let mut challenged = false;
     let mut progress = FlightProgress::new(first_offer, budget);
-    let mut stalled = false;
+    let mut stalled = None;
     let attempt = tokio::time::timeout(lifetime, async {
             let mut offers = 0usize;
             let mut io_failed = false;
@@ -239,10 +253,17 @@ pub async fn connect_pinned(
                 observe(&report,first_offer.elapsed());
                 let (denied, fresh) = handshake_input(&report);
                 rejected |= denied;
-                if !rejected && recovery.as_ref().is_some_and(|f| f.private_path) &&
-                    progress.stalled(Instant::now(), fresh) &&
-                    challenged && link.session_id(0).is_none() && !io_failed && report.receive_errors==0 && report.handshake_send_failures==0 {
-                    stalled=true;
+                // Track progress even before the paired stream arrives. Never
+                // abandon a live flight, a denial, or a completed session.
+                let now = Instant::now();
+                let quiet = progress.stalled(now, fresh);
+                if !rejected && challenged && link.session_id(0).is_none()
+                    && !io_failed && report.receive_errors == 0 && report.handshake_send_failures == 0
+                    && recovery.as_ref().is_some_and(|f| {
+                        (f.private_path && quiet) || progress.yield_to_pair(now, f, budget)
+                    })
+                {
+                    stalled = Some(if quiet { progress.guard } else { offer_retry(budget) * 2 });
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
                 if !challenged && report.handshake_challenge_received {
@@ -282,12 +303,12 @@ pub async fn connect_pinned(
         anyhow::bail!("native handshake rejected; no carrier downgrade");
     }
     // Only an expired transport flight, never a protocol or login error.
-    if clean_challenge_timeout(stalled || attempt.is_err(), challenged, rejected) {
+    if clean_challenge_timeout(stalled.is_some() || attempt.is_err(), challenged, rejected) {
         if let Some(flight) = recovery {
             // A stalled flight already consumed its full progress guard.
             // Charging the outer ten-second ceiling here incorrectly leaves
             // this path on the exponential *silent* backoff as well.
-            flight.challenged_window = Some(if stalled { progress.guard } else { lifetime });
+            flight.challenged_window = Some(stalled.unwrap_or(lifetime));
         }
     }
     attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
@@ -373,6 +394,24 @@ pub async fn qualify_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_challenge_only_yields_after_signed_pair_and_quiet_retries() {
+        let start = Instant::now();
+        let mut p = FlightProgress::new(start, CACHED_OFFER_WINDOW);
+        let mut f = RecoveryFlight::default();
+        let end = start + CACHED_OFFER_WINDOW;
+        f.changed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!p.yield_to_pair(end, &f, CACHED_OFFER_WINDOW));
+        f.changed.store(false, std::sync::atomic::Ordering::Release);
+        let ready = f.paired_ready_signal();
+        assert!(!p.yield_to_pair(end, &f, CACHED_OFFER_WINDOW));
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        assert!(p.yield_to_pair(end, &f, CACHED_OFFER_WINDOW));
+        assert!(!p.stalled(end, true));
+        assert!(!p.yield_to_pair(end, &f, CACHED_OFFER_WINDOW));
+        assert!(p.yield_to_pair(end + CACHED_OFFER_WINDOW, &f, CACHED_OFFER_WINDOW));
+    }
+
     #[test]
     fn shared_backoff_and_recovery_reset() {
         let mut b = TransportBackoff::default();

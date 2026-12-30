@@ -1322,7 +1322,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             .ok();
         }
     }
-    let paired_ready_signal = cached_flight.changed.clone();
+    let paired_ready_signal = cached_flight.paired_ready_signal();
     let mut probe = Box::pin(async move {
         paired::dial_cached(
             &candidates,
@@ -1626,10 +1626,17 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     };
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
+                        // This is a different race from the cached invitation.
+                        // Only a fully authenticated carrier can release this probe.
+                        let mut discovered_flight = RecoveryFlight::default();
+                        let carrier_ready = discovered_flight.paired_ready_signal();
                         let probe = async {
                             let Some(addr) = direct else { return Ok(None) };
                             eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
-                            Ok(ClientOwnerV1::try_discovered_native(&config, &identity, addr, has_backup)
+                            Ok(ClientOwnerV1::try_discovered_native(
+                                &config, &identity, addr, has_backup,
+                                (has_backup && config.server_address.is_none()).then_some(&mut discovered_flight),
+                            )
                                 .await?.map(|client| (client, addr)))
                         };
                         let dial = async {
@@ -1710,6 +1717,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 }
                                 result = &mut auth => result?,
                             };
+                            carrier_ready.store(true, std::sync::atomic::Ordering::Release);
                             eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                             Ok((client, path, expires))
                         };
@@ -1881,13 +1889,14 @@ impl ClientOwnerV1<'static> {
         identity: &novovm_network::product_overlay::TransportIdentity,
         route: SocketAddr,
         has_backup: bool,
+        recovery: Option<&mut RecoveryFlight>,
     ) -> Result<Option<Self>> {
         match Self::probe_native_transport(
             config,
             identity.clone(),
             route,
             native_probe_budget(has_backup),
-            None,
+            recovery,
             direct_hint_path(config, identity.public_key())
                 .and_then(|path| preferred_direct_hint(&path))
                 .is_none_or(|last| last.ip() == route.ip()),
@@ -1946,6 +1955,14 @@ impl ClientOwnerV1<'static> {
                     use novovm_network::novorudp::diagnostics::NativeRejectReasonV1;
                     if report.rejected > 0 {
                         // Only bounded counters, never packet contents or a peer address.
+                        let h = &report.rejection_reasons.handshake;
+                        if report.rejection_reasons.counts[NativeRejectReasonV1::Handshake as usize] > 0 {
+                            eprintln!("ASAS udp-reject cookie={} conflict={} limit={} challenge={} unmatched={} identity={} pending={} reused={} missing={} other={}",
+                                h.expired_cookie + h.wrong_cookie, h.flight_conflict,
+                                h.flight_limit + h.assembly_limit, h.challenge_mismatch + h.challenge_source_or_expiry,
+                                h.response_unmatched, h.identity_mismatch, h.pending, h.reused,
+                                h.missing_attempt, h.direct_other + h.assembled_other + h.continuation_other);
+                        }
                         let counts = &report.rejection_reasons.counts;
                         eprintln!(
                             "ASAS rejected {} {} {} {}",
@@ -4855,6 +4872,7 @@ mod tests {
                         &b,
                         address,
                         config.carrier_fallback,
+                        None,
                     )
                     .await?
                     .context("native route was not selected")?
