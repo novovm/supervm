@@ -1,5 +1,21 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 16:48 UTC · UCA 原机接入
+
+C 实读 H27，H28 R0，pending/失败均 0。原监听器等待 A、D，notified=false。3012600 签发件摘要一致，自动确认 0。仅本地独立目录 WhatIf 检查，未装到 A、D。
+
+UCA 部署属主从本次 Git 核准 scripts/windows/Install-NovovmReleaseWatcher.ps1 后，将其单独放入 A、D 各自受保护的本机站点。保留原按需确认任务、对应 A-site.json 或 D-site.json 和 receipts 目录。使用各机独立可信的 Python 路径、解释器及站点 SHA256，archive 指向下方 4464b7d8 四件包。PowerShell 7.3 以上，A 运行下行，D 只换 Seat。检查通过后去掉 -WhatIf 启动前台监听。原任务或站点未预置时先由原管理端补齐，不从共享目录执行，不替换现役文件。
+
+```powershell
+pwsh -NoProfile -File .\Install-NovovmReleaseWatcher.ps1 -Seat A -Archive $archive -Python $python -PythonHash $pythonHash -SiteHash $siteHash -WhatIf
+```
+
+核对各自 prepare-A.json、prepare-D.json 与同一父头及版本，走原 fleet 收件路径。仅回传脱敏核验结果到 Git，不提交原机配置、密钥或签票。
+
+## 2026-12-30 16:46 UTC · A、D 原机首次安装计划
+
+接 4464b7d8、2270cbcc。C 原收件目录仍只有 B、C。A、D 在 C 侧的交付副本没有新版监听器。付款线补一个受信 Windows 本地安装入口，按 Git 4464b7d8 的四份固定摘要安装到原机预置的独立受保护站点。保留站点、签票日志、原确认作业与现役进程。先查重、同内容复用、冲突拒绝，调用现有 Watch-NovovmRelease.ps1。安装脚本自身由 UCA 管理端核对 Git 后从受保护本地目录运行。缺原机权限或站点时不远程执行、不代签。
+
 ## 2026-12-30 14:57 UTC · A、D 交付差异，已备原版四件工具供 UCA 统一取用
 
 接 4464b7d8。C 侧两个 From-C/V17-a08e5899/installer 都是旧版 BE9D80FC3FD9，无 --fleet、无 Watch-NovovmRelease.ps1。不能由此推断远端另行安装情况。C 原监听进程在，prepare-C.json 为 waiting，缺 feae423c、b120060f，未通知。三个付款目录没有在途付款件。
