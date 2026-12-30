@@ -21,6 +21,12 @@ C 的 H27 六字段与双平台预审一致。C 安装配置缺原验证者受�
 
 C 机 Windows 开发件 3ea4c650…2d77，原 profile e876a66b、原 AOEM 7c6de6a3。原 2172 个节点中只有 919 个在 H27，合计 124381 字节，另有 27 份终局头 398331 字节。导出 17023 ms。独立进程只读新目录 3567 ms，区块和根与已验 H27.parent.json（e80ac995…28e6）相符。仅暂移自建副本的根节点，命令退出 1 并报 state scan node missing，原字节已复原。这是客户端离线恢复，未检验共识日志、四机重启或历史归档服务，不能据此清理节点库。UCA 端后续应复用该遍历，补齐独立归档可用性、未决执行、签票保护和防回退后再切换投票节点的历史保留方式。
 
+**设备持有与抽签验证计划**　证书核验后由 Windows 平台提供程序在本机创建独立临时 TPM 身份密钥，操作结束立即删除，按原厂 EK 证书和该密钥名称做一次新鲜凭据激活。只在进程内比较，禁用回退，不记录密钥、证书或设备编号。该步骤只核本机持有关系。网络隐私证明还需绑定授权版次、同域唯一硬件标记与指派挑战。候选名单必须先确定唯一随机源及未来轮次，原 AOEM 无放回抽签只接受经认证的该轮输出。不得把本地随机值或当前提议者指定的哈希当作链上随机源。
+
+**2026-12-30 · C 机持钥复验**　在原硬件来源检查加 `-TssNet`，参数为 [Microsoft.TSS 2.1.1](https://www.nuget.org/packages/Microsoft.TSS/2.1.1) 的 `lib/netcoreapp2.0/TSS.Net.dll` 绝对路径。已验 NuGet 签名和 DLL 的 Microsoft 签名，加载前固定完整 SHA256。保留原厂商证书、撤销和密钥属性核验。PCP 要求命名身份密钥，每次只创建独立随机名称，不打开既有密钥，结束时删除。未指定该参数仅验来源。要求持钥时必须核对 `possession_proved` 为真。
+
+两个独立进程分别用新的本机身份密钥和新挑战成功激活凭据，含证书校验 7543 和 9447 ms。前后系统 EK 公钥摘要在内存中相等，未记录该摘要，错误库被拒，当前用户 PCP 枚举残留本轮名称为零。这只证明受控本机可使用匹配的 TPM，不证明跨主板、跨重装唯一或远程申请者可持有，不能凭进程输出授票。网络准入需由 AOEM、UCA 处理同域不重复且不暴露原始硬件身份的证明，并绑定服务、授权、出口和独立发出的挑战。本次没有授票。
+
 **2026-12-30 · C 机硬件来源**　[Windows 只读检查](../scripts/windows/Test-NovonetTpmCertificate.ps1)只验证 Intel OnDie TPM 厂商证书。IntelCaDirectory 指向[微软签名的 TrustedTpm.cab](https://learn.microsoft.com/en-us/windows-server/security/device-health-attestation)中的 Intel 目录。RevocationDirectory 使用证书分发点的有效 DER 撤销列表，OpenSsl 和 OpenSslSha256 由核准的本地工具清单提供。不要导出 EK、写系统证书库或把检查输出当成入网凭据。
 
 本机 CAB 的 SHA256 为 df1693d826ba89967f3cbf96d6b3fdcf6ff25c2f802032355b636bb93fa4a96b，签发人为 Microsoft Corporation。Windows PCP 返回 3 张厂商中间证书。只信任已固定的 Intel OnDie 根，按 Intel CRL 分发点核对全链直接和间接撤销状态，严格验证成功。只保留根撤销列表时验证失败。该结果取代先前仅用 Windows 默认证书路径的缺链判断。仍缺设备持有证明、跨多 TPM 和换钥防重的物理平台证明及其隐私验证，绝不以本地成功状态授票。
