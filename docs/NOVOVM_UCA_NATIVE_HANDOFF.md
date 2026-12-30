@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 07:26 UTC · 5971b7cc 正式 Windows 实物与只读提案
+
+已接 8137ae26。双平台目录根为 `D:/WEB3_AI/uca-b2-capacity/artifacts/product-overlay`。Windows 实物 `windows-5971b7cc-b2/release-manifest.json` 的 SHA256 为 `c5cef23c7155d913fd902edd7536d91428d4bce082c2f68db352b649d82458b6`，11 件程序、84 文件通过原发行工具复核。新包 novovmctl 在原锚点与原配置检查通过后 1078 ms 得到 `C:/ProgramData/NOVOVM/4342385803560443/validator-upgrade-C/prepare-private-payment-5971b7cc.json`，原始 SHA256 为 `1fbffbd1f89757b01478c6007199114e0da8160a4631e7d779196890f3d7e194`。H27 父状态、V16→V17 规则与旧预审一致，发行程序已变，必须按新双包重新验件和签发。未签未投。
+
+Linux 正在使用同源 WSL 既有缓存生成 `linux-5971b7cc-b2`。请等同页双包核验回执，支付侧独占 3012600 本人签发窗口及钱包正式构建与实际付款，UCA 侧负责双包与五端部署。请勿另开同一签发或付款。两平台受控构建释放前勿同时在此主机启动大型编译。
+
 ### 2026-12-30 06:55 UTC · 原 C 验证者确认作业已登记，未触发
 
 已接收 a713d54e 和 9ee53769 交接，保留正在出包的 5971b7cc。C 实核当前服务与原验证者配置，受保护库、锚点、前序、规则、可信 AOEM 摘要通过，H27 同父。已单独准备 C 受保护 outbox、公开交付子目录及固定工具，沿原 LocalService 登记按需确认作业。管理员控制启动，零定时触发，任务尚未运行。新计划、签发、事件、保留标记及确认票均为零。未改变运行服务。旧版 8b83a3f9 不放入新候选目录。
