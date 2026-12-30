@@ -161,8 +161,7 @@ function Restore-BrokerLock([string]$Path) {
     return $true
 }
 
-# A listening route can outlive the Node broker. Only a confirmed dead
-# broker (or a disappeared, previously observed lock) warrants recycling it.
+# A listening route can outlive the Node broker.
 function Test-BrokerGone([string]$Path, [bool]$Seen) {
     try {
         if (!(Test-Path -LiteralPath $Path)) { return $Seen }
@@ -177,6 +176,29 @@ function Test-BrokerGone([string]$Path, [bool]$Seen) {
             return $false
         } catch [ArgumentException] { return $true }
     } catch { return $false }
+}
+
+# The network owner deliberately keeps unrelated mailbox work running if
+# the ASAS driver stops. Its process and even the broker lock can stay live.
+# Trust only an explicit terminal ASAS report written during this launch.
+function Get-AsasFailure([string]$Path, [datetime]$StartedUtc) {
+    if (!$Path) { return }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.Length -gt 4096 -or $item.LastWriteTimeUtc -le $StartedUtc) { return }
+        $report = [IO.File]::ReadAllText($item.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($report -is [pscustomobject] -and ($report.version -is [int] -or $report.version -is [long]) -and
+            $report.version -eq 1 -and $report.remoteRouteReady -is [bool] -and
+            !$report.remoteRouteReady -and $report.phase -is [string] -and
+            $report.phase -cin 'failed_closed','route_unavailable') { return $report.phase }
+    } catch { return }
+}
+
+function Get-RouteRecoveryReason([string]$ReportPath, [datetime]$StartedUtc, [string]$LockPath, [bool]$Seen) {
+    if (Test-BrokerGone $LockPath $Seen) { return 'broker gone' }
+    $phase = Get-AsasFailure $ReportPath $StartedUtc
+    if ($phase -and (Test-RouteIdle)) { return $phase }
 }
 
 $brokerLock = Join-Path $Root 'tasks/owner.lock'
@@ -244,11 +266,16 @@ try {
             [IO.File]::WriteAllText($policy,$spec)
             & $exe --set-self-owned-native $config $policy | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Native listener policy rejected' }
+            $ownerRoot = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).root
+            $reportPath = if ($ownerRoot -and [IO.Path]::IsPathRooted($ownerRoot)) {
+                Join-Path $ownerRoot 'asas-status.json'
+            }
             $bound = $next
             $boundV4 = $nextV4
             $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
                 -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
                 -RedirectStandardError (Join-Path $logs 'route.stderr.log')
+            $startedUtc = try { $child.StartTime.ToUniversalTime() } catch { [datetime]::MaxValue }
             Register-ObjectEvent $child Exited -SourceIdentifier asas.exit
             $child.EnableRaisingEvents = $true
             "$( [DateTime]::UtcNow.ToString('o') ) pid=$($child.Id) bound=$bound" |
@@ -267,6 +294,20 @@ try {
                 $restartDelay = [Math]::Min(60, 2 * $restartDelay)
                 break
             }
+            if ($child) {
+                $reason = Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker
+                if ($reason) {
+                    Start-Sleep -Milliseconds 250
+                    if (!$child.HasExited -and
+                        (Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker) -ceq $reason) {
+                        "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) $reason" |
+                            Add-Content (Join-Path $logs 'native-address.log')
+                        if (!$child.HasExited) { $child.Kill() }
+                        $child.WaitForExit()
+                        continue
+                    }
+                } elseif (Test-Path -LiteralPath $brokerLock) { $seenBroker = $true }
+            }
             if ($retry) {
                 $remaining = [int][Math]::Ceiling($retrySeconds - $elapsed.Elapsed.TotalSeconds)
                 $eventItem = if ($remaining -gt 0) { Wait-Event -Timeout $remaining }
@@ -276,20 +317,7 @@ try {
                 }
             } else {
                 $eventItem = Wait-Event -Timeout 2
-                if (!$eventItem) {
-                    if ($child -and !$child.HasExited) {
-                        if (Test-BrokerGone $brokerLock $seenBroker) {
-                            Start-Sleep -Milliseconds 250
-                            if ((Test-BrokerGone $brokerLock $seenBroker) -and !$child.HasExited) {
-                                "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) broker gone" |
-                                    Add-Content (Join-Path $logs 'native-address.log')
-                                $child.Kill()
-                                $child.WaitForExit()
-                            }
-                        } elseif (Test-Path -LiteralPath $brokerLock) { $seenBroker = $true }
-                    }
-                    continue
-                }
+                if (!$eventItem) { continue }
             }
             Remove-Event -EventIdentifier $eventItem.EventIdentifier
             if ($eventItem.SourceIdentifier -eq 'asas.exit') { continue }

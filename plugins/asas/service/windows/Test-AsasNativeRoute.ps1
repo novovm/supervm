@@ -221,6 +221,39 @@ exit 0
     $spec = Get-Content -LiteralPath (Join-Path $root 'native-listener.json') -Raw | ConvertFrom-Json
     if ($switch.waits -ne 3 -or $spec.listen -ne '[2600::3]:12345') { throw 'Failed switch after missed event or transient address loss' }
     'Active task survived address change and timed retry recovered after completion'
+
+    # The listener can survive a failed application driver without creating a
+    # broker lock. Exercise the real supervisor against a disposable process.
+    $switch = @{child=$null; waits=0; flap=0}
+    $ipv4Only = $false
+    $ownerDir = [IO.Directory]::CreateDirectory((Join-Path $root 'owner')).FullName
+    $appReport = Join-Path $ownerDir 'asas-status.json'
+    [IO.File]::WriteAllText((Join-Path $root 'novonet/node.json'),(@{root=$ownerDir} | ConvertTo-Json))
+    [IO.File]::WriteAllText($taskFile,'{"status":"running"}')
+    function Wait-Event {
+        param([int]$Timeout)
+        $switch.waits++
+        if ($switch.child.HasExited) { throw 'Driver recovery interrupted active work' }
+        if ($switch.waits -eq 1) {
+            $switch.observed = [Diagnostics.Process]::GetProcessById($switch.child.Id)
+            [IO.File]::WriteAllText($appReport,'{"version":1,"phase":"failed_closed","remoteRouteReady":false}')
+        } elseif ($switch.waits -eq 2) {
+            [IO.File]::WriteAllText($taskFile,'{"status":"completed"}')
+        } else { throw 'Failed ASAS driver left listening indefinitely' }
+    }
+    try {
+        & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345
+        throw 'No recovery after driver failure'
+    } catch {
+        if ($_.Exception.Message -ne 'Replacement requested') { throw }
+    }
+    $log = Get-Content -LiteralPath (Join-Path $root 'diagnostics/native-address.log') -Raw
+    try {
+        if ($switch.waits -ne 2) { throw 'Restart happened before completing work' }
+        if (!$switch.observed.HasExited) { throw 'Failed driver process still running' }
+        if (!$log.Contains("pid=$($switch.observed.Id) failed_closed")) { throw 'No matching failure record' }
+    } finally { if ($switch.observed) { $switch.observed.Dispose() } }
+    'Fresh driver failure recovered only after task completion'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
