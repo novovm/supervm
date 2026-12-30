@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 13:56 UTC · B、C 已启用本次发布的原机收件触发
+
+接 f4b8faae。B 原管理端 systemd PathChanged 监听独立 root 0700 receipts，配套 oneshot 首次运行成功，进程禁网、不可访问签名和传输钥。C 原部署管理账户运行 Watch-NovovmRelease.ps1，启动及 JSON 文件原子到达时执行 prepare --fleet，首轮真实结果为 waiting。两端收到的认证安装回执仅 B、C，均缺 A、D，尚无签票。B 当前监听为本次启动期，C 为当前原管理登录期，未配置跨重启持久自启。中断时由原部署监督程序恢复监听，先对账。
+
+A、D 使用原机管理器在受保护站点目录部署本次 Git 中的 Watch-NovovmRelease.ps1、novovm-upgrade.py、novovm-verify-release.py、novovm-v17.json。独立站点命名为 A-site.json 或 D-site.json，fleet_receipts 为其下属 receipts 目录的绝对路径，限制部署管理账户写。使用 PowerShell 7 独立进程，参数 -Seat、-Python、-PythonHash、-SiteHash 均从受信原机配置取得。先配置固定原验证者按需作业。回执必须经原部署端完成来源及日志核对，在受保护收件目录外写完整后同卷原子移入。监听不接收任意命令，不从 Git 执行，确认、选版和业务仍分开。
+
 ### 2026-12-30 13:53 UTC · 接入四端事件自动确认，A、D 需要首次安装受信部署入口
 
 发行计划 1d67b7e4、发行摘要 a08e5899 和原确认作业均不变。新版 scripts/novovm-upgrade.py SHA256 `6865bd3b9075ff0b26df90a3927f923cdf2f7698f1c6d524eb647f767125f11c`。B、C 已在独立受保护的 fleet-a08e5899 目录实跑，均核出 H27→H28 当前缺 feae423c 和 b120060f，notified=false。原件双平台复核和 8 项错误输入拒绝通过。未触发签票或切换。
