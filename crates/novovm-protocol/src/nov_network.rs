@@ -135,6 +135,35 @@ pub fn matches_genesis(
         && transport == TRANSPORT_BINDINGS
 }
 
+/// Same eligibility filter for actual observed UDP endpoints and address grouping.
+pub fn is_public_observed_endpoint_v2(address: std::net::SocketAddr) -> bool {
+    if address.port() == 0 {
+        return false;
+    }
+    match address {
+        std::net::SocketAddr::V4(address) => {
+            let [a, b, c, _] = address.ip().octets();
+            !(address.ip().is_private()
+                || address.ip().is_link_local()
+                || matches!(a, 0 | 127 | 224..=255)
+                || a == 100 && (64..=127).contains(&b)
+                || a == 192 && matches!((b, c), (0, 0 | 2) | (88, 99))
+                || a == 198 && (matches!(b, 18 | 19) || (b, c) == (51, 100))
+                || a == 203 && (b, c) == (0, 113))
+        }
+        std::net::SocketAddr::V6(address) => {
+            let [a, b, ..] = address.ip().segments();
+            address.scope_id() == 0
+                && address.flowinfo() == 0
+                && (0x2000..=0x3fff).contains(&a)
+                && (a, b) != (0x2001, 0x0db8)
+                && !(a == 0x3fff && b < 0x1000)
+                && !(a == 0x2001 && b < 0x0200)
+                && a != 0x2002
+        }
+    }
+}
+
 #[test]
 fn same_chain_number_cannot_select_another_history_or_authority() {
     let check = |id, [g, p, v, t]: [[u8; 32]; 4]| matches_genesis(id, g, p, v, t);

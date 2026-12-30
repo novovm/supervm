@@ -23,6 +23,7 @@ pub mod uca_enrollment;
 pub mod uca_receiving;
 pub mod uca_registration;
 pub mod uca_spend;
+pub mod validator_draw;
 #[cfg(windows)]
 pub mod windows_custody;
 

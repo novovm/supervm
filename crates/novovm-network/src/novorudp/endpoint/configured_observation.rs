@@ -174,6 +174,18 @@ impl ConfiguredUdpObservationsV1 {
         ))))
     }
 
+    /// Select an exit for revalidation only. A local observation is never an
+    /// authenticated global lease. During a move, do not pick the first address.
+    pub fn unique_public_exit(&self, wall_ms: u64) -> Option<std::net::IpAddr> {
+        let mut addresses = self
+            .current(wall_ms)
+            .into_iter()
+            .filter(|o| o.independent_observers >= 2 && is_public_observed_endpoint_v2(o.address))
+            .map(|o| o.address.ip());
+        let ip = addresses.next()?;
+        addresses.all(|other| other == ip).then_some(ip)
+    }
+
     pub fn current(&self, wall_ms: u64) -> Vec<ObservedUdpAddressV1> {
         let generation = self.generation.load(Ordering::Acquire);
         let snapshot = self.selected.lock().ok().and_then(|s| s.clone());
@@ -643,6 +655,31 @@ mod tests {
         net::UdpSocket,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn unique_public_exit_follows_leases_not_ports_or_first_record() {
+        let samples = ConfiguredUdpObservationsV1::default();
+        let observe = |address: &str, independent_observers, expires_at_ms| {
+            samples.samples.lock().unwrap().push(Published {
+                observation: ObservedUdpAddressV1 {
+                    address: address.parse().unwrap(),
+                    independent_observers,
+                    expires_at_ms,
+                },
+                lease: None,
+            });
+        };
+        observe("192.168.1.1:11", 2, 100);
+        observe("9.9.9.9:12", 1, 100);
+        assert_eq!(samples.unique_public_exit(10), None);
+        observe("8.8.8.8:13", 2, 20);
+        observe("8.8.8.8:14", 2, 20);
+        assert_eq!(samples.unique_public_exit(11), "8.8.8.8".parse().ok());
+        observe("1.1.1.1:15", 2, 40);
+        assert_eq!(samples.unique_public_exit(12), None);
+        assert_eq!(samples.unique_public_exit(20), "1.1.1.1".parse().ok());
+        assert_eq!(samples.unique_public_exit(40), None);
+    }
 
     #[test]
     fn authenticated_observation_preserves_original_business_stream_permissions() -> Result<()> {
