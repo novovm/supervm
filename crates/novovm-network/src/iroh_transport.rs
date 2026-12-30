@@ -528,6 +528,7 @@ pub struct IrohConfigV1 {
     nameserver: IpAddr,
     secondary_nameserver: Option<IpAddr>,
     https_nameservers: Vec<HttpsNameserverV1>,
+    relay_https_dns_only: bool,
     bind_address: Option<SocketAddr>,
     relay_only: bool,
     service_identity: Option<iroh::SecretKey>,
@@ -583,6 +584,7 @@ impl IrohConfigV1 {
             nameserver,
             secondary_nameserver: None,
             https_nameservers: Vec::new(),
+            relay_https_dns_only: false,
             bind_address: None,
             relay_only: false,
             service_identity: None,
@@ -712,6 +714,13 @@ impl IrohConfigV1 {
         self.relays[0].host_str().context("missing relay host")
     }
 
+    /// A fresh relay retry can avoid reusing an unauthenticated UDP DNS answer.
+    /// Never add a resolver or change the approved relay or TLS verification.
+    pub fn retry_with_approved_https_dns(mut self) -> Self {
+        self.relay_https_dns_only = self.relay_only && !self.https_nameservers.is_empty();
+        self
+    }
+
     pub fn with_relay_only(mut self) -> Result<Self> {
         ensure!(
             !self.relays.is_empty(),
@@ -830,6 +839,7 @@ pub struct IrohEndpointOwnerV1 {
     nameserver: IpAddr,
     secondary_nameserver: Option<IpAddr>,
     https_nameservers: Vec<HttpsNameserverV1>,
+    relay_https_dns_only: bool,
     bind_address: Option<SocketAddr>,
     relay_only: bool,
     service_identity: Option<EndpointId>,
@@ -907,6 +917,7 @@ impl IrohEndpointOwnerV1 {
             nameserver: config.nameserver,
             secondary_nameserver: config.secondary_nameserver,
             https_nameservers: config.https_nameservers,
+            relay_https_dns_only: config.relay_https_dns_only,
             bind_address: config.bind_address,
             relay_only: config.relay_only,
             connections: AdaptiveAdmissionV1::new(
@@ -951,6 +962,7 @@ impl IrohEndpointOwnerV1 {
         self.nameserver == config.nameserver
             && self.secondary_nameserver == config.secondary_nameserver
             && self.https_nameservers == config.https_nameservers
+            && self.relay_https_dns_only == config.relay_https_dns_only
             && self.bind_address == config.bind_address
             && self.relay_only == config.relay_only
             && self.multiplex_stream_budget == config.multiplex_stream_budget
@@ -1398,11 +1410,21 @@ async fn bind_carrier_endpoint(
         .clone()
         .try_acquire_owned()
         .context("carrier endpoint limit")?;
-    let resolver = pinned_dns_resolver(
-        NameserverConfig::udp(config.nameserver),
-        config.secondary_nameserver.map(NameserverConfig::udp),
-        &config.https_nameservers,
-    );
+    let resolver = if config.relay_https_dns_only {
+        ensure!(config.relay_only && !config.https_nameservers.is_empty(), "missing approved HTTPS DNS");
+        DnsResolver::builder()
+            .add_nameserver_configs(config.https_nameservers.iter().map(|entry| {
+                NameserverConfig::https(entry.address).with_tls_server_name(entry.server_name.clone())
+            }))
+            .disable_fallback()
+            .build()
+    } else {
+        pinned_dns_resolver(
+            NameserverConfig::udp(config.nameserver),
+            config.secondary_nameserver.map(NameserverConfig::udp),
+            &config.https_nameservers,
+        )
+    };
     let mut report = NetReportConfig::default();
     report.captive_portal_check = false;
     // For an application-bound physical relay, loss of the peer does
@@ -3045,6 +3067,23 @@ mod tests {
             "transport error: protocol violation"
         ))
         .is_none());
+    }
+
+    #[test]
+    fn relay_dns_retry_requires_approved_https_and_relay_only() {
+        let relay = local_relay_only_config();
+        assert!(!local_relay_only_config().retry_with_approved_https_dns().relay_https_dns_only);
+        let https = [HttpsNameserverV1 {
+            address: "127.0.0.1".parse().unwrap(),
+            server_name: "dns.example".into(),
+        }];
+        assert!(!local_config().with_https_nameservers(&https).unwrap().retry_with_approved_https_dns().relay_https_dns_only);
+        let configured = relay.with_https_nameservers(&https).unwrap();
+        let relays = configured.relays.clone();
+        let retry = configured.retry_with_approved_https_dns();
+        assert!(retry.relay_https_dns_only);
+        assert_eq!(retry.relays, relays);
+        assert_eq!(retry.https_nameservers, https);
     }
 
     fn local_config() -> IrohConfigV1 {

@@ -1510,6 +1510,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let prior = prior.filter(|_| !matches!(&ready, Some(Ok(_))));
                     let resolved = resolved.filter(|r| wall_ms().is_ok_and(|now|locator_covers_probe(now,r.expires_at_ms,config.carrier_fallback)));
                     let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none() && resolved.is_none());
+                    let pairing_tls_failed = std::sync::atomic::AtomicBool::new(false);
                     let mut invited = false;
                     let mut selected = None;
                     let mut pending_offer = None;
@@ -1530,7 +1531,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 let result = scope.observe_relay_failures(discovery.resolve_paired_routes_v1(
                                     scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
                                     allow_direct_directory,
-                                ), |stage| eprintln!("route-ms pairing-home-{stage}={}", started.elapsed().as_millis())).await?;
+                                ), |stage| {
+                                    pairing_tls_failed.store(stage == "tls" || stage.starts_with("tls-"), std::sync::atomic::Ordering::Relaxed);
+                                    eprintln!("route-ms pairing-home-{stage}={}", started.elapsed().as_millis());
+                                }).await?;
                                 eprintln!("route-ms paired-selection={}", started.elapsed().as_millis());
                                 return Ok(result);
                             }
@@ -1629,7 +1633,12 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         if fresh_relay {
                             eprintln!("route-ms paired-rebind={}", started.elapsed().as_millis());
                         }
-                        Some(discovery.carrier_config()?.with_relay_only()?)
+                        let retry = discovery.carrier_config()?.with_relay_only()?;
+                        Some(if fresh_relay && pairing_tls_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            retry.retry_with_approved_https_dns()
+                        } else {
+                            retry
+                        })
                     };
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
