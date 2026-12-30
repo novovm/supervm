@@ -1964,7 +1964,21 @@ async fn select(
     use novovm_network::discovery_control::{
         select_native_locator_domain_v1, NativeLocatorSelectionMismatch,
     };
-    select_native_locator_domain_v1(stream, channel, pins, instance)
+    // Only a Finished-verified channel reaches this point. Use a prefix of
+    // the per-handshake random session ID, never an identity or locator.
+    // Log entry too: the surrounding deadline can drop this future.
+    let trace = (std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").as_deref() == Some("1".as_ref()))
+        .then(|| {
+            let tag = u128::from_be_bytes(channel.session_id()) >> 64;
+            let role = if instance.is_some() {
+                "server"
+            } else {
+                "client"
+            };
+            eprintln!("directory role={role} session={tag:016x} stage=finished_verified");
+            (Instant::now(), role, tag)
+        });
+    let result = select_native_locator_domain_v1(stream, channel, pins, instance)
         .await
         .map_err(|error| {
             if error.is::<NativeLocatorSelectionMismatch>() {
@@ -1972,7 +1986,13 @@ async fn select(
             } else {
                 error
             }
-        })
+        });
+    if let Some((started, role, tag)) = trace {
+        let elapsed = started.elapsed().as_millis();
+        let ok = result.is_ok();
+        eprintln!("directory role={role} session={tag:016x} stage=domain_selection ok={ok} selection_ms={elapsed}");
+    }
+    result
 }
 
 #[cfg(test)]
