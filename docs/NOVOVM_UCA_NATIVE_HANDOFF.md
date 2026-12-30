@@ -17,6 +17,10 @@
 
 C 机 Windows 开发件 3ea4c650…2d77，原 profile e876a66b、原 AOEM 7c6de6a3。原 2172 个节点中只有 919 个在 H27，合计 124381 字节，另有 27 份终局头 398331 字节。导出 17023 ms。独立进程只读新目录 3567 ms，区块和根与已验 H27.parent.json（e80ac995…28e6）相符。仅暂移自建副本的根节点，命令退出 1 并报 state scan node missing，原字节已复原。这是客户端离线恢复，未检验共识日志、四机重启或历史归档服务，不能据此清理节点库。UCA 端后续应复用该遍历，补齐独立归档可用性、未决执行、签票保护和防回退后再切换投票节点的历史保留方式。
 
+**2026-12-30 · C 机硬件来源**　[Windows 只读检查](../scripts/windows/Test-NovonetTpmCertificate.ps1)只验证 Intel OnDie TPM 厂商证书。IntelCaDirectory 指向[微软签名的 TrustedTpm.cab](https://learn.microsoft.com/en-us/windows-server/security/device-health-attestation)中的 Intel 目录。RevocationDirectory 使用证书分发点的有效 DER 撤销列表，OpenSsl 和 OpenSslSha256 由核准的本地工具清单提供。不要导出 EK、写系统证书库或把检查输出当成入网凭据。
+
+本机 CAB 的 SHA256 为 df1693d826ba89967f3cbf96d6b3fdcf6ff25c2f802032355b636bb93fa4a96b，签发人为 Microsoft Corporation。Windows PCP 返回 3 张厂商中间证书。只信任已固定的 Intel OnDie 根，按 Intel CRL 分发点核对全链直接和间接撤销状态，严格验证成功。只保留根撤销列表时验证失败。该结果取代先前仅用 Windows 默认证书路径的缺链判断。仍缺设备持有证明、跨多 TPM 和换钥防重的物理平台证明及其隐私验证，绝不以本地成功状态授票。
+
 **L1 归档与当前状态**　见[归档与贡献计划](../crates/novovm-protocol/src/native_economics/contribution/CONTENT-REWARDS.md)。支付线负责原贡献复核、服务凭据和独立状态读取，UCA 线负责认证资格来源、投票节点冷恢复与部署。保留现役库和签票日志。V17 待 H27 对应的生效证书及五端回执，不把开发版资格规则装入现有签发包。
 
 **2026-12-30 · 资格与抽样交接（SUPERVM 63ca729c，AOEM 2fab4513）**
