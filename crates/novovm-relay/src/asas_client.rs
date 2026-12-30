@@ -1465,9 +1465,12 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             }
             result = &mut bind => Some(result),
         };
-        // A failed bind must not discard a challenged UDP session. With a
-        // signed locator there is no directory read to overlap with the probe.
-        if ready.is_none() && (prior.is_some() || bound.as_ref().is_some_and(Result::is_err)) {
+        // A verified 443 route can prepare its transport while the original
+        // cached UDP flight runs. Keep explicit and UDP-only routes ordered.
+        let overlap = race_stale && cached.is_some() && paired.is_some()
+            && config.server_address.is_none() && config.carrier_fallback
+            && prior.as_ref().is_some_and(|(record, _)| carrier_fallback_route(config, record).is_ok());
+        if ready.is_none() && ((prior.is_some() && !overlap) || bound.as_ref().is_some_and(Result::is_err)) {
             ready = Some(probe.as_mut().await);
         }
         let paired_ready = paired.is_some()
@@ -1510,7 +1513,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let mut invited = false;
                     let mut selected = None;
                     let mut pending_offer = None;
+                    let mut cached_probe = None;
                     let record = if let Some((record, bytes)) = prior {
+                        if ready.is_none() {
+                            cached_probe = Some(probe);
+                        }
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
@@ -1631,6 +1638,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let mut discovered_flight = RecoveryFlight::default();
                         let carrier_ready = discovered_flight.paired_ready_signal();
                         let probe = async {
+                            if let Some(flight) = cached_probe {
+                                match flight.await {
+                                    Ok(path) => return Ok(Some(path)),
+                                    Err(error) if error.is::<NativePathUnavailable>() => {}
+                                    Err(error) => return Err(error.context(ClientFailureStage::Transport)),
+                                }
+                            }
                             let Some(addr) = direct else { return Ok(None) };
                             eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                             Ok(ClientOwnerV1::try_discovered_native(
@@ -1720,6 +1734,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 result = &mut auth => result?,
                             };
                             carrier_ready.store(true, std::sync::atomic::Ordering::Release);
+                            paired_ready_signal.store(true, std::sync::atomic::Ordering::Release);
                             eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                             Ok((client, path, expires))
                         };
