@@ -44,6 +44,17 @@ protected signer. A change of any pinned byte requires a fresh review.
    `DirectorRelease` alongside the unchanged packages. Keep the key on the
    original device. Never put the signature inside a signed manifest.
 
+On Windows the release operator runs `scripts/windows/Request-NovovmDirectorRelease.ps1`
+under the original non-elevated user after checking the director's registration
+receipt and the SHA-256 of the unsigned review. Supply the installed launcher,
+signer, runtime and dependency pins from the trusted installation, separately
+from the candidate. Keep each release in its own private review directory.
+The host uses the original 3012600 AppContainer and opens the signer's
+interactive confirmation once. It accepts no approval flag. An existing
+`DirectorRelease.json` goes directly to verification. A cancellation issues
+nothing. Never distribute an unverified response or use a different release's
+approval. There is no change to validator authority or startup in this step.
+
 ## Verify before installation
 
 Verify with a trusted, already installed AOEM library and an independently
