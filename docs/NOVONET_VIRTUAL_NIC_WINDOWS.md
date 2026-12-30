@@ -27,21 +27,38 @@ control plane, login, DNS service, or peer discovery. No VPN account is needed.
   first contact during simultaneous UDP failure and TLS reset. The observed
   R30 pair and service resets are transport observations, not attribution.
 
-## Evidence and remaining work
+## Local Windows qualification on top of 456f93f0
 
-Windows x64 test binary SHA256 956C985E91887084B867891E65B3C05F0AB0E80AB0499582A3EA71D8110BFBEE.
-Built novovm-network with virtual-nic,tls-transport via cargo rustc --locked
---profile test --lib with final-crate debug info disabled after a PDB limit.
-virtual_nic 3 passed (including an authenticated loopback object transfer),
-1 Windows device test ignored. native_application::tests 11 passed including
-that same transfer. product_overlay:: 31 passed, 2 ignored. SDK dependency
-tree verified with --locked. No signed driver installed or exercised yet.
-For explicit local driver qualification only, set NOVONET_TEST_NIC_CLIENT
-to the first host of a verified unused private /30 and run just the ignored
-virtual_nic_windows_udp_roundtrip test. Check interface removal on exit.
+The relay crate virtual-nic feature opts the native Acode client and ASAS
+service into dedicated NVASAS01 carrier lane accounting. The same total byte
+budget covers application and virtual packets. Shared UDP listener permissions
+are unchanged. The login owner can request a pair only after verified login,
+on the service after numbered registration and grant checks. A local owner
+must separately provision NOVONET_ASAS_NIC_PEER_ID (authenticated device ID),
+NOVONET_ASAS_NIC_CLIENT and NOVONET_ASAS_NIC_SERVICE (IPv4 socket addresses).
+No public locator or IPC field supplies these settings. Keep disabled on
+unprovisioned installations. No remote driver deployment was performed.
+The feature provides a post-login packet channel, not a first-contact route.
+Do not route the control connection back through that channel.
 
-Still outstanding: privileged adapter lifecycle, actual Windows roundtrip,
-both product endpoints enabling and negotiating the lane, an independently
-reachable authenticated carrier, SDK/platform and consumer acceptance,
-customer login, IP-change recovery, timing and Claude Code. No deployment
-or Latest promotion. Preserve identity, authorization and chat state.
+A TLS failure followed by a different failed dial previously lost the DNS
+retry indication. Remember it within that attempt until a relay comes online.
+No certificate, endpoint pin or DNS approval changes. This does not attribute
+the customer's reset, and cannot recover a dead service or an unreachable relay.
+
+- Valid WireGuard LLC signature and pinned amd64 Wintun DLL; local Windows
+  adapter UDP roundtrip passed. Temporary adapter and /30 disappeared after exit.
+- Latest test executable SHA256 DAF1821E4B3E5957A624D02F1711AEAA26B27FA45795BB5DA27EEF084E8E6CB0.
+  Explicit virtual_nic_kernel_through_authenticated_link passed in 2.34 s
+  including interface creation and teardown. Real Windows kernel UDP and
+  1300-byte payload via the client subscription pump and authenticated loopback
+  NativeObjectLink. A test-only local grant and echo peer stand in for product
+  login and second host. This is not a WAN connection timing.
+- Filtered network suite 40 passed, 3 ignored (including opt-in tests).
+  Windows cargo check --locked --offline -p novovm-relay --features
+  virtual-nic,tls-transport --bin novovm-asas-client --bin novovm-rendezvous-service passed.
+- Pending: lifecycle and packaging for a least-privilege desktop, two-host
+  policy and route provisioning, activation with real ASAS authorization,
+  primary UDP and relay reachability, reconnection after address change, chat,
+  latency and SDK/platform acceptance. Maintenance host unavailable during checks.
+  No customer change or public release.

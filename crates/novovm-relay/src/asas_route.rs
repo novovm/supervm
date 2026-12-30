@@ -480,6 +480,10 @@ impl RouteDriverV1 {
                             self.devices.registered(work.peer.id()).as_deref() == Some(n),
                             "device not registered"
                         );
+                        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                        if operation == "login_complete" && authorized.is_some() {
+                            work.peer.authorize_local_nic(key);
+                        }
                         work.principal = principal.clone();
                     }
                     if let Some(mut response) = authorized {

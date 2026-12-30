@@ -511,6 +511,27 @@ impl IrohControlV1 {
     }
 }
 
+/// Per-attempt evidence for a fresh, separately approved relay retry.
+/// A subsequent TCP failure does not undo a TLS failure. Only a successful
+/// connection proves that the original relay has recovered.
+#[derive(Default)]
+pub struct RelayTlsHistory(std::sync::atomic::AtomicBool);
+
+impl RelayTlsHistory {
+    pub fn observe(&self, stage: &str) {
+        use std::sync::atomic::Ordering;
+        if stage == "online" {
+            self.0.store(false, Ordering::Relaxed);
+        } else if stage == "tls" || stage.starts_with("tls-") {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn needs_fresh_resolution(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// An installer-approved DoH resolver. The address avoids a DNS dependency
 /// before the TLS server name can be authenticated.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3067,6 +3088,18 @@ mod tests {
             "transport error: protocol violation"
         ))
         .is_none());
+    }
+
+    #[test]
+    fn relay_dns_retry_remembers_reset_until_online() {
+        let history = RelayTlsHistory::default();
+        history.observe("dial");
+        assert!(!history.needs_fresh_resolution());
+        history.observe("tls-reset");
+        history.observe("dial");
+        assert!(history.needs_fresh_resolution());
+        history.observe("online");
+        assert!(!history.needs_fresh_resolution());
     }
 
     #[test]

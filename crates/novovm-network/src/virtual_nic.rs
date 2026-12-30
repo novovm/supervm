@@ -8,13 +8,22 @@ use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, time::Duration};
 
-const STREAM: u64 = u64::from_be_bytes(*b"NVNIC001");
+pub(crate) const STREAM: u64 = u64::from_be_bytes(*b"NVNIC001");
 const MTU: usize = 1400;
 const HEADER: usize = 16 + 8;
-const LIMIT: usize = MTU + HEADER;
+pub(crate) const LIMIT: usize = MTU + HEADER;
 
 fn domain() -> [u8; 32] {
     Sha256::digest(b"NOVONET/ASAS/ipv4/v1").into()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn reservation(bytes: usize) -> Result<usize> {
+    let available = bytes.saturating_sub(crate::native_application::MAX_WIRE_BYTES);
+    ensure!(available >= LIMIT, "no virtual packet reservation");
+    // Share proportionally to the two maximum frame sizes, preserving the
+    // entire application frame and never allocating a second wire budget.
+    Ok((bytes / (crate::native_application::MAX_WIRE_BYTES + LIMIT)) * LIMIT)
 }
 
 /// Reserve from the caller's existing budget, before creating the object link.
@@ -52,6 +61,23 @@ pub struct Pair {
     service_port: u16,
 }
 impl Pair {
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub(crate) fn local_policy(id: &str) -> Option<Self> {
+        // Provisioned on the trusted host only, never via IPC or a peer's locator.
+        if std::env::var("NOVONET_ASAS_NIC_PEER_ID").ok()? != id {
+            return None;
+        }
+        let client: std::net::SocketAddrV4 = std::env::var("NOVONET_ASAS_NIC_CLIENT")
+            .ok()?
+            .parse()
+            .ok()?;
+        let service: std::net::SocketAddrV4 = std::env::var("NOVONET_ASAS_NIC_SERVICE")
+            .ok()?
+            .parse()
+            .ok()?;
+        Self::new(*client.ip(), *service.ip(), client.port(), service.port()).ok()
+    }
+
     /// Both IPs are supplied by the local owner. A remote cannot assign routes.
     pub fn new(
         client: Ipv4Addr,

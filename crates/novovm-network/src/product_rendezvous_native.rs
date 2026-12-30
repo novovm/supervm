@@ -217,7 +217,12 @@ fn reserve_link_transport(
     application: Option<&NativeApplicationRouteV1>,
 ) -> Result<ServiceTransportPermitV1> {
     let minimum = if application.is_some() {
-        LIMITS.wire_bytes + crate::native_application::MAX_WIRE_BYTES
+        let bytes = crate::native_application::MAX_WIRE_BYTES;
+        #[cfg(all(feature="virtual-nic",windows,target_arch="x86_64"))]
+        let bytes = if application.is_some_and(|a| a.stream == u64::from_be_bytes(*b"NVASAS01")) {
+            bytes + crate::virtual_nic::LIMIT
+        } else { bytes };
+        LIMITS.wire_bytes + bytes
     } else {
         0
     };
@@ -257,11 +262,15 @@ pub(crate) fn mailbox_link_with_application(
         let bytes = retained_bytes
             .saturating_sub(LIMITS.wire_bytes)
             .min(crate::native_application::MAX_WIRE_BYTES * crate::native_application::MAX_JOBS);
-        lanes.push(crate::native_application::lane(
-            application.stream,
-            application.domain,
-            bytes,
-        )?);
+        if reliable_carrier {
+            lanes.extend(crate::native_application::dedicated_lanes(
+                application.stream, application.domain, bytes,
+            )?);
+        } else {
+            lanes.push(crate::native_application::lane(
+                application.stream, application.domain, bytes,
+            )?);
+        }
         retained_bytes -= bytes;
     }
     if concurrency.is_some() {
@@ -1495,7 +1504,12 @@ fn carrier_streams(
         app != Some(STREAM) && (mailbox || app.is_some()),
         "invalid application-only scope"
     );
-    Ok(mailbox.then_some(STREAM).into_iter().chain(app).collect())
+    let streams = mailbox.then_some(STREAM).into_iter().chain(app);
+    #[cfg(all(feature="virtual-nic",windows,target_arch="x86_64"))]
+    let streams = streams.chain(
+        (app == Some(u64::from_be_bytes(*b"NVASAS01"))).then_some(crate::virtual_nic::STREAM),
+    );
+    Ok(streams.collect())
 }
 
 #[cfg(test)]

@@ -517,6 +517,100 @@ fn reverse_loss_notifies_once_per_authenticated_pulse() {
     assert!(lost_reverse_pulse(&mut last, due + PULSE_INTERVAL * 2));
 }
 
+#[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires approved local Wintun installation and unused /30"]
+fn virtual_nic_kernel_through_authenticated_link() -> Result<()> {
+    use crate::virtual_nic as nic;
+    use std::net::Ipv4Addr;
+    let client_ip: Ipv4Addr = std::env::var("NOVONET_TEST_NIC_CLIENT")?.parse()?;
+    let service_ip = Ipv4Addr::from(u32::from(client_ip).checked_add(1).context("bad address")?);
+    let pair = nic::Pair::new(client_ip, service_ip, 49190, 49191)?;
+    let asas = u64::from_be_bytes(*b"NVASAS01");
+    let (mut server, mut client) =
+        pair_with_lanes(|| dedicated_lanes(asas, DOMAIN, MAX_WIRE_BYTES * 2))?;
+    let mut app = NativeApplicationClientV1::attach(&mut client, 0, asas, DOMAIN)?;
+    let peer = app.authenticated_peer()?.clone();
+    let key = server.local_identity().to_vec();
+    let wrong = client.local_identity().to_vec();
+    let role = NativeApplicationRole::Client;
+    ensure!(nic::Adapter::open(&mut client, &peer, role, pair, &wrong).is_err());
+    // This test uses a loopback UDP carrier. Supply only the local grant;
+    // production gates the grant on a dedicated carrier and application login.
+    ensure!(peer.nic_grant.set((pair, key.clone())).is_ok());
+    ensure!(app.poll_subscribed(&mut client, Instant::now())?.is_none());
+    ensure!(app.binding.nic.is_some());
+    let cfg = nic::lane(nic::reservation(MAX_WIRE_BYTES * 2)?, DEADLINE)?;
+    let sid = server.claim_application_session(
+        0,
+        cfg.stream,
+        cfg.domain,
+        NativeApplicationRole::Service,
+    )?;
+    ensure!(sid == peer.session_id());
+    let start = Instant::now();
+    let socket = loop {
+        match UdpSocket::bind((client_ip, 49190)) {
+            Ok(s) => break s,
+            Err(_) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    socket.connect((service_ip, 49191))?;
+    socket.set_nonblocking(true)?;
+    let payload = [0x61u8; 1300];
+    socket.send(&payload)?;
+    let mut response = [0; 1400];
+    let mut echoed = false;
+    let start = Instant::now();
+    loop {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "driver/transport round trip timed out"
+        );
+        let now = Instant::now();
+        let _ = client.poll(1000, now, 64)?;
+        let _ = server.poll(1000, now, 64)?;
+        ensure!(app.poll_subscribed(&mut client, now)?.is_none());
+        if let Some(body) = server.poll_complete(cfg.stream, now, 64)? {
+            let bytes = body.chunks.concat();
+            ensure!(
+                !echoed
+                    && bytes.len() == 24 + 28 + payload.len()
+                    && bytes[..16] == sid
+                    && bytes[52..] == payload
+            );
+            let mut packet = bytes[24..].to_vec();
+            for i in 12..16 {
+                packet.swap(i, i + 4);
+            }
+            packet.swap(20, 22);
+            packet.swap(21, 23);
+            let reply = nic::frame(sid, 1, &packet)?;
+            ensure!(server.try_send(0, cfg.stream, &reply, now)?);
+            echoed = true;
+        }
+        match socket.recv(&mut response) {
+            Ok(n) => {
+                ensure!(echoed && response[..n] == payload);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ensure!(app
+        .binding
+        .nic
+        .as_mut()
+        .unwrap()
+        .progress(&mut client, Instant::now(), 64, &wrong)
+        .is_err());
+    Ok(())
+}
+
 #[cfg(feature = "virtual-nic")]
 #[test]
 fn virtual_nic_isolated_authenticated_delivery() -> Result<()> {

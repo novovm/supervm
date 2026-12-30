@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 description = "Standalone deployment of the existing SuperVM opaque relay runtime"
 
 [features]
+virtual-nic = ["iroh-transport", "novovm-network/virtual-nic"]
 default = []
 iroh-transport = ["novovm-network/iroh-transport", "dep:futures-util"]
 tls-transport = ["iroh-transport", "novovm-network/tls-transport", "novovm-network/private-apfl-listener", "dep:hkdf"]

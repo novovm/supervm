@@ -1510,7 +1510,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let prior = prior.filter(|_| !matches!(&ready, Some(Ok(_))));
                     let resolved = resolved.filter(|r| wall_ms().is_ok_and(|now|locator_covers_probe(now,r.expires_at_ms,config.carrier_fallback)));
                     let contact = paired.filter(|_| scope.is_relay_only() && prior.is_none() && resolved.is_none());
-                    let pairing_tls_failed = std::sync::atomic::AtomicBool::new(false);
+                    let pairing_tls = novovm_network::iroh_transport::RelayTlsHistory::default();
                     let mut invited = false;
                     let mut selected = None;
                     let mut pending_offer = None;
@@ -1532,7 +1532,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     scope, Instant::now() + DEADLINE, key, &config.server_key, &identity,
                                     allow_direct_directory,
                                 ), |stage| {
-                                    pairing_tls_failed.store(stage == "tls" || stage.starts_with("tls-"), std::sync::atomic::Ordering::Relaxed);
+                                    pairing_tls.observe(stage);
                                     eprintln!("route-ms pairing-home-{stage}={}", started.elapsed().as_millis());
                                 }).await?;
                                 eprintln!("route-ms paired-selection={}", started.elapsed().as_millis());
@@ -1634,7 +1634,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             eprintln!("route-ms paired-rebind={}", started.elapsed().as_millis());
                         }
                         let retry = discovery.carrier_config()?.with_relay_only()?;
-                        Some(if fresh_relay && pairing_tls_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        Some(if fresh_relay && pairing_tls.needs_fresh_resolution() {
                             retry.retry_with_approved_https_dns()
                         } else {
                             retry
@@ -2383,6 +2383,10 @@ impl<'a> ClientOwnerV1<'a> {
                 .as_object_mut()
                 .and_then(|v| v.remove("nativeContinuation"))
                 == Some(1.into());
+        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+        if matches!(self.readiness, Readiness::Carrier(_)) {
+            self.application.authenticated_peer()?.authorize_local_nic(&config.server_key);
+        }
         self.login = Some(response);
         Ok(health)
     }

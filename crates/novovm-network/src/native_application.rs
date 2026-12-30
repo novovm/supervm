@@ -377,6 +377,8 @@ pub struct AuthenticatedApplicationPeerV1 {
     separate_pulses: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
     recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    nic_grant: Arc<std::sync::OnceLock<(crate::virtual_nic::Pair, Vec<u8>)>>,
 
     source: Option<std::net::SocketAddr>,
     validity: NativeSessionValidity,
@@ -440,6 +442,17 @@ fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 impl AuthenticatedApplicationPeerV1 {
+    /// Called only by the application login owner. No network-provided routes.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn authorize_local_nic(&self, approved: &[u8]) {
+        if self.source.is_some() || !self.authenticates_mldsa65_key(approved) {
+            return;
+        }
+        if let Some(pair) = crate::virtual_nic::Pair::local_policy(self.id()) {
+            let _ = self.nic_grant.set((pair, approved.to_vec()));
+        }
+    }
+
     /// Bind a live relay and a newly authenticated UDP lane in the same
     /// direction. This is a channel selector, never a bearer credential.
     /// Both peers must independently possess the same two live bindings.
@@ -582,6 +595,24 @@ pub fn lane(stream: u64, domain: [u8; 32], bytes: usize) -> Result<NativeLaneCon
         },
     })
 }
+/// Dedicated ASAS carriers can partition their existing allocation for
+/// virtual IPv4 packets. Shared public UDP listeners never accept this lane.
+pub(crate) fn dedicated_lanes(
+    stream: u64,
+    domain: [u8; 32],
+    bytes: usize,
+) -> Result<Vec<NativeLaneConfig>> {
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    if stream == u64::from_be_bytes(*b"NVASAS01") {
+        let reserve = crate::virtual_nic::reservation(bytes)?;
+        return Ok(vec![
+            lane(stream, domain, bytes - reserve)?,
+            crate::virtual_nic::lane(reserve, DEADLINE)?,
+        ]);
+    }
+    Ok(vec![lane(stream, domain, bytes)?])
+}
+
 fn encode(
     kind: &[u8; 8],
     session: [u8; 16],
@@ -622,6 +653,10 @@ fn decode(body: CompletedMessage, session: [u8; 16], sequence: u64) -> Result<([
     Ok((bytes[..8].try_into()?, bytes[HEADER..].to_vec()))
 }
 struct Binding {
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    nic: Option<crate::virtual_nic::Adapter>,
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    nic_attempted: bool,
     peer: AuthenticatedApplicationPeerV1,
     session: [u8; 16],
     last_notice: Instant,
@@ -634,6 +669,36 @@ struct Binding {
     busy: bool,
 }
 impl Binding {
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    fn poll_nic(
+        &mut self,
+        link: &mut NativeObjectLink,
+        role: NativeApplicationRole,
+        now: Instant,
+    ) -> bool {
+        let Some((pair, key)) = self.peer.nic_grant.get() else {
+            return false;
+        };
+        if !self.nic_attempted {
+            self.nic_attempted = true;
+            self.nic = crate::virtual_nic::Adapter::open(link, &self.peer, role, *pair, key).ok();
+            if self.nic.is_none() {
+                timing::record("application", format_args!("virtual-interface-unavailable"));
+            }
+        }
+        let Some(nic) = self.nic.as_mut() else {
+            return false;
+        };
+        match nic.progress(link, now, 32, key) {
+            Ok(progress) => progress,
+            Err(_) => {
+                self.nic.take();
+                timing::record("application", format_args!("virtual-interface-retired"));
+                false
+            }
+        }
+    }
+
     fn attach(
         link: &mut NativeObjectLink,
         peer: usize,
@@ -657,6 +722,10 @@ impl Binding {
         binding.update([0]);
         binding.update(service.as_bytes());
         Ok(Self {
+            #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+            nic: None,
+            #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+            nic_attempted: false,
             peer: AuthenticatedApplicationPeerV1 {
                 id: remote,
                 session,
@@ -666,6 +735,8 @@ impl Binding {
                 separate_pulses: Arc::default(),
                 changes: Arc::default(),
                 recovery: Arc::default(),
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                nic_grant: Arc::default(),
                 source: match link.peer_route(peer)? {
                     crate::novorudp::carrier::NativeRoute::Udp(addr) => Some(addr),
                     _ => None,
@@ -758,6 +829,12 @@ impl NativeApplicationDispatcherV1 {
     ) -> Result<bool> {
         self.bindings.retain(|_, b| b.peer.is_current());
         let mut progress = false;
+        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+        if self.route.stream == u64::from_be_bytes(*b"NVASAS01") {
+            for binding in self.bindings.values_mut() {
+                progress |= binding.poll_nic(link, NativeApplicationRole::Service, now);
+            }
+        }
         let mut index = 0;
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
@@ -1332,6 +1409,11 @@ impl NativeApplicationClientV1 {
     ) -> Result<Option<Vec<u8>>> {
         ensure!(link.peer_count() == 1, "application peer count");
         self.progress(link, now)?;
+        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+        if self.stream == u64::from_be_bytes(*b"NVASAS01") {
+            self.binding
+                .poll_nic(link, NativeApplicationRole::Client, now);
+        }
         let Some(body) = link.poll_complete(self.stream, now, 32)? else {
             return Ok(None);
         };

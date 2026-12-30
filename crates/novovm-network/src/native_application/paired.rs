@@ -4,7 +4,7 @@
 use super::recovery::{
     self, native_io_error, NativePathUnavailable, Readiness, RecoveryFlight, CACHED_OFFER_WINDOW,
 };
-use super::{lane, NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES, PULSE_INTERVAL};
+use super::{NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES, PULSE_INTERVAL};
 use crate::{
     bound_session::peer_time::{authenticate_mailbox_native_v8, PendingPeerTimeV8},
     carrier_stream::CarrierStreamV1,
@@ -128,10 +128,12 @@ pub async fn open_carrier<'a>(
     }
     .with_context(|| CarrierHandshakeProgress(last))
     .context("carrier transport authentication failed")?;
-    let (endpoint, pump) = ScopedCarrierPump::attach(stream, channel, vec![stream_id]).await?;
+    let lanes = super::dedicated_lanes(stream_id, domain, MAX_WIRE_BYTES * 2)?;
+    let streams = lanes.iter().map(|lane| lane.stream).collect();
+    let (endpoint, pump) = ScopedCarrierPump::attach(stream, channel, streams).await?;
     let mut link = NativeObjectLink::new(
         endpoint,
-        vec![lane(stream_id, domain, MAX_WIRE_BYTES * 2)?],
+        lanes,
         NativeSendPolicy::reliable_carrier_v1(DEADLINE),
     )?;
     ensure!(
