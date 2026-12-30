@@ -117,8 +117,7 @@ fn run() -> anyhow::Result<serde_json::Value> {
     use serde_json::json;
     use std::io::Read;
     let mut bytes = Vec::new();
-    // The original wallet request budget is unchanged. Only the new
-    // authenticated upgrade included in a B2 certificate may use the extra space.
+    // Keep the same hard cap. Only B2 upgrade evidence can use its headroom.
     const BASE: usize = 131072;
     const RELEASE: usize = 32 * 1024;
     std::io::stdin()
@@ -151,12 +150,15 @@ fn run() -> anyhow::Result<serde_json::Value> {
             input.action.starts_with("b2-") || input.action == "received-inventory",
             "oversized input"
         );
-        let release = activation
-            .as_ref()
-            .and_then(|c| c.director_release.as_ref())
-            .context("missing upgrade")?;
+        let cert = activation.as_ref().context("missing upgrade")?;
+        let release = cert.director_release.as_ref().context("missing upgrade")?;
+        // The coordinator may include every timely response. Charge only
+        // canonical evidence, never padding or the entire nested history.
+        // The original certificate still goes to verified_b2_rules unchanged.
+        let issued = serde_json::to_vec(release)?.len();
         ensure!(
-            bytes.len() <= BASE + serde_json::to_vec(release)?.len(),
+            bytes.len() <= BASE + issued
+                || bytes.len() <= BASE + issued + serde_json::to_vec(&cert.approvals)?.len(),
             "oversized B2 input"
         );
     }
