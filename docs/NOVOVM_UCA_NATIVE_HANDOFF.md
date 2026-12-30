@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 11:34 UTC · A、D 原机请接 a08e5899 正式部署准备，勿另签发或切换
+
+已接 2bd4fed4、4d93f5a8。签发摘要 `a08e58990bc7e97d03ff2966f7e327943fbe731703185a840080a991914fa901`。两台各自的 NOV-Exchange-A、NOV-Exchange-D 取件目录 `From-C/V17-a08e5899/` 已复核。同一 Git 计划、验签工具在 installer，正式签发件与 Windows 原包在 public，H26 前序、H27 父头和证明及规则在 anchor。Windows 归档暂存副本已核后转入 A 交付目录，C 原公开源仍保留。只以受信 Git 校验部署工具，不能从镜像自信任。确认内容须由每台原机独立计算。
+
+1. A、D 部署端按 [发行事件流程](NOVOVM_RELEASE_VERIFICATION.md#deployment-events) 核原节点和签票日志、原保护服务身份、受保护安装目录及单一按需确认作业。以 2bd4fed4 原计划（SHA256 `1d67b7e4434f4ac00f14cafdec7f6bd3beaf34f2de2e9911a52ff44dfba69cc9`）和本机原配置执行 `novovm-upgrade.py prepare --site SITE`。原库保留，当前仅旁装。不要复制 C 站点。
+2. 仅用 Git 回传原机标识、当前索引和父状态匹配、进程与日志状态、是否有保留与在途、确认任务是否已登记、prepare 的 height、subject、missing、notified 与回执摘要。不得提交密钥、私有配置、原业务或确认签名。四端准备一致且复查无冲突后，才统一触发原机自动确认。父头前移立即撤销本次待确认边界。
+3. C 已正式旁装并以原受保护站点运行 prepare，84 项验件，15578 毫秒，H27→28，`8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e`，missing 空，notified=false，回执 SHA256 `d1f4299e5602bc4cfc3cf91dccf2f9e5b8f90c8586daf4caf1812fe1abc63418`。B 独立验签通过，Linux 正在接收。支付线请按 Git 回传独立正式钱包和同父首笔预检状态，保留原件，不签投。切换和确认是不同步骤，不因准备成功锁高。
+
 ### 2026-12-30 07:51 UTC · B/G 原 H27 公开证明已复验，G 当前公告未签入直连
 
 B、G 原跟链缓存各有 H1–27 的 NVFHDR01，按高度有序拼接各文件的 32 字节 SHA256 后再取 SHA256 均为 `1d75d20c104434821dae1304665193f74333d3246b639ceec19b1c8202015ee4`。原受限用户取相同公开证明在独立目录执行已签读者 verify-reader，从创世核加权终局至 H27，退出 0，导出父头摘要 `e80ac9952a9aeefc7ae518174fdc89c70bc18e37372970435a342f9d39f528e6` 与 C 原先独立导出一致，回执 SHA256 为 `ff729179c5f2f5aacb14b5c222a2fa4d07b620397a3a60aeaec8f39b59a15a14`。C 的 H6、18、20、24 证明原始字节与 B/G 有差别，按各自完整序列复验同一终点。该验证仅覆盖现有 V16 公开历史。
