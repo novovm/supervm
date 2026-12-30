@@ -21,7 +21,15 @@ fn installed_contacts(config: &mut ClientConfigV1, digest: &str) -> Result<usize
     std::fs::File::open(path)?
         .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    discovery.fill_installed_seed_routes(&bytes, digest)
+    let had_https = !discovery.https_nameservers.is_empty();
+    let added = discovery.fill_installed_seed_routes(&bytes, digest)?;
+    if !had_https
+        && !discovery.https_nameservers.is_empty()
+        && std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!("ASAS installed HTTPS resolver enabled");
+    }
+    Ok(added)
 }
 
 fn run() -> Result<()> {

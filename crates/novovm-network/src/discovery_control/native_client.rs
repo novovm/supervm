@@ -766,6 +766,12 @@ impl NativeLocatorDiscoveryV1 {
             chain_id: u64,
             genesis: [u8; 32],
             protocol: [u8; 32],
+            #[serde(default)]
+            nameserver: Option<IpAddr>,
+            #[serde(default)]
+            https_nameservers: Vec<HttpsNameserverV1>,
+            #[serde(default)]
+            relays: Vec<String>,
             seeds: Vec<Seed>,
         }
         #[derive(Deserialize)]
@@ -786,10 +792,8 @@ impl NativeLocatorDiscoveryV1 {
         self.validate()?;
         let mut updated = self.clone();
         let mut filled = 0;
+        let mut matched = std::collections::BTreeSet::new();
         for seed in &mut updated.seeds {
-            if !seed.contact.direct.is_empty() {
-                continue;
-            }
             let mut matches = routes.seeds.iter().filter(|entry| {
                 entry.transport_key == seed.transport_key
                     && entry.contact.endpoint_key == seed.contact.endpoint_key
@@ -798,6 +802,10 @@ impl NativeLocatorDiscoveryV1 {
                 continue;
             };
             ensure!(matches.next().is_none(), "ambiguous installed seed");
+            matched.insert(entry.contact.endpoint_key);
+            if !seed.contact.direct.is_empty() {
+                continue;
+            }
             let direct = &entry.contact.direct;
             if direct.is_empty() {
                 continue;
@@ -811,6 +819,27 @@ impl NativeLocatorDiscoveryV1 {
             );
             seed.contact.direct.clone_from(direct);
             filled += 1;
+        }
+        // A paired account can outlive the installer that created it. Allow
+        // the pinned bundle to add HTTPS on its existing public DNS address
+        // only. Never import a new resolver, change a custom policy, or learn
+        // a resolver from the network. This upgrade is in memory only.
+        if updated.https_nameservers.is_empty()
+            && !routes.https_nameservers.is_empty()
+            && matched.len() == updated.seeds.len()
+            && routes.seeds.len() == matched.len()
+            && routes.relays == updated.relays
+            && routes.nameserver == Some(updated.nameserver)
+            && crate::endpoint_observation::is_public_observed_endpoint_v2(SocketAddr::new(
+                updated.nameserver,
+                443,
+            ))
+        {
+            updated.https_nameservers = routes
+                .https_nameservers
+                .into_iter()
+                .filter(|dns| dns.address == updated.nameserver)
+                .collect();
         }
         updated.validate()?;
         *self = updated;
@@ -3367,6 +3396,55 @@ mod tests {
         assert_eq!(saved.fill_installed_seed_routes(&bytes, &pin)?, 1);
         assert_eq!(encode(&saved), encode(&updated));
         assert_eq!(saved.fill_installed_seed_routes(&bytes, &pin)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn installed_https_requires_existing_public_resolver_and_same_trust() -> Result<()> {
+        let mut original = pinned_discovery_fixture()?;
+        original.nameserver = "223.5.5.5".parse()?;
+        original.seeds[0]
+            .contact
+            .direct
+            .push("8.8.8.8:42054".parse()?);
+        let mut bundle = original.clone();
+        bundle.https_nameservers.push(HttpsNameserverV1 {
+            address: original.nameserver,
+            server_name: "dns.alidns.com".into(),
+        });
+        let install = |saved: &mut NativeLocatorDiscoveryV1, new: &NativeLocatorDiscoveryV1| {
+            let bytes = serde_json::to_vec(new)?;
+            let pin = format!("{:x}", Sha256::digest(&bytes));
+            saved.fill_installed_seed_routes(&bytes, &pin)
+        };
+        let mut saved = original.clone();
+        assert_eq!(install(&mut saved, &bundle)?, 0);
+        assert_eq!(saved.https_nameservers, bundle.https_nameservers);
+        let mut custom = original.clone();
+        custom.https_nameservers.push(HttpsNameserverV1 {
+            address: original.nameserver,
+            server_name: "resolver.example.org".into(),
+        });
+        let policy = custom.https_nameservers.clone();
+        install(&mut custom, &bundle)?;
+        assert_eq!(custom.https_nameservers, policy);
+        for i in 0..5 {
+            let mut foreign = bundle.clone();
+            match i {
+                0 => foreign.nameserver = "8.8.8.8".parse()?,
+                1 => foreign.https_nameservers[0].address = "8.8.8.8".parse()?,
+                2 => foreign.relays.clear(),
+                3 => foreign.seeds[0].transport_key[0] ^= 1,
+                _ => foreign.seeds[0].contact.endpoint_key[0] ^= 1,
+            }
+            let mut saved = original.clone();
+            install(&mut saved, &foreign)?;
+            assert!(saved.https_nameservers.is_empty());
+        }
+        let mut bad = bundle;
+        bad.https_nameservers[0].server_name = "invalid name".into();
+        assert!(install(&mut original, &bad).is_err());
+        assert!(original.https_nameservers.is_empty());
         Ok(())
     }
 

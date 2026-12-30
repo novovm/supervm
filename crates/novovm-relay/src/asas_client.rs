@@ -1330,7 +1330,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             cached_flight,
             retry_tx,
             async |addr, budget, flight, retry| {
-                let phase = if compact.is_some() { "native-probe" } else { "cached-probe" };
+                let phase = if compact == Some(addr) {
+                    "native-probe"
+                } else if probe_config.server_address == Some(addr) {
+                    "manual-probe"
+                } else {
+                    "cached-probe"
+                };
                 eprintln!("route-ms {phase}={}", started.elapsed().as_millis());
                 ClientOwnerV1::probe_native_transport(
                     &probe_config,
