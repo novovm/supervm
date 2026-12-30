@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
+virtual-nic = ["novovm-network/virtual-nic"]
 uca = ["dep:novovm-node"]
 private-apfl-listener = ["novovm-network/private-apfl-listener"]
 

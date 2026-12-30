@@ -59,6 +59,12 @@ impl NativeApplicationHandlerV1 for Echo {
     }
 }
 fn pair() -> Result<(NativeObjectLink, NativeObjectLink)> {
+    pair_with_lanes(|| Ok(vec![lane(STREAM, DOMAIN, MAX_WIRE_BYTES * 2)?]))
+}
+
+fn pair_with_lanes(
+    lanes: impl Fn() -> Result<Vec<NativeLaneConfig>>,
+) -> Result<(NativeObjectLink, NativeObjectLink)> {
     let sockets = [
         UdpSocket::bind("127.0.0.1:0")?,
         UdpSocket::bind("127.0.0.1:0")?,
@@ -87,7 +93,7 @@ fn pair() -> Result<(NativeObjectLink, NativeObjectLink)> {
         )?;
         links.push(NativeObjectLink::new(
             endpoint,
-            vec![lane(STREAM, DOMAIN, MAX_WIRE_BYTES * 2)?],
+            lanes()?,
             NativeSendPolicy {
                 window: NovoRudpWindowConfig::default(),
                 pacing: NovoRudpPacingProfile::default(),
@@ -509,4 +515,46 @@ fn reverse_loss_notifies_once_per_authenticated_pulse() {
     assert!(!lost_reverse_pulse(&mut last, due + DEADLINE));
     last = Some(due);
     assert!(lost_reverse_pulse(&mut last, due + PULSE_INTERVAL * 2));
+}
+
+#[cfg(feature = "virtual-nic")]
+#[test]
+fn virtual_nic_isolated_authenticated_delivery() -> Result<()> {
+    use crate::virtual_nic as nic;
+    let (mut server, mut client) = pair_with_lanes(|| {
+        Ok(vec![
+            lane(STREAM, DOMAIN, MAX_WIRE_BYTES * 2)?,
+            nic::lane(8192, DEADLINE)?,
+        ])
+    })?;
+    let app = NativeApplicationClientV1::attach(&mut client, 0, STREAM, DOMAIN)?;
+    let peer = app.authenticated_peer()?.clone();
+    let sid = peer.session_id();
+    ensure!(peer.authenticates_mldsa65_key(server.local_identity()));
+    ensure!(!peer.authenticates_mldsa65_key(client.local_identity()));
+    let cfg = nic::lane(8192, DEADLINE)?;
+    let role = NativeApplicationRole::Client;
+    ensure!(client.claim_application_session(0, cfg.stream, cfg.domain, role)? == sid);
+    ensure!(client
+        .claim_application_session(0, cfg.stream, cfg.domain, role)
+        .is_err());
+    let msg = nic::frame(sid, 1, &[9; 1400])?;
+    let start = Instant::now();
+    ensure!(client.try_send(0, cfg.stream, &msg, start)?);
+    loop {
+        ensure!(start.elapsed() < DEADLINE, "NIC lane timed out");
+        let now = Instant::now();
+        let _ = client.poll(1000, now, 64)?;
+        let _ = server.poll(1000, now, 64)?;
+        if let Some(got) = server.poll_complete(cfg.stream, now, 64)? {
+            ensure!(got.peer == server.peer_id(0)?);
+            let body = got.chunks.concat();
+            ensure!(body[..16] == sid && body[24..] == [9; 1400]);
+            ensure!(server.poll_complete(STREAM, now, 64)?.is_none());
+            break;
+        }
+    }
+    drop(client);
+    ensure!(!peer.is_current());
+    Ok(())
 }

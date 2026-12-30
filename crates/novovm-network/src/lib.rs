@@ -6,6 +6,8 @@ pub(crate) mod test_identity;
 #[cfg(all(test, feature = "iroh-transport"))]
 pub(crate) static SERVICE_TEST_SERIAL: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(1);
+#[cfg(feature = "virtual-nic")]
+pub mod virtual_nic;
 pub mod adaptive;
 pub mod adaptive_overlay;
 pub mod availability;

@@ -12,6 +12,8 @@
 //! retirement, and completed receipt lookup. An authenticated link using
 //! the existing constructor uses the original transport feedback path.
 use anyhow::Result;
+#[cfg(feature = "virtual-nic")]
+pub use novovm_network::virtual_nic;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
