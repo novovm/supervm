@@ -34,6 +34,38 @@ use std::{
 
 const MAX_DIGEST_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 
+struct Scan<'a> {
+    deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
+    export: Option<&'a Path>,
+}
+
+// Only the hashes reached by the existing authenticated Patricia traversal
+// enter the private staging directory. A failed scan never publishes it.
+struct CopyNodes<'a> {
+    input: &'a SnapshotNodes,
+    output: PathBuf,
+}
+
+fn store_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+impl StateNodeReader for CopyNodes<'_> {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        let bytes = self.input.read_node(hash)?;
+        if let Some(data) = &bytes {
+            store_new(&self.output.join(format!("{}.node", hex(hash))), data)?;
+        }
+        Ok(bytes)
+    }
+}
+
 pub struct ReadSnapshot {
     headers: PathBuf,
     nodes: SnapshotNodes,
@@ -96,6 +128,96 @@ impl ReadSnapshot {
         verify_deadline: Instant,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
+        Self::scan(
+            data,
+            profile_path,
+            profile_sha256,
+            height,
+            max_state_nodes,
+            Scan {
+                deadline: verify_deadline,
+                cancelled,
+                export: None,
+            },
+        )
+        .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Reverify the pinned header prefix and the entire selected state offline.
+    /// When exporting, only publish a fresh, independently reopenable data root.
+    /// No signing journal, node identity, candidate archive or prior states.
+    pub fn checkpoint_state(
+        data: &Path,
+        profile_path: &Path,
+        profile_sha256: &str,
+        height: u64,
+        max_state_nodes: NonZeroUsize,
+        verify_deadline: Instant,
+        output_parent: Option<&Path>,
+    ) -> Result<serde_json::Value> {
+        let stage = output_parent
+            .map(|parent| -> Result<_> {
+                ensure!(
+                    parent.is_absolute() && plain_directory(parent),
+                    "expected a local output directory without links"
+                );
+                let parent = parent.canonicalize()?;
+                let source = data.canonicalize()?;
+                ensure!(
+                    !parent.starts_with(&source),
+                    "output must be outside the original state cache"
+                );
+                Ok(tempfile::Builder::new()
+                    .prefix(".current-")
+                    .tempdir_in(parent)?)
+            })
+            .transpose()?;
+        let (verified, count) = Self::scan(
+            data,
+            profile_path,
+            profile_sha256,
+            height,
+            max_state_nodes,
+            Scan {
+                deadline: verify_deadline,
+                cancelled: None,
+                export: stage.as_ref().map(|dir| dir.path()),
+            },
+        )?;
+        let mut result = serde_json::json!({
+            "kind":"verified_current_state",
+            "height":verified.tip.height,
+            "state_root":hex(&verified.tip.state_root),
+            "block_hash":hex(&verified.tip.block_hash),
+            "state_nodes":count,
+            "headers":height - verified.first_height + 1,
+        });
+        if let Some(stage) = stage {
+            result["data_root"] = serde_json::Value::String(
+                stage
+                    .path()
+                    .to_str()
+                    .context("checkpoint path is not UTF-8")?
+                    .to_owned(),
+            );
+            let _ = stage.keep();
+        }
+        Ok(result)
+    }
+
+    fn scan(
+        data: &Path,
+        profile_path: &Path,
+        profile_sha256: &str,
+        height: u64,
+        max_state_nodes: NonZeroUsize,
+        scan: Scan<'_>,
+    ) -> Result<(Self, usize)> {
+        let Scan {
+            deadline: verify_deadline,
+            cancelled,
+            export,
+        } = scan;
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
         let (domain, anchor) = profile.verification_domain()?;
         validate_parent(&anchor)?;
@@ -140,6 +262,12 @@ impl ReadSnapshot {
             verify_deadline: Some(verify_deadline),
             cancelled,
         };
+        let destination = export
+            .map(|data| checkpoint_root_in(data, &profile, anchor))
+            .transpose()?;
+        if let Some(path) = &destination {
+            fs::create_dir_all(path.join("state-nodes"))?;
+        }
         let mut proof_index = BufWriter::new(tempfile::tempfile()?);
         let first_height = anchor.height + 1;
         let mut tip = anchor;
@@ -165,10 +293,21 @@ impl ReadSnapshot {
             if let Some(pin) = minimum {
                 pin.check(tip)?;
             }
+            if let Some(path) = &destination {
+                store_new(&header_path(path, next), &bytes)?;
+            }
             proof_index.write_all(&Sha256::digest(bytes))?;
         }
-        visit_state_leaves(
-            &nodes,
+        let writer = destination.as_ref().map(|path| CopyNodes {
+            input: &nodes,
+            output: path.join("state-nodes"),
+        });
+        let reader: &dyn StateNodeReader = match &writer {
+            Some(output) => output,
+            None => &nodes,
+        };
+        let count = visit_state_leaves(
+            reader,
             tip.state_root,
             max_state_nodes.get(),
             &mut |_, _| Ok(()),
@@ -181,19 +320,22 @@ impl ReadSnapshot {
         );
         nodes.verify_deadline = None;
         nodes.cancelled = None;
-        Ok(Self {
-            headers,
-            nodes,
-            proof_index: proof_index.into_inner()?,
-            first_height,
-            cached_header: None,
-            archive: None,
-            cached_body: None,
-            tip,
-            previous_tip: None,
-            minimum,
-            verifier,
-        })
+        Ok((
+            Self {
+                headers,
+                nodes,
+                proof_index: proof_index.into_inner()?,
+                first_height,
+                cached_header: None,
+                archive: None,
+                cached_body: None,
+                tip,
+                previous_tip: None,
+                minimum,
+                verifier,
+            },
+            count,
+        ))
     }
 
     pub(in super::super) fn attach_archive(

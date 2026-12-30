@@ -30,6 +30,8 @@ fn main() -> Result<()> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         #[cfg(feature = "iroh-transport")]
         println!("       novovm-native-client (follow the installed NOV network)");
+        #[cfg(feature = "iroh-transport")]
+        println!("       novovm-native-client <installed-profile> checkpoint-state <profile-sha256> <height> <data-root> <max-state-nodes> <budget-ms> [export-parent]");
         println!("{USAGE}\n       novovm-native-client <installed-discovery-profile.json> verify-installed-registration <profile-sha256> <height> <signed.nuir>");
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         #[cfg(feature = "iroh-transport")]
@@ -778,6 +780,26 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("offline receipt proof requires installed chain verification");
+    } else if action == "checkpoint-state" {
+        ensure!(matches!(args.len(), 7 | 8), "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            let budget = args[6].to_str().context("checkpoint budget")?.parse()?;
+            let deadline = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(budget))
+                .context("invalid checkpoint deadline")?;
+            novovm_node::native_pipeline::service::network::ReadSnapshot::checkpoint_state(
+                Path::new(&args[4]),
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                args[3].to_str().context("checkpoint height")?.parse()?,
+                args[5].to_str().context("state node budget")?.parse()?,
+                deadline,
+                args.get(7).map(Path::new),
+            )?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("checkpoint-state requires installed chain verification");
     } else if action == "activation-parent" {
         ensure!(args.len() == 5, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
