@@ -139,7 +139,10 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 },
             };
             let recover = Exchange::RecoveryReader(vec![(position, publisher.public_key().to_vec())]);
-            let read = || Exchange::Reader { sample_until: None };
+            let read = || Exchange::Reader {
+                source_deadline: Instant::now() + Duration::from_secs(8),
+                sample: false,
+            };
             for (owner, exchange, directory_pin, expected) in [
                 (publisher, publish, directory, "published"),
                 (reader, read(), publisher, "wrong pin"),
@@ -514,7 +517,10 @@ fn unreachable_latest_and_seed_obey_original_deadline_and_release_owner() -> Res
                                     keys[0].clone(),
                                     candidate,
                                     pins,
-                                    Exchange::Reader { sample_until: None },
+                                    Exchange::Reader {
+                                        source_deadline: Instant::now() + Duration::from_secs(8),
+                                        sample: false,
+                                    },
                                     vec![],
                                     failures.clone(),
                                 )

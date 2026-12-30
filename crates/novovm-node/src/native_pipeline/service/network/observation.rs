@@ -52,13 +52,14 @@ impl CarrierObservations {
         source: &'static str,
         sequence: u64,
         route: &IrohAddressV1,
+        remaining: Duration,
     ) -> DialObservation<'a> {
         let attempt = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         self.event(|| {
             serde_json::json!({"direction":"outbound", "attempt":attempt,
             "phase":"candidate", "source":source, "authoritative_sequence":sequence,
             "endpoint_key":route.endpoint_key, "direct_candidates":route.direct,
-            "relay_candidates":route.relays, "deadline_ms":8000,
+            "relay_candidates":route.relays, "deadline_ms":remaining.as_millis(),
             "selected_remote":null})
         });
         DialObservation {
@@ -127,7 +128,7 @@ mod tests {
             relays: vec![],
         };
         {
-            let attempt = owner.start("configured_seed", 4166, &route);
+            let attempt = owner.start("configured_seed", 4166, &route, Duration::from_secs(8));
             attempt.stage("bound authentication");
         }
         let report = owner.report();

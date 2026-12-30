@@ -223,7 +223,8 @@ enum Exchange {
     ProbeReader,
     RecoveryReader(Vec<(ProofPositionV2, Vec<u8>)>),
     Reader {
-        sample_until: Option<Instant>,
+        source_deadline: Instant,
+        sample: bool,
     },
 }
 
@@ -1014,20 +1015,25 @@ async fn query(
     failures: Arc<NetworkFailures>,
 ) -> Result<LookupResult> {
     use novovm_network::iroh_transport::{IrohConnectProgressV1, IrohConnectUnavailableV1};
-    let mut observation =
-        failures
-            .carrier
-            .start(candidate.source, candidate.sequence, &candidate.route);
+    // Both installed routes, the handshake and all reads spend the same
+    // absolute source budget. A late fallback cannot restart the clock.
+    let deadline = match &exchange {
+        Exchange::Reader {
+            source_deadline, ..
+        } => tokio::time::Instant::from_std(*source_deadline),
+        _ => tokio::time::Instant::now() + Duration::from_secs(8),
+    };
+    let mut observation = failures.carrier.start(
+        candidate.source,
+        candidate.sequence,
+        &candidate.route,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    );
     let quic_ready = AtomicBool::new(false);
     let attempt = observation.attempt;
     let started = observation.started;
     let mut phase_started_ms = 0;
     let mut connected_ms = None;
-    // An installed reader may spend the entire dial budget reaching the
-    // relay. Start its bounded RPC clock only when the stream is available.
-    // Publishers and recovery jobs retain their single shared deadline.
-    let budget = Duration::from_secs(8);
-    let deadline = tokio::time::Instant::now() + budget;
     let result = async {
         let dial = async {
             scope
@@ -1058,11 +1064,6 @@ async fn query(
         let stream = match tokio::time::timeout_at(deadline, dial).await? {
             Ok(stream) => stream,
             Err(error) => return Ok(Err(error)),
-        };
-        let deadline = if matches!(exchange, Exchange::Reader { .. }) {
-            tokio::time::Instant::now() + budget
-        } else {
-            deadline
         };
         failures.carrier.event(|| {
             let selected = stream.selected_route_observation();
@@ -1619,8 +1620,10 @@ async fn exchange_on_carrier(
             }
         }
         Exchange::Reader {
-            sample_until: Some(until),
+            source_deadline,
+            sample: true,
         } => {
+            let until = source_deadline - Duration::from_millis(100);
             stage("public read referral");
             let signal = join::chain_sync::recovery::pinned_replies(&directory_key, &found.records);
             let Some(signal) = signal else {

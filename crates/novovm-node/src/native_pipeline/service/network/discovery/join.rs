@@ -1630,12 +1630,12 @@ async fn lookup_sources(
         let source = fingerprint(&preferred.key);
         // Give the installed fallback time within the same source deadline.
         // Only the first successful authenticated lookup supplies records.
-        let until = sample
-            .then(|| Instant::now() + source_budget.saturating_sub(Duration::from_millis(100)));
+        let source_deadline = Instant::now() + source_budget;
         let reader = || Exchange::Reader {
-            sample_until: until,
+            source_deadline,
+            sample,
         };
-        let records = tokio::time::timeout(source_budget, async {
+        let records = tokio::time::timeout_at(source_deadline.into(), async {
             let Some(fallback) = fallback else {
                 return query(
                     scope,
