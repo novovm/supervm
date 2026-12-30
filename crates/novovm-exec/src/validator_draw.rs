@@ -262,6 +262,8 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
         epoch: 5,
         seats: 2,
     };
+    let mut recovered = [10u8; 40];
+    recovered[32..].copy_from_slice(&1024u64.to_be_bytes());
     let row = |id: u8, endpoint: &str, authorized_id: u8, revoked: bool, response: &[u8]| {
         let pair = &devices[usize::from(authorized_id - 1)];
         let device = &pair.public_key;
@@ -297,9 +299,9 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
             hour: 9,
             through: window.height,
             block: [13; 32],
-            archive_digest: [10; 32],
-            archive_bytes: 1024,
-            recovered_bytes: 1024,
+            archive_digest: if id == 9 { [11; 32] } else { [10; 32] },
+            archive_bytes: if id == 10 { 1025 } else { 1024 },
+            recovered_bytes: if id == 10 { 1025 } else { 1024 },
             qualified_seconds: 100,
             growth_bytes: 500,
             recovery_bytes: 200,
@@ -307,17 +309,22 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
             restore_ms: 90,
             maximum_restore_ms: 100,
         };
+        let archive = matches!(id, 1 | 6 | 7 | 9 | 10);
         let mut work = ServiceCheck {
             assignment: [id + 60; 32],
             challenge: [id + 42; 32],
             witness: runtime.sha256_v1(&witness.public_key)?,
             assigned_device: selector.device,
-            expected_result: runtime.sha256_v1(b"expected")?,
+            expected_result: runtime.sha256_v1(if archive {
+                &recovered[..]
+            } else {
+                b"expected"
+            })?,
             observed_device: device,
             observed_result: response,
             measured_height: 39,
             valid_until: 41,
-            archive: (id == 1).then_some(hour),
+            archive: archive.then_some(hour),
         };
         let statement = work.statement(&window, &facts)?;
         let proof = signer.sign(
@@ -358,7 +365,7 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
         verify.check_draw_row(window, facts, work, signatures)
     };
     let mut rows = vec![
-        row(1, "1.1.1.1:10", 1, false, b"expected")?,
+        row(1, "1.1.1.1:10", 1, false, &recovered)?,
         row(2, "1.1.1.1:20", 2, false, b"expected")?,
         row(3, "8.8.8.8:10", 3, false, b"expected")?,
     ];
@@ -399,8 +406,21 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
     ));
     day.day += 1;
     assert!(rows[0].archive_work(&day, &policy).is_err());
-    for id in 4..=8 {
-        assert!(row(id, "1.1.1.1:10", 1, false, b"expected").is_err());
+    for id in 4..=10 {
+        let response: &[u8] = if matches!(id, 6 | 7 | 9 | 10) {
+            &recovered
+        } else {
+            b"expected"
+        };
+        let result = row(id, "1.1.1.1:10", 1, false, response);
+        if id >= 9 {
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "archive accounting differs from recovered content"
+            );
+        } else {
+            assert!(result.is_err());
+        }
     }
     assert!(runtime.prepare_draw(&window, &rows[..2]).is_err());
     rows.sort_by(|a, b| a.order_key().cmp(b.order_key()));
@@ -414,10 +434,10 @@ fn grouped_sample_on_pinned_runtime() -> Result<()> {
     let reopened = runtime.prepare_draw(&window, &rows)?;
     assert_eq!(picked, reopened.replay(index.commitment(), [77; 32])?);
     assert!(row(1, "1.1.1.1:10", 1, false, b"wrong").is_err());
-    assert!(row(1, "10.0.0.1:10", 1, false, b"expected").is_err());
-    assert!(row(1, "1.1.1.1:10", 1, true, b"expected").is_err());
+    assert!(row(1, "10.0.0.1:10", 1, false, &recovered).is_err());
+    assert!(row(1, "1.1.1.1:10", 1, true, &recovered).is_err());
     let mut reused = vec![
-        row(1, "1.1.1.1:10", 1, false, b"expected")?,
+        row(1, "1.1.1.1:10", 1, false, &recovered)?,
         row(3, "8.8.8.8:10", 1, false, b"expected")?,
     ];
     reused.sort_by(|a, b| a.order_key().cmp(b.order_key()));

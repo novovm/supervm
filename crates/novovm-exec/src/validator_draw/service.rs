@@ -28,7 +28,7 @@ pub struct ArchiveHour {
     pub beneficiary: Id,
     pub day: u64,
     pub hour: u8,
-    /// Canonical full archive including genesis through this certified tip.
+    /// Canonical H1 through tip bodies verified from the genesis anchor.
     pub through: u64,
     pub block: Id,
     pub archive_digest: Id,
@@ -203,6 +203,18 @@ impl ServiceVerifier<'_> {
             "wrong service witness"
         );
         let mut row = self.owner.check_service_facts(window, &facts, &work)?;
+        if let Some(hour) = work.archive {
+            // The independently assigned task result is the exact full archive
+            // commitment plus its body byte count. Do not account for unrelated
+            // results even when both signature holders attest to the claim.
+            ensure!(
+                work.observed_result
+                    .split_at_checked(32)
+                    .is_some_and(|(digest, count)| digest == hour.archive_digest
+                        && count == hour.recovered_bytes.to_be_bytes()),
+                "archive accounting differs from recovered content"
+            );
+        }
         self.verifier.verify(
             work.observed_device,
             &message,
