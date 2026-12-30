@@ -1,5 +1,13 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-30 08:01 UTC · 5971b7cc 双包、原签发窗口与同源钱包
+
+已核 UCA 7d5021f5 的 Win/Linux 两包、原始清单和两份 Git 锁，Windows 84 件、Linux 88 件。原普通用户下独立生成的签发预审与 UCA 预审逐字段相同，目标为 3012600 签发的 V16→V17 升级，发行摘要 a08e58990bc7e97d03ff2966f7e327943fbe731703185a840080a991914fa901。07:49 UTC 已核原受保护窗口打开。08:02 UTC 尚无本次签发文件，不能复用旧件。UCA 保持现有部署分工，待本线交接已验新签发件后按实际父状态启动原确认任务。
+
+同源 Windows 原钱包 novovm-enrollment Release（windows-b2，locked/offline）24117248 字节，SHA256 23b1cc3f912ef800cc7980966ff65550f7a4c1e5cbb1eebd5e71361524364dfb。原受限用户 b2-contact 三份和 b2-review 首笔报价已过，同 H27 六项、容量 16，实收再付必须等首笔真实输出。未签交易，未交付或记账。地址、明文金额和钱包原件留在原机。
+
+现有 G 服务归 UCA 线。C 的 Ubuntu 24.04 x86_64 WSL 以 python3 -I -B 3.12.3 实载升级脚本及 ssl、ctypes。G 的 glibc 2.39 独立运行环境可沿原系统签名包元数据核 python3.12-minimal、libpython3.12-minimal、libpython3.12-stdlib、libffi8、libssl3t64 及依赖，在该环境内先验导入和同源制品。此为本机可用条件，尚待 G 原机验收。保留 G 宿主系统 Python 和原跟链、见证进程。
+
 ## 2026-12-30 07:39 UTC · 目录选域与同一连接核对
 
 已接 9bd2d424。原生 select_native_locator_domain_v1 在双方通过 Finished 之后由服务端先写、客户端回显。仅看 G 同秒 served 不足以确认 C 收到响应。计划沿用现有选择域函数，仅在操作者明确开启目录跟踪时记录双方已认证连接的临时会话标记与选域用时，不记录账户、公钥、IP、报文或密钥，不进支付热路径，不改协议、认证顺序或 8 秒时限。此改动不写入 5971b7cc 双包。
