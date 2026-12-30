@@ -378,6 +378,36 @@ def collect_confirmations(mirror, members, release, subject, staging):
     return votes
 
 
+def fleet_ready(folder, members, issued, release, result, info):
+    """Use only the deployment supervisor's authenticated per-host receipts."""
+    checked_folder(folder)
+    ids = {validator_id(member) for member in members}
+    require(len(ids) == len(members) and result["validator_id"] in ids, "Wrong release roster")
+    subject = result["subject_sha256"]
+    missing = []
+    for signer in sorted(ids):
+        path = folder / f"{subject}-{signer}.json"
+        if not path.exists():
+            missing.append(signer)
+            continue
+        receipt = read(path, 8192)
+        require(receipt.get("fleet_state", "waiting") == "waiting"
+                and receipt["action"] == "prepare" and receipt["notified"] is False
+                and receipt["missing"] == [] and receipt["release"] == release
+                and receipt["validator_id"] == signer and receipt["height"] == result["height"]
+                and receipt["subject_sha256"] == subject
+                and receipt["confirmation_job"] == f"NOVOVM-{verify.CHAIN}-confirm-{signer}",
+                "Unready or mismatched validator receipt")
+        platform_id = receipt["platform"]
+        require(platform_id in ("windows", "linux")
+                and verify.platform_pins(receipt) == issued[platform_id],
+                "Validator receipt is not for an issued platform")
+        if signer == result["validator_id"]:
+            require(platform_id == OS and verify.platform_pins(info) == issued[OS],
+                    "Local installation differs from fleet receipt")
+    return missing
+
+
 def activation(args, site, root, directory, issued, info, cfg, env):
     package = directory / "package"
     pre = directory / "predecessor.json"
@@ -407,12 +437,42 @@ def activation(args, site, root, directory, issued, info, cfg, env):
     if args.action == "prepare":
         missing = [key for key in ("outbox", "confirmation_mirror") if not site.get(key)]
         name = f"NOVOVM-{verify.CHAIN}-confirm-{site['validator_id']}"
-        if args.notify:
+        fleet = getattr(args, "fleet", None)
+        notify = args.notify
+        if fleet is not None:
+            require(not missing, "Missing automatic confirmation configuration")
+            outbox = checked_folder(Path(site["outbox"]))
+            public = checked_folder(Path(site["confirmation_mirror"]) / site["validator_id"])
+            require(fleet == Path(site["fleet_receipts"])
+                    and all(not fleet.resolve().is_relative_to(p.resolve()) for p in
+                            (outbox, Path(site["confirmation_mirror"]), root, Path(cfg["database"])))
+                    and (not Path(site["source"]).is_absolute()
+                         or not fleet.resolve().is_relative_to(Path(site["source"]).resolve())),
+                    "Expected separate deployment-controlled receipt directory")
+            retained = confirmation_path(outbox, directory.name, subject)
+            published = confirmation_path(public, directory.name, subject)
+            if any(p.exists() for p in (event, retained, retained.with_suffix(".reserved"),
+                                         retained.with_suffix(".signing"), published)):
+                return dict(result, confirmation_job=name, missing=missing, notified=False,
+                            fleet_state="reconcile_existing_event")
+            waiting = fleet_ready(fleet, cfg["genesis"]["validators"], issued, directory.name,
+                                  result, info)
+            require(original(site) == cfg and progress(site) == head, "Stale fleet preparation")
+            if waiting:
+                return dict(result, confirmation_job=name, missing=missing, notified=False,
+                            fleet_state="waiting", waiting_for=waiting)
+            notify = True
+        if notify:
             require(not missing, f"Missing validator configuration: {', '.join(missing)}")
             checked_folder(Path(site["outbox"]))
             checked_folder(Path(site["confirmation_mirror"]) / site["validator_id"])
             require(original(site) == cfg and progress(site) == head, "Stale release event")
-            once(event, encode(result))
+            if fleet is None:
+                once(event, encode(result))
+            else:
+                # Exclusive creation prevents concurrent deliveries starting the job twice.
+                durable(event, encode(result))
+                sync_dir(event.parent)
             # The protected job is installed once by the service owner. Its
             # executable, arguments, plan and identity never come from the feed.
             command = ([Path(os.environ["SystemRoot"]) / "System32/schtasks.exe",
@@ -420,7 +480,7 @@ def activation(args, site, root, directory, issued, info, cfg, env):
                        ["/usr/bin/systemctl", "start", "--no-block", name + ".service"])
             proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             require(proc.returncode == 0, f"Cannot start original validator job {name}")
-        return dict(result, confirmation_job=name, missing=missing, notified=args.notify)
+        return dict(result, confirmation_job=name, missing=missing, notified=notify)
     bound = [*base, "--director-release", directory / "DirectorRelease.json",
              "--node-binary", package / "bin" / ("novovm-node" + EXE),
              "--release-manifest", package / verify.MANIFEST]
@@ -694,6 +754,7 @@ def main():
                                         "qualify", "switch", "run", *READER_ACTIONS))
     cli.add_argument("--site", required=True, type=Path, help="Trusted local operator settings")
     cli.add_argument("--notify", action="store_true", help="Start the original validator job after prepare")
+    cli.add_argument("--fleet", type=Path, help="Reconcile protected original-host prepare receipts")
     cli.add_argument("--plan", type=Path, default=Path(__file__).with_name("novovm-v17.json"))
     cli.add_argument("--approval", type=Path, action="append")
     cli.add_argument("--certificate", type=Path)
@@ -705,6 +766,8 @@ def main():
     args = cli.parse_args()
     try:
         require(not args.notify or args.action == "prepare", "Only prepare may notify validators")
+        require(args.fleet is None or (args.action == "prepare" and not args.notify),
+                "Fleet preparation controls its own notification")
         require(OS and platform.machine().lower() in {"amd64", "x86_64"}, "Unsupported host")
         plan, site = read(args.plan), read(args.site)
         require((not args.approval or args.action in ("assemble", "switch"))
