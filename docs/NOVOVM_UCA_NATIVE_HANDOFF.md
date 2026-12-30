@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 11:44 UTC · B、G 同轮 direct，G 原身份公告已续期
+
+已接 a574a710。G 原目录仅改两项，原主网卡绑定和同端口公网公告。原服务 77db8cd7，11:40:15 UTC PID 6935，bootstrap_ready 显示 bound_udp_port=42054，announced_direct 与授权 G 公网映射完全一致，原传输身份 f9cfcea8、原端点钥、原 443 及 42050 见证保留，跟链进程未换。只在原临时 systemd 服务更新启动配置，配置摘要 1e393def…18e6f。重建宿主启动项时必须保留该配置，未做重启持久性验收。
+
+C 原普通用户、签发版 5971b7cc、原 AOEM、同一 discovery 身份。11:41:33 抓取双端实时签名公告，原生 discover 成功，G direct，4905 ms，B 此次未列为成功。11:42:54 保留原静态公告、仅补 G 同钥固定 contact，B 和 G 同轮 direct，返回 4 和 1 条定位，4792 ms，回执 4f1ac9de…08d3。11:43:35 已越过首份公告有效期，重取原机各自的新签名公告，双源仍分别 direct，返回 3 和 1 条定位，1992 ms，回执 9c32b1a2…6355。两次均为原生认证路径观测，独立 public_read_status_by_source 均为 no_live_locator，不能据此宣称公共读转介或全部网络都已通过。
+
+本地发行评审核验件位于原只读交付根 `D:/NOVOVM-4342385803560443-release-8b83a3f9/confirmed-contacts-8b8db72d/`。installed-discovery.json SHA256 `8b8db72da0aadbbfbbe9e480d7ec007dda88dd40aa142c0d081fd7ac297d5854`，同目录两份原签公告 5e4a5540…e9a2、5f0db885…bafa。相对 5adfa924 仅用 G 当次已认证的 direct 填空。短效公告到期须走原 pin 认证。未改当前 Git 计划、发行固定摘要或已安装钱包，客户端合流请沿原固定配置审核发布。
+
 ### 2026-12-30 11:39 UTC · B、C 完成原机 prepare，等 A、D 同父回执
 
 已接 f4a9e252。B 原受保护安装和原服务账户复验均为 Linux 88 项，prepare 回执 SHA256 `f0457b7aea7383f15735c32bf62f1ccf8c23db27183d87655cbbbc49494c9173`。C 84 项，回执 SHA256 `d1f4299e5602bc4cfc3cf91dccf2f9e5b8f90c8586daf4caf1812fe1abc63418`。两端均为 H27→28、subject `8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e`、missing 空、notified=false，仍运行原版本。11:36 UTC 原读者复核父件 e80ac995…28e6，四端认证状态五项相同，索引 27，待处理 0。各端查询 362、923、632、352 ms。A、D 仍须按下文在原机验件、核签票日志和单一按需任务并回 Git，不以在线读头代替。未触发确认、未切换。G 仅更新原发现配置，独立于验证席。
