@@ -276,24 +276,103 @@ def run_cli(base, command, params, env):
     return result["data"]
 
 
+def confirmation_path(folder, release, subject):
+    path = folder / f"{release}-{subject}.json"
+    # All three identifiers must be kept in full, even beyond MAX_PATH.
+    if os.name == "nt" and not str(path).startswith("\\\\"):
+        path = Path("\\\\?\\" + str(path))
+    return path
+
+
+def checked_folder(path):
+    require(path.is_absolute() and ".." not in path.parts, "Expected an absolute service directory")
+    for part in (path, *path.parents):
+        require(stat.S_ISDIR(verify.plain(part).st_mode), "Invalid service directory")
+    return path
+
+
+def read_confirmation(path, signer):
+    info = verify.plain(path)
+    require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 32 << 10,
+            "Invalid confirmation size or type")
+    raw = path.read_bytes()
+    vote = verify.load_json(raw)
+    require(isinstance(vote, dict) and set(vote) == {"signer", "signature"}
+            and verify.octets(vote["signer"]).hex() == signer,
+            "Wrong validator or unexpected confirmation fields")
+    verify.octets(vote["signature"], 3309)
+    return raw
+
+
+def publish_confirmation(path, raw):
+    # Never expose a partial response to the collector. A repeated delivery
+    # can repair a missed transfer but cannot change an existing response.
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            ready = Path(tmp) / "vote"
+            durable(ready, raw)
+            try:
+                os.link(ready, path)
+            except FileExistsError:
+                pass
+            sync_dir(path.parent)
+    info = verify.plain(path)
+    require(stat.S_ISREG(info.st_mode) and info.st_size == len(raw) and path.read_bytes() == raw,
+            "Conflicting public confirmation")
+
+
+def acknowledge(site, release, result, current, approve):
+    """Consume a release event only in the original protected validator job."""
+    signer, subject = result["validator_id"], result["subject_sha256"]
+    require(site.get("outbox") and site.get("confirmation_mirror"),
+            "Configure the original validator outbox and public confirmation mirror")
+    outbox = checked_folder(Path(site["outbox"]))
+    folder = checked_folder(Path(site["confirmation_mirror"]) / signer)
+    require(not outbox.is_relative_to(folder) and not folder.is_relative_to(outbox),
+            "Never publish the protected outbox")
+    target = confirmation_path(folder, release, subject)
+    output = confirmation_path(outbox, release, subject)
+    reserved = output.with_suffix(".reserved")
+    retained = output.exists()
+    if not retained:
+        require(not target.exists() and not reserved.exists() and not output.with_suffix(".signing").exists(),
+                "Prior publication or interrupted confirmation. Reconcile without signing")
+        current()
+        durable(reserved, encode(result))
+        sync_dir(reserved.parent)
+        # The native writer uses create_new. Only promote a complete, successful
+        # result. A crash before promotion leaves the reservation in force.
+        pending = output.with_suffix(".signing")
+        vote = approve(pending)
+        require(vote["subject_sha256"] == subject and verify.octets(vote["signer"]).hex() == signer,
+                "Native confirmation does not match the reviewed event")
+        raw = read_confirmation(pending, signer)
+        current()
+        publish_confirmation(output, raw)
+        pending.unlink()
+    else:
+        require(read(reserved, 4096) == result, "Mismatched confirmation reservation")
+        raw = read_confirmation(output, signer)
+    current()
+    publish_confirmation(target, raw)
+    current()
+    return dict(result, confirmation=str(target), sha256=hashlib.sha256(raw).hexdigest(),
+                reused=retained)
+
+
 def collect_confirmations(mirror, members, release, subject, staging):
     """Snapshot only the current native outbox files. The CLI checks signature and weight."""
     votes = []
     for signer in sorted(validator_id(m) for m in members):
         folder = mirror / signer
-        path = folder / f"{release}-{subject}.json"
-        # The original 64-hex signer and two digests exceed MAX_PATH on C.
-        # Use the full local path. Never shorten a signer or follow a link.
-        if os.name == "nt" and not str(path).startswith("\\\\"):
-            path = Path("\\\\?\\" + str(path))
+        path = confirmation_path(folder, release, subject)
         try:
             require(stat.S_ISDIR(verify.plain(folder).st_mode), "Invalid confirmation directory")
-            vote = read(path, 32 << 10)
+            raw = read_confirmation(path, signer)
         except FileNotFoundError:
             continue
-        require(verify.octets(vote["signer"]).hex() == signer, "Misfiled confirmation")
         copy = staging / f"{signer}.json"
-        durable(copy, encode(vote))
+        durable(copy, raw)
         votes.extend(("--approval", copy))
     require(votes, f"No confirmations for release {release} and subject {subject}")
     return votes
@@ -324,26 +403,37 @@ def activation(args, site, root, directory, issued, info, cfg, env):
     require(progress(site) == head, "Head advanced during prepare")
     require(re.fullmatch(r"[0-9a-f]{64}", subject), "Invalid transition digest")
     result = dict(subject_sha256=subject, height=head["height"] + 1, validator_id=site["validator_id"])
+    event = directory / f"confirm-{subject}.json"
     if args.action == "prepare":
-        return result
+        missing = [key for key in ("outbox", "confirmation_mirror") if not site.get(key)]
+        name = f"NOVOVM-{verify.CHAIN}-confirm-{site['validator_id']}"
+        if args.notify:
+            require(not missing, f"Missing validator configuration: {', '.join(missing)}")
+            checked_folder(Path(site["outbox"]))
+            checked_folder(Path(site["confirmation_mirror"]) / site["validator_id"])
+            require(original(site) == cfg and progress(site) == head, "Stale release event")
+            once(event, encode(result))
+            # The protected job is installed once by the service owner. Its
+            # executable, arguments, plan and identity never come from the feed.
+            command = ([Path(os.environ["SystemRoot"]) / "System32/schtasks.exe",
+                        "/Run", "/TN", name] if EXE else
+                       ["/usr/bin/systemctl", "start", "--no-block", name + ".service"])
+            proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            require(proc.returncode == 0, f"Cannot start original validator job {name}")
+        return dict(result, confirmation_job=name, missing=missing, notified=args.notify)
     bound = [*base, "--director-release", directory / "DirectorRelease.json",
              "--node-binary", package / "bin" / ("novovm-node" + EXE),
              "--release-manifest", package / verify.MANIFEST]
     common = [*profile, "--subject-sha256", subject]
     if args.action == "acknowledge":
-        require("outbox" in site and Path(site["outbox"]).is_absolute(),
-                "Confirmation requires the validator's original protected outbox")
-        # A crash after the protected operation starts is ambiguous. Never
-        # auto-sign again, even if the signature file has not appeared yet.
-        output = Path(site["outbox"]) / (directory.name + "-" + subject + ".json")
-        require(not output.exists() and not output.with_suffix(".reserved").exists(),
-                "Existing confirmation or unresolved reservation: reconcile without signing")
-        durable(output.with_suffix(".reserved"), encode(result))
-        sync_dir(output.parent)
-        vote = run_cli(bound, "approve-private-payment", [*common, "--output", output], env)
-        require(vote["subject_sha256"] == subject and progress(site) == head,
-                "Stale confirmation, do not use")
-        return dict(result, confirmation=str(output), sha256=digest(output))
+        def current():
+            require(read(event, 4096) == result and original(site) == cfg and progress(site) == head,
+                    "No matching prepared event or stale parent")
+
+        def sign(path):
+            return run_cli(bound, "approve-private-payment", [*common, "--output", path], env)
+
+        return acknowledge(site, directory.name, result, current, sign)
     if args.action in ("assemble", "switch") and args.approval:
         require(args.certificate, "Provide a new certificate output")
         votes = [arg for f in args.approval for arg in ("--approval", f)]
@@ -603,6 +693,7 @@ def main():
     cli.add_argument("action", choices=("install", "prepare", "acknowledge", "assemble",
                                         "qualify", "switch", "run", *READER_ACTIONS))
     cli.add_argument("--site", required=True, type=Path, help="Trusted local operator settings")
+    cli.add_argument("--notify", action="store_true", help="Start the original validator job after prepare")
     cli.add_argument("--plan", type=Path, default=Path(__file__).with_name("novovm-v17.json"))
     cli.add_argument("--approval", type=Path, action="append")
     cli.add_argument("--certificate", type=Path)
@@ -613,6 +704,7 @@ def main():
     cli.add_argument("--stop-file", type=Path)
     args = cli.parse_args()
     try:
+        require(not args.notify or args.action == "prepare", "Only prepare may notify validators")
         require(OS and platform.machine().lower() in {"amd64", "x86_64"}, "Unsupported host")
         plan, site = read(args.plan), read(args.site)
         require((not args.approval or args.action in ("assemble", "switch"))

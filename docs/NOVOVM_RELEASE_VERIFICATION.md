@@ -115,8 +115,12 @@ lowercase SHA-256 hex. Do not copy one validator's site to a second machine.
   parent JSON, finalized header proof and payment profile respectively.
   Each requires a companion field with the suffix `_sha256`. Refresh the
   first two from the authenticated chain if the head changes.
-- Only the validator confirmation job needs `outbox`, an absolute,
-  durable, protected directory writable by that original validator.
+- For automatic confirmation set `outbox` to the original private,
+  durable validator journal directory and `confirmation_mirror` to a
+  separate public response spool. Use absolute paths. Provision the
+  subdirectory named by the full `validator_id` under that spool. Grant
+  this validator write access only to its own output directories. Preserve
+  reservations across updates. Never share custody with the distributor.
 
 ### Deployment events
 
@@ -134,9 +138,26 @@ Never authorize a rollback, partial fleet restart or mixed-version run.
    python -IB novovm-upgrade.py prepare --site SITE
    ```
 
-2. After reconciling existing votes and reservations, the authorized
-   validator job can run `acknowledge --site SITE` under the existing
-   protected service identity. This invokes the native validator signer.
+2. The deployment owner provisions a single fixed, on-demand task for
+   each original validator under its own protected service identity.
+   Use the exact `confirmation_job` returned by prepare in Windows Task
+   Scheduler or append `.service` for a systemd oneshot. Use the existing
+   protected runtime and environment, including the original credential
+   binding. The fixed command is
+   `python -IB novovm-upgrade.py acknowledge --site SITE`. Pin absolute
+   interpreter, script and configuration paths under deployment control.
+   Only the deployment owner may change these or start the job. Do not
+   schedule the job for a directory server or a follower.
+
+   Route the release-ready event to `prepare --site SITE --notify` after
+   matching all four preparations and reconciling original journals. Plain
+   prepare remains non-signing. A notification writes the reviewed subject
+   to the protected installation and triggers the preconfigured job with
+   no caller arguments. The job independently derives that subject, invokes
+   the native validator signer once and exports only the public response.
+   Repeated notifications for a completed operation export the identical
+   bytes. A notification is not evidence of a vote. The native assembler
+   checks signatures, release binding and weight.
    Never remove a reservation to retry an interrupted signer. Reconcile the
    original output first. The director does not sign again. Collect the
    original public responses for the same subject. Use the native weighted
@@ -148,7 +169,7 @@ Never authorize a rollback, partial fleet restart or mixed-version run.
 
    For event-driven assembly the UCA coordinator uses a protected local
    `source` directory. Mirror only the public native confirmation from each
-   original outbox, unchanged, under
+   validator's public response spool, unchanged, under
    `<source>/<validator_id>/<release>-<subject_sha256>.json`. Use full lowercase
    hex as returned by prepare or acknowledge. Never mirror reservations,
    credentials or the database. The complete Windows path may exceed 260
