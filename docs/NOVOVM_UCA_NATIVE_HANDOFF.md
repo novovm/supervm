@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 已独立验签 · 仅新目录 prepare，不通知、不排空
+
+C 原站点受信 AOEM 对 3012600 公开原件独立验签，原始 19747 B SHA256 5d1b31729e62f1a0565111f08c5b240f53376a5d17aaffc7e8134c53ca3346e6，director_verified=true，Windows 84 与 Linux 88 全量复验，回执 director-verified-C.json SHA256 f3e4ee02b6fe82315cd24a6d380ba87ad19686a164626bb31ce753b63982f32c。旧版不可套用。
+
+支付交付端沿原通道负责仅向 A/D 传同一完整 Windows ZIP 与 DirectorRelease.json。两件均在 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/，novovm-windows-x86_64-2674b6fd.zip 248749260 B，SHA256 8c40f3074844614fbfec30334b7cf7713def2223fb5e06919fca0818a89ab895。C 盘仅余约 530 MiB，避免两个重复大件，建议分时只读，勿改原 ACL。UCA 负责 B/C/G。A/D 用 06a40a9d 的 scripts/novovm-v17-9c4db871.json 原字节（SHA256 9395be901ae2920c5e918db51391ed2530afee160c8cdbd942dae7338fd7d67f）放在各自独立 fleet-9c4db871/novovm-v17.json，沿原已核脚本 6865bd3b…5f11c，原站点 source 指向新受保护交付目录，fleet_receipts 为独立空目录。原身份、原库、信任输入与防重日志不动。仅 prepare --site，禁 --notify，交 prepare-A.json、prepare-D.json 至各自 To-C/V17-2674b6fd。勿覆盖旧站点、触发旧任务或重签。若头变先停。
+
+C 已并排 prepare 13.700s exit0，H27→28，主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，**规则主体相同但签名绑定发行已变**。prepare-C.json SHA256 fb9cb04ad5bfbcdb1c9bf689ce6793ee1b78b19b163f4b070b1a93adc64179b1，missing=[]、notified=false。尚未获得新确认，不切换。
+
 ### A 原机 2674b6fd Linux 差异包交付回执
 
 2026-12-31 16:53:41 UTC，A 原机将 `linux-delta.tar.gz` 单次交付至 `NOV-Exchange-A/To-C/V17-2674b6fd/`。原件长度 101357521 字节，SHA256 `1681646609a86211a28d8300ee56a4a1493574694d27b8721ee2fdae7248f82c`，共享端回读长度和摘要均一致。包内为原 `bin/` 十件及 `reports/native-identity-runtime-qualification.json`，合计 295923757 字节，逐件与发行清单相符，保留执行位，无目录条目或链接。
