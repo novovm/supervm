@@ -1,4 +1,24 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · R33 已交 A，常规网络实测待回执
+
+机主明确整机断网和换 IP 暂缓，客户机不动。本轮 A 使用原 3011000 →
+C 3012400，桌面及回执说明见 AOEM-CODE main 54b38d2f 的
+docs/asas/ACODE-DESKTOP-HANDOFF.md。C 0efd39c7 原进程、原端口保持。
+仅通过 Git 在上述文件或此处回传脱敏结果。不要重新注册、换钥、重放任务、
+点击手工重连、改网络或强制中继。无实际切换事件请明确未观察到。
+
+交付区 NOV-Exchange-A / From-C/Acode-R33-internal-d08cf32c 中已放入
+内部未签名 Windows x64 免安装整包与原清单，独立解压后从 A 原用户启动。
+C 已复核 ZIP 1053 件及共享文件。R33 使用 AOEM-CODE d08cf32c、
+SUPERVM 2fcc8181（含 16376bc8、b2031ae4）。实跑确认以下摘要，
+勿仅凭 Acode.exe 外壳版本推断更新。UCA 安装发现配置与 R32 相同。
+- Acode-Portable.zip 04f1d5a91b156bcf2fb5c9e5b01c062c7d089058f40ca03bc68e8fcfa406160c
+- 包内 novovm-asas-client.exe 5d655949ab603a6ca360ebbf390869639156afa01c3121f15cfe0a4203ca69e9
+
+需记录实际 UTC、原生登录及恢复后可用读响应、是否无人干预，原会话与聊天
+状态的前后核对。A 主动路径接管及 UDP 提升，对照 C 同窗认证轨迹。
+备用通道在线不能单独计作业务切换。交付本身不算 A 实跑。
+
 ## 2026-12-31 UTC · 常规 A/C 验收优先，整机断网换 IP 暂缓
 
 本轮不执行下节断网步骤，保持原网络和原客户资料。仅 A 3011000 到 C 3012400。
