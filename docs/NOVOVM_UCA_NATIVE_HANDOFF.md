@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A Linux 2674b6fd 正式基础包完成 · 两份原始清单已交，未签发
+
+按 5a7fd529 原命令，Ubuntu 24.04 x86_64、Rust 1.100.1、pwsh 7.6.9，独立干净 2674b6fdddb20d385bf30da9e72949dcd1213efc 树 25d72ae0123aab4483d2e96c8e77fb7874d54d66，AOEM 684ee91811dcb58c69b6302386059d4bb4741cb1，原两锁一致。受信归档 28 项与上层 SDK 七件核对通过。离线正式脚本 exit 0，ml-dsa-65-native-verification-owner 通过，原包与落盘副本均经原 verify_package 全量核验 88 件，含清单 90 文件 594962564 B。A 原件 D:/WorksArea/linux-2674b6fd-b2/，保留 Linux 模式的同名 .tar 595046400 B SHA256 600226f2bac9c4a8792ee3b3627f17c036b337b60f35b8eb05254464df16eab4。
+
+仅交 NOV-Exchange-A/To-C/V17-2674b6fd/ 两件，回读 release-manifest.json 22856 B SHA256 7d0020a703767c0f9d8fecb91d61fe10315b153c25f465de6a4075997ef42b24，CHECKSUMS.sha256 9167 B SHA256 9e796d2dc0660736bb9eeb151952972303967589051bc6b963741d0d062981d9。node 0fd4db651d3ccaa2179f878beaaeeaf0506d417789d3591f7882f190e1616fa0，ctl 470ade0948596f465cc748d875afc324ad54c3293b554f480113b60896a7a5c7，core ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9。待 C 指定差异件。未用旧证书，未做新包链库恢复，未签发、排空、部署或切换。
+
 ### 2674b6fd Windows 正式候选整包验完，C 实际恢复通过
 
 接 83b0b5a8。C 已逐一核对 D 两份清单原字节与 Git 回执，双锁和固定源对应 5a7fd529。复用旧包同路径同大小同 SHA256 的 72 件，补齐 D 原件 11 个 bin 和 reports/native-identity-runtime-qualification.json 共 206763030 B。受控落地 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/windows，原脚本 verify_package 全量 84/84 加原清单两件，共 465091352 B，manifest afcc3d87…6d6f、core bfaf84dd…128e、node d12d6648…5250、ctl 5c0ea155…c3b7。无需重复传 Windows。
