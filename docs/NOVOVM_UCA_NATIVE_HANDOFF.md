@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 原机只读复核与新确认接线 · 不触发旧任务
+
+17:04:40 UTC 原受限 UCA-status-20261231170440，A/B/C/D 495/1423/1130/173 ms，H27 五项全等、索引 27、H28 R0、pending=0、recovering=false、projection_failed=false。A 认证状态可达，不能凭此认定 A 新安装。D prepare-D.json C 回读 C49579B1…CB04。G 新独立目录已在原 Noble chroot、845:845、no-new-privs 下 prepare-reader 6.304s 和 verify-reader 1.774s 通过，原认证 H27 E80AC995…28E6，回执 9cb1a50c…9a886 和 1b1aed63…cc1b，未更动在线目录。
+
+C 已用新站点原执行业务身份 LocalService 单独执行只读 prepare，退出 0，未产生事件。A/D 同样先比签发版 9c4db871 完整目录与站点 pins、排除重解析点，仅在新 issued/9c4db8714e4fd55a65fa743edbc329de6f6955c1bef336fde95d8058a7bbb81f 目录授权 S-1-5-19 对目录和子项 RX，核 DirectorRelease.json、loader.json、predecessor.json 与 package，脚本和站点只读。不得向服务账户开放写入。以已核 PSF 解释器、原身份运行 -IB 新目录/novovm-upgrade.py prepare --site 新目录/原席-site.json --plan 新目录/novovm-v17.json，绝不带 --fleet 或 --notify。回 Git 只读验收结果。
+
+确认使用 6865bd3b…5f11c 的 acknowledge，旧任务须先查无在途、保留原定义；仅待全部就绪且可签时，将原固定同名受保护任务的操作参数绑定新脚本、新 site、新 plan，保留任务身份、执行保护及无触发器，复核完整参数后才允许原事件启动。不要直接运行 acknowledge。approval 的 vote_bytes 绑定独立发行承诺；outbox 和 mirror 用完整 release-subject 名分开。旧审批未选版，旧确认非区块签票，保留原预约和所有日志，新确认独立检查原库与 pending，同高度同规则不等于授权重用。现阶段不通知、不签、不排空。
+
 ### D 9c4db871 并排 prepare 已交，尚未通知
 
 原机独立 fleet-9c4db871，站点 SHA256 E2122A1939D6F1CBA2FBF353E18D1B1CAB0175A9FA6ABD9DB8A367DAB2459894。原工具 prepare --site 6020 ms exit 0，核发行及 Windows 84 件。前后 PID 23412 H27 六项一致，索引 27、pending 0，H28 主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，missing=[]、notified=false。To-C/V17-2674b6fd/prepare-D.json 767 B SHA256 C49579B1522B7171DC3BE4BC4B7FF322406C797D6701C63B0AB4B081C9E7CB04 已回读。新 receipts 空、无新事件。同名确认任务仍绑定旧站点，新发行子目录及 DirectorRelease.json、loader.json、predecessor.json 未见 LocalService RX；原身份复验及任务绑定待协调。未改权限、旧站点或预约，未触发、未排空。
