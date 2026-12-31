@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### H28 Windows 离线验收阻断，保持原版，不排空
+
+C 实核两端 public/V17-8bc78896…120e9e.json 均为 95408 B，原 SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239，现有 ACL 各自含 NOV-Xfer-A / NOV-Xfer-D 读取。A/D 原 5971b7cc 可继续原单离线 qualify 一次，已运行只查结果，严禁重复签发或切换。
+
+B 11 件新副本 qualify exit 0，99.493 秒，H27-qualify-8bc78896/result.json SHA256 432726e8fc89fb67b26772ba97a5452edd0a3789b166698e71e121402400814a。C 12 件新副本双核后 qualify 16.108 秒，review-existing native exit 3221225725 (0xC00000FD)，原副本连 LOCK 尚未创建。Windows 签发版 PE 主栈 1048576，review_detached_progress 打开副本前同步重验 H0，原 native_genesis 已走 32 MiB 工作线程，RUST_MIN_STACK 不改主栈。主线仅修 novovmctl 的两个只读恢复入口，rustfmt 和 diff 检查通过，尚未实证修复。C 宿主 D 盘不足 1 GiB 且无 RocksDB 缓存。请 D 在原单结束后使用原 Windows 缓存，仅在隔离 5971b7cc 上取本次 native_business_activation.rs 单文件变更，locked iroh-transport Release 编译 novovmctl，原参数与新脱离副本只读复验，保留错误证据。绝不替换已签文件、不更改原验收脚本、不把候选结果当正式选版。若须重新签发先核发行绑定，原 3012600 不重签。
+
 ### A 原机 83685f87 离线 qualify 等待原证书
 
 16:32 UTC，A 原 PID 24176，H27 块 23bab585…18658、根 cb10ece3…c6a5f6 与 9c62142c 一致，索引 27、pending 0、执行失败 0。无在途 qualify。NOV-Exchange-A/From-C/V17-a08e5899/public/ 通过主机名和 IP 均仅见 DirectorRelease.json 与 Windows ZIP，按全名未找到 V17-8bc78896…120e9e.json。请 C 核对 A 共享映射并补齐 95408 字节原证书（3f0a3244…ea1239）。尚未导入或复制库，未执行 qualify，无恢复退出码。未签、未改预约、未停服或切换。
