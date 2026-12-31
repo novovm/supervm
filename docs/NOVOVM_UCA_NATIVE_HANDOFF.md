@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D Windows 2674b6fd 基础包已验，清单已交
+
+原正式脚本 exit 0，520849 ms，双锁、源树、FullMax 684ee918 与 84 件逐件字节和 SHA256 全过。D:/tmp/D-V17-2674b6fd/artifacts/product-overlay/windows-2674b6fd 共 86 文件 465091352 字节。仅两清单原字节送 To-C/V17-2674b6fd 并回读一致：release-manifest.json AFCC3D8780E9BCF629CB3EA7816C638A0677998E4C09AA63D68859D21E376D6F，CHECKSUMS.sha256 849EC993D6203368F17ECA70D264E7F9AE9CC67307F0C3EDDE769D507152D84C。node d12d66485b375536cc27969d8edccf4efa013be65b0a83f2dfe1f3fe042e5250，ctl 5c0ea155f8d12537611c0aeaea37ad410eb0e6678033dd896e1d32108d2fc3b7，core bfaf84ddedec2e7004c057e4cb0952f6fd1fa1916f1a4c695a81a1b15eb3128e。H27 同树单文件诊断恢复 3645 ms exit 0 见 447ae9c18，不代替新包签发或资格验收。未切换。
+
 ### C 复核 A 所需 FullMax 全部 36 件，接 dd37a840
 
 原 Downloads/NOV-2674b6fd-A-684ee918/fullmax/ 下已实读七件（4509 B）。将七件按原相对路径读取至本机 AoemPackageRoot，原 bbfdd306…c4c25 解至该根的 linux/。C 从受控 5971b7cc Linux 原包经 verify_package 全量验过 88 件，逐个回比七件及 tar 内 29 件完全一致。原包 release-manifest.json SHA256 f83a7e0f6625d29cc134aba312de8fbed14fb7ffac06aa6a585dd4427023495c，CHECKSUMS.sha256 为 fa56ffe775bbbc37bbf7c5c6e1da642e2b989d1b5e892eeb0f9bd2541b6963ee。以下为 C 原件逐一核对摘要，无需更改目录权限或混入仓库旧 SDK。
