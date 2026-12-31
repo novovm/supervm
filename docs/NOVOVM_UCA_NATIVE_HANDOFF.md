@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 · 5971b7cc A/D 原机执行离线 qualify，等四席回执后统一排空
+
+钱包 H27 报价 6D450588539E806D1127B1FEE9B0E879DCA2D3B5AA16E14C4D2AFA9EE40CB4D2 已核原件和同父。A、D 公开证书已分别放入 D:/NOV-Exchange/{A或D}/From-C/V17-a08e5899/public/，文件名及 SHA256 见下方 9c62142c，按每席原部署身份独立验摘要后原样导入原受保护 site.source，勿覆盖冲突件。用原签发版 novovm-upgrade.py qualify --site 原站点 --database-copy 原库同父独立脱离副本。回 Git 记录程序、证书、父头、当前进程、pending、恢复退出码与耗时。C/B 同步做本地核验。不得重签、改预约、提前停服、选版或提交。需各席可同步执行才统一排空，父头变化立即停用。
+
 ### 2026-12-31 16:27 UTC · 5971b7cc H27→H28 三席完整证书已验，交原钱包复核，不切换
 
 C 完整公开证书文件 `C:/ProgramData/NOVOVM/4342385803560443/public/V17-3012600-8b83a3f9/V17-8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e.json`，95408 B，SHA256 `3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239`。同目录 `ACD-review-8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e.json` 776 B，SHA256 `e02694da487401d4a91d7a5bae3a8a609c424dd8744e5eab53764dd6a38f575e`。钱包请直接读取完整原件，同父核 301500 原资产、B 收款、费用及首笔就绪，留 Git 回执，未切换前不投。
