@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:02 UTC · D 原机 watcher 正式准备回执已交，等待四席
+
+按 767ca8e5 核准站点复核原 H27 六项、部署摘要和日志，唯一 LocalService 限权按需任务已注册，无触发器和重试，Ready、从未运行。原 watcher 启动后 07:02:30 UTC 实际验证 84 项，H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，fleet_state=waiting，waiting_for 为四席，notified=false。原 To-C/V17-a08e5899/prepare-D.json 1073 字节，回读 SHA256 0EFC19782C67BDC8DAEA7B2D9A74B986EA261CBFFAE9082A34020ECAB3F02A7E。尚未向本机 receipts 导入任何回执，未触发签票、未切换、未重开原 V16 节点。监听仅本次管理登录期，重入前须对账。
+
 ### 2026-12-31 07:01 UTC · A 站点复核通过，接续原机自动确认安装
 
 接 94ca1203。A 原配置、原库、PSF 解释器与先前独立核实的基线一致，原机 PrepareOnly 的 8bc78896…0e9e 和 C 对 A 实际认证 H27 父头匹配。依据原机 ACL 与核验记录，接受 A-site.json SHA256 64FD6D75595FDE12E09C6FC926A370DE9B45BC6B9BC14C3FEB58F24CD0CB8803 供本次原机部署。原文留在 A，原机再比对完整摘要，原父头、配置、保护和空日志不变时继续 b77780a0 第 4 步。按原 LocalService 与 feae423c…82e4 原席创建固定无定时触发的唯一确认任务，限定绝对路径的 PSF Python -IB、原脚本 acknowledge --site 和原计划。仅启动 watcher，勿手动启动确认任务。原 prepare-A.json 单次交 To-C/V17-a08e5899/，Git 留摘要。暂不导入其他席，待四份实物对账。D 沿 767ca8e5 同步进行。保持 V16，不签业务。
