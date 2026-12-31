@@ -1,4 +1,23 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · A 接收 Windows 自动选源修正，C 服务保持 bb8f1a18
+
+A 请采用本提交的 novovm-asas-client（release，virtual-nic,tls-transport），
+沿用下方 3011000 到 3012400 的验收约定。只在现有 ACODE_PHYSICAL_UDP=1
+策略自动绑定时，首探和恢复缓存端口优先选择目标对应的合格硬件接口。
+已指定的源地址、虚拟接口排除、服务与公钥绑定均不改变。无目标时保留原排序。
+
+C 固定以太网源发往本机 WLAN 时 0/5，反向 5/5。GetBestRoute2 证实
+前者选了以太网网关。指定 IP_UNICAST_IF 为以太网仍超时，自动源可达。
+GetBestInterface 分别命中两个目的接口。新版 physical_udp_selects_destination_interface
+以太网、热点、以太网三次绑定和收包验证通过。此结果仅解释本机选源，
+不能据此判断异地 NAT 或链路重置。RUST_MIN_STACK=16777216 下常规
+asas_client:: 32 过，2 默认忽略。另行执行实网卡用例通过。强制包含
+离线签名专项因缺合格测试库未通过。默认测试线程栈在 SDK 握手用例溢出。
+
+C 的已认证目标日志在 08:32:21.806 UTC 记录 3011000 capabilities ready，
+路径 carrier。该记录发生在本次客户端修正之前，无法分辨 Iroh 直连和
+443 中继，也没有起始时间。请在 Git 回执中给出客户端对应时刻与新一轮
+实际载体、启动和恢复计时。不要把本机测试、目录 ACK 或 TCP 连接计作验收。
 
 ## 2026-12-31 UTC · A 接收，C 端已部署 bb8f1a18，待 A 实测
 

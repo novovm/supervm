@@ -1120,6 +1120,14 @@ fn bind_asas_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
 fn bind_physical_ipv4<T: std::os::windows::io::AsRawSocket>(
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    bind_physical_ipv4_for(None, create)
+}
+
+#[cfg(windows)]
+fn bind_physical_ipv4_for<T: std::os::windows::io::AsRawSocket>(
+    destination: Option<SocketAddr>,
+    create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::{io, net::Ipv4Addr};
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
@@ -1193,7 +1201,27 @@ fn bind_physical_ipv4<T: std::os::windows::io::AsRawSocket>(
         }
         break;
     }
-    candidates.sort_unstable();
+    // Prefer the destination route only within the original eligible hardware
+    // set. A virtual default route must not defeat physical-only mode.
+    let target = destination.and_then(|addr| match addr {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        _ => None,
+    });
+    let preferred = target.and_then(|ip| {
+        let mut index = 0;
+        // SAFETY: IP Helper receives network-order IPv4 and a live DWORD.
+        let status = unsafe { GetBestInterface(u32::from_ne_bytes(ip.octets()), &mut index) };
+        (status == 0).then_some(index)
+    });
+    candidates.sort_unstable_by_key(|&(metric, index, ip)| {
+        (
+            Some(ip) != target,
+            Some(index) != preferred,
+            metric,
+            index,
+            ip,
+        )
+    });
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for (_, index, ip) in candidates {
         let socket = match create(ip) {
@@ -1329,7 +1357,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
                             == Some(std::ffi::OsStr::new("1"))
                     {
-                        return Ok(bind_physical_ipv4(|ip| UdpSocket::bind((ip, bind.port())))?);
+                        return Ok(bind_physical_ipv4_for(last, |ip| {
+                            UdpSocket::bind((ip, bind.port()))
+                        })?);
                     }
                     Ok(bind_asas_udp(bind)?)
                 },
@@ -1974,7 +2004,16 @@ impl ClientOwnerV1<'static> {
         let first_offer = Instant::now();
         let (link, application, readiness) = paired::open_native(
             config.bind_address,
-            bind_asas_udp,
+            |bind| {
+                #[cfg(windows)]
+                if bind == SocketAddr::from(([0; 4], 0)) && address.is_ipv4()
+                    && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                {
+                    return bind_physical_ipv4_for(Some(address), |ip| UdpSocket::bind((ip, 0)));
+                }
+                bind_asas_udp(bind)
+            },
             key,
             config.server_key.clone(),
             address,
@@ -3804,6 +3843,34 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires two local hardware IPv4 interfaces with gateways"]
+    fn physical_udp_selects_destination_interface() -> std::io::Result<()> {
+        let first = std::env::var("ASAS_TEST_WIRED_V4")
+            .unwrap()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap();
+        let second = std::env::var("ASAS_TEST_HOTSPOT_V4")
+            .unwrap()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap();
+        assert_ne!(first, second);
+        for ip in [first, second, first] {
+            let receiver = UdpSocket::bind((ip, 0))?;
+            receiver.set_read_timeout(Some(Duration::from_millis(500)))?;
+            let dst = receiver.local_addr()?;
+            let sender = bind_physical_ipv4_for(Some(dst), |src| UdpSocket::bind((src, 0)))?;
+            assert_eq!(sender.local_addr()?.ip(), ip);
+            sender.send_to(b"route", dst)?;
+            let mut buf = [0; 8];
+            let (len, from) = receiver.recv_from(&mut buf)?;
+            assert_eq!(from, sender.local_addr()?);
+            assert_eq!(&buf[..len], b"route");
+        }
+        Ok(())
+    }
 
     #[test]
     fn relay_health_skips_a_round_trip_only_for_a_completed_binding_and_queued_read() {
