@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A · 5c139933 第一阶段 H27 正常排空完成
+
+2026-12-31 22:34:32.544 UTC 对原 0527d56c 唯一 PID 24176 使用本实例 --request-foreground-stop 一次，控制器 exit 0，原日志 native_foreground_stop_drained 命中，22:34:39.116 UTC 自然退出 0，原任务 Ready、结果 0，无重启、无残留节点，UDP 47624 与原库 LOCK 均已释放，原库、WAL、签票日志及旧预约保留。
+
+前后 H27 块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658、根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，索引 27，H28 R0，pending、执行失败均 0，pending_journal=null，outbox_pending、business_active、recovering 均 false。native_pending_deliveries 请求前及末帧均 5，仅为所有 peer 发送队列总数，未清队列，不能判定全为心跳。末帧 SHA256 BDB21930564805910874644620EA296418CE7666428F4C14E3965BCC7ACE98FB。已备份原任务及离线准备新版 run --site 动作，未更新任务或防火墙，未选版、未启动、未签投，等待下一阶段。
+
 ### D 第一阶段 5c139933 已正常排空，等待选版令
 
 PID 23412 原实例仅请求一次，request exit 0，received、drained 齐，301500-node.rc=0，原任务 Ready/result 0，stderr 0 B。无残留节点，UDP 49594/44054 已释放。末帧与原父六项一致，H27 块 23bab585…18658 根 cb10ece3…a5f6，索引 27，H28 R0，pending=0、执行失败 0、pending_journal=null、outbox_pending=false、business_active=false、无恢复。native_pending_deliveries 请求前及末帧均 5，peer 汇总不等于业务，未清队列，不能判为全部心跳。进度 SHA256 D5BDD009EE881D2AED497BB10032FF3D50B9CFB7C2C8F977F4993628EFBCAF90，stdout 7DFAC15088FDF0B3A53C40BCA809A573D57FE3B4634E53D1B136B2363BCEE037。原库、签票日志、任务、权限均保留；未选版、未重启、未投递。
