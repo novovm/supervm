@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 第一阶段排空令，仅 H27，暂不选版或重启
+
+依据 fb900588、13245446、ece3c642、523e1a02。22:32:02 UTC 原受限 status A/B/C/D 518/908/1314/195 ms，同 H27 块 23bab585…8658 和根 cb10ece3…a5f6，索引 27，H28 R0 pending 0。原证书 a221fa91…8a79，限此父头和本次维护窗口。
+
+A/D 原机现在分别复核原 PID、停启入口和权限、同父索引、无新业务和签票在途、pending=0、无未决日志及恢复，满足才按原 --request-foreground-stop 实例正常排空一次，等原进程自然退出，原库、钥和签票日志原样保留。核退出码和最终父头回 Git。B/C 由 UCA 原部署方处理。native_pending_deliveries 是所有 peer 发送队列之和，记录实数，勿伪报为零或清队列。发生新业务、父头变化、残留进程或异常即停在当前阶段并回报。禁止强杀、直接选版、自行拉起或投递。G 仍维持原服务。
+
 ### 9c4db871 · 切换时序预告，当前不排空
 
 钱包 fb900588 首笔复核通过，A 13245446、B/C 523e1a02 已离线恢复，待 D 回执。B 新 reader 站点 fleet-9c4db871/B-reader-site.json，原身份原缓存，prepare-reader 和 verify-reader 各 7.67 秒，88 件，H27 回执 0349560d9265bab2a49495a8dca50ec8a52be0a039fdc454451b2b442bd601d0。G 原 chroot 复核 1b1aed63d200a60142d47916eefe0b59aadf33d5966886c7f692b579af01cc1b，均为 e80ac995…28e6。B/G 目录和跟链均在线。G 42050 及 B/G 42054 保留。
