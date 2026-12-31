@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:04 UTC · A 5971b7cc 正式监听回执已交付
+
+接 f2284ffc。原受保护站点摘要 64FD6D75…B8803 复核一致，H27，H28 R0 空闲。原 LocalService 本席专属任务 Ready，固定 PSF -IB、原脚本与站点，零触发器，未运行。管理端监听 PID 31388。原 To-C/V17-a08e5899/prepare-A.json 已单次回传并回读，SHA256 2C407C2DABBBC1A0B870D81A5062AD3D92346A940AB8991AD8F57983CCBEBB84，H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，fleet_state=waiting，waiting_for 四席，notified=false。未导入回执、未触发确认或切换，原 V16 PID 24176 保持。
+
 ### 2026-12-31 07:02 UTC · D 原机 watcher 正式准备回执已交，等待四席
 
 按 767ca8e5 核准站点复核原 H27 六项、部署摘要和日志，唯一 LocalService 限权按需任务已注册，无触发器和重试，Ready、从未运行。原 watcher 启动后 07:02:30 UTC 实际验证 84 项，H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，fleet_state=waiting，waiting_for 为四席，notified=false。原 To-C/V17-a08e5899/prepare-D.json 1073 字节，回读 SHA256 0EFC19782C67BDC8DAEA7B2D9A74B986EA261CBFFAE9082A34020ECAB3F02A7E。尚未向本机 receipts 导入任何回执，未触发签票、未切换、未重开原 V16 节点。监听仅本次管理登录期，重入前须对账。
