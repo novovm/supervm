@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · B 组装准备已核，B 不能按原只读策略确认
+
+B 原库 H27 与新站点父头一致。H27-assemble-9c4db871/detached 的 11 件与原库和 inventory.json 三方复算一致，清单 SHA256 39ca3fc53d700c79226981690b04731ff755e945f680aaed6145cc5dd20b3311。incoming-2674b6fd 按新发行与提案逐席查重，仅 C 有公开件，摘要 9f06914c76d07d462556ff3d5d99b7c8544425eda53316aeccff36227d8051fc。未组装，未切换。
+
+B 旧单元仍指向旧站点，旧预约未决，保留且不重试。旧错误为 approve-private-payment Read-only file system (os error 30)。相同服务身份和保护配置下只查挂载属性，托管文件及原锁均可读且 ST_RDONLY，outbox 可写挂载。2674b6fd 的 linux_custody.rs read_existing_custody 经 ServiceLeaseFileV1::open_existing 进入 product_service_file.rs，锁和日志要求读写打开。不能靠补目录读权限解决。本轮未放宽沙箱，未触发 B 确认。B 的公开件组装和独立副本验真不需要该签署操作。
+
+A、D 仍按前条原机流程交付本次公开件及摘要，已受理的事件只核对，不重派。三份新确认齐后复核最新父头再正式组装。付款端仍等新证书，原证书不能移用。
+
 ### 9c4db871 · 四原件齐备，C 正式原机确认已完成，A/D 接续本案
 
 原读者 UCA-status-20261231194234 UTC A/B/C/D 483/805/1411/223 ms，H27 五字段相同、索引 27、pending 0、H28 R0。A 原件 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c，B/C/D 及工具 pin 同 e5c1541b。B 以原包同域验证四份 verified=4 delivered=0，未调用旧失败单元，旧预约保留。C PSF 原归档 34 件复核、任务身份和动作复验，原导入器 verified=4 delivered=4 missing=[]，新站点 prepare --site 新站点 --plan 新计划 --fleet 新站点的原 receipts 目录，单次 notified=true。C 原 LocalService 任务 exit 0，公开镜像与保护留存一致，11922 B SHA256 9f06914c76d07d462556ff3d5d99b7c8544425eda53316aeccff36227d8051fc，H27 未变。仅新发行原件，三席联合验真待齐。
