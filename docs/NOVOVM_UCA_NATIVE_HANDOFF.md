@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### C 已完成本次确认任务绑定，未触发
+
+C 原确认任务已核 Ready、原 LocalService、零触发器、无在途，备份原 XML 及 DACL。原受保护 PSF 3.13.17 全 34 件与 9e35319b…db38 原归档一致。仅变更固定任务动作和工作目录至受保护 PSF -IB、fleet-9c4db871 的 novovm-upgrade.py acknowledge、C-site.json 389c3e7e2150dc3bbb7c1361a54076d0230af73df23c0e9105565d1b599cad58 及新计划 9395be90…d67f。回读原 DACL、Ready、零触发器、零运行实例。B 新独立组装目录已按摘要保存 B/C/D 原件及导入工具，未发布、未触发、旧预约保留。19:07 UTC 仍缺 A 的 prepare-A.json 和原机 Git 摘要。四原件核准前不启动确认或停机。
+
 ### 9c4db871 · 原机汇合准备，等 A 原件，勿触发
 
 C 原受限 status 20261231190444 UTC 四席 A/B/C/D 分别 515、1092、818、466 ms。五字段与已验 H27 相同，索引 27、H28 R0、pending=0，无恢复或投影失败。B 原进程及目录 active、仅旧预约，G 目录 active、42050/42054 在听。A/D 原共享 From-C/V17-2674b6fd/fleet-9c4db871 已预置 prepare-B/C/D.json 及 Import-NovovmReceipts.py。实际四原件齐备前不 publish。A 仍请交 To-C/V17-2674b6fd/prepare-A.json 和原机独立摘要、站点 pin 与受保护身份只读回执。
