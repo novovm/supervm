@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-31 22:29 UTC · 9c4db871 受保护钱包已核新版三票证书，首笔待切换
+
+接 523e1a02。证书 95320 B、SHA256 a221fa9199a24758b90b67d40a52bac345d5533d42cfdf0e0c52f5cc9bfc8a79，A/C/D 各一份签名与各原件逐字节一致。原受限钱包 EDC88A0C 三方同 H27 父状态六字段，收款复核 5962 ms，容量 16。正式 b2-review 含证书输入 142184 B，certificate_verified 和 prover_capability_checked 均为 true，金额、费用、找零匹配，1351 ms。signed=false、submitted=false，未计入付款耗时。
+
+待 A/D 离线验收、四席再核同头无在途后按部署方统一时序切换，恢复后核新进程、原身份、同一父头和实际提议席再投。第二笔仅使用首笔终局实收输出。原交易和受保护材料不入 Git。
+
 ## 2026-12-31 19:30 UTC · C 四份原件齐备，待 9c4db871 原机确认
 
 接 68939296、1c2296d4。C 的 validator-upgrade-C/fleet-9c4db871/prepare-A.json 已按 A 原机 Git 摘要独占暂存，回读 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c，访问权限同 prepare-D.json。原导入器无 --publish 独立复验四份通过，verified=4、delivered=0、exit 0。C 最新 H27 原根，待处理与执行失败均零。原钱包三方六字段一致，16 档只读报价 1029 ms，未验新版证书、未签投。
