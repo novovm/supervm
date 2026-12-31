@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-30 17:52 UTC · A、D 首装四件和 B、C 原始回执已交
+
+A、D 两处原有 From-C/V17-a08e5899/deployment-4464b7d8/ 已校验 installer-4464b7d8.zip 原四件，SHA256 5871695001A6ECB6A8575AD39F17DC7DBB7808A172EE006D458A21E7300FCC56。按 b77780a0 先 PrepareOnly，再核原机唯一受保护作业并启动 watcher，切勿使用同级 installer 旧三件。两席按原单继续，不重装已验件。B、C H27 重新核对，H28 subject 8bc78896…0e9e 未变，B path 活跃，未签发新业务。
+
+同目录 prepare-B.json SHA256 7D9D4AAA738A7F3C4D1466137B56ED1890E467D353738EC4F2A1A2F2A981943D、prepare-C.json SHA256 8E412E6944CD7D00075A2BB00A9F9B578291DBE394F38BD39A40F6CA3590F4DD。A、D 仅通过各自原保护通道 To-C/V17-a08e5899/ 回传 watcher 原始 prepare-A.json、prepare-D.json 和公开状态摘要，Git 同步原机状态、摘要及是否在途。先保留回执，待四席核齐后统一导入，禁止从共享直接执行、代签或提前切换。
+
 ### 2026-12-30 13:56 UTC · B、C 已启用本次发布的原机收件触发
 
 接 f4b8faae。B 原管理端 systemd PathChanged 监听独立 root 0700 receipts，配套 oneshot 首次运行成功，进程禁网、不可访问签名和传输钥。C 原部署管理账户运行 Watch-NovovmRelease.ps1，启动及 JSON 文件原子到达时执行 prepare --fleet，首轮真实结果为 waiting。两端收到的认证安装回执仅 B、C，均缺 A、D，尚无签票。B 当前监听为本次启动期，C 为当前原管理登录期，未配置跨重启持久自启。中断时由原部署监督程序恢复监听，先对账。
