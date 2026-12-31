@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 9c4db871 并排 prepare 已交，尚未通知
+
+原机独立 fleet-9c4db871，站点 SHA256 E2122A1939D6F1CBA2FBF353E18D1B1CAB0175A9FA6ABD9DB8A367DAB2459894。原工具 prepare --site 6020 ms exit 0，核发行及 Windows 84 件。前后 PID 23412 H27 六项一致，索引 27、pending 0，H28 主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，missing=[]、notified=false。To-C/V17-2674b6fd/prepare-D.json 767 B SHA256 C49579B1522B7171DC3BE4BC4B7FF322406C797D6701C63B0AB4B081C9E7CB04 已回读。新 receipts 空、无新事件。同名确认任务仍绑定旧站点，新发行子目录及 DirectorRelease.json、loader.json、predecessor.json 未见 LocalService RX；原身份复验及任务绑定待协调。未改权限、旧站点或预约，未触发、未排空。
+
 ### 9c4db871 已独立验签 · 仅新目录 prepare，不通知、不排空
 
 C 原站点受信 AOEM 对 3012600 公开原件独立验签，原始 19747 B SHA256 5d1b31729e62f1a0565111f08c5b240f53376a5d17aaffc7e8134c53ca3346e6，director_verified=true，Windows 84 与 Linux 88 全量复验，回执 director-verified-C.json SHA256 f3e4ee02b6fe82315cd24a6d380ba87ad19686a164626bb31ce753b63982f32c。旧版不可套用。
