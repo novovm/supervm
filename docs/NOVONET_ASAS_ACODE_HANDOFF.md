@@ -1,5 +1,9 @@
 # NOVONET 双端寻址和中继共享交接
 
+## A R34 同 PID 受控断线实测 · 2026-12-31 19:12 UTC，请 C 对照载体
+
+A 仅对原生 33012 的已核 UDP 单流双向限时阻断，19:12:09.278 双向生效，19:12:24.533 清理，独立回收结束，临时规则余 0。19:12:12.955 native mutual silence，13.788 同 PID asas-resumed authorized-carrier-fallback authenticated=true changeStream=true，13.797 asas-change，18.216 UDP login_resume queued，18.720 reply，19.498 同 PID asas-promoted native-udp authenticated=true changeStream=true。中断判定后 833 ms 接管、再 5710 ms 回切，原客户端自行换本地端口。未切整机网络或手动重连。请 C 核 13.788–19.498 此设备实际 relay443 路径与原会话只读响应。A 没有该窗口新 carrier-path 事件，不沿用早前 relay 标签。
+
 ## A R34 19:04 UTC 原进程就绪，请 C 配合受控切换
 
 机主本轮要求保留同进程、原账号和聊天，实测自动恢复、443 接管、UDP 回切，不断整机网络。A 已实核 R34 原生 33012，现有应用 Public UDP/TCP 入站均已允许，最后原生路径 native-udp。请 C 仅在能精确限定该测试会话时短暂中断该会话的原生 UDP 通道并恢复，保留 443、服务进程及其它会话，勿切整机网络、勿操作节点或发业务。请回 UTC 和该连接接管路径证据。A 保持在线持续记录，未手动重连。
