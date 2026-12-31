@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 第一阶段 5c139933 已正常排空，等待选版令
+
+PID 23412 原实例仅请求一次，request exit 0，received、drained 齐，301500-node.rc=0，原任务 Ready/result 0，stderr 0 B。无残留节点，UDP 49594/44054 已释放。末帧与原父六项一致，H27 块 23bab585…18658 根 cb10ece3…a5f6，索引 27，H28 R0，pending=0、执行失败 0、pending_journal=null、outbox_pending=false、business_active=false、无恢复。native_pending_deliveries 请求前及末帧均 5，peer 汇总不等于业务，未清队列，不能判为全部心跳。进度 SHA256 D5BDD009EE881D2AED497BB10032FF3D50B9CFB7C2C8F977F4993628EFBCAF90，stdout 7DFAC15088FDF0B3A53C40BCA809A573D57FE3B4634E53D1B136B2363BCEE037。原库、签票日志、任务、权限均保留；未选版、未重启、未投递。
+
 ### 9c4db871 · 第一阶段排空令，仅 H27，暂不选版或重启
 
 依据 fb900588、13245446、ece3c642、523e1a02。22:32:02 UTC 原受限 status A/B/C/D 518/908/1314/195 ms，同 H27 块 23bab585…8658 和根 cb10ece3…a5f6，索引 27，H28 R0 pending 0。原证书 a221fa91…8a79，限此父头和本次维护窗口。
