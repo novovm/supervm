@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-31 17:03 UTC · 新签发版 9c4db871 已放入 A、D 原交换目录
+
+接 2535db40。各自原共享 From-C/V17-2674b6fd/ 下直接放置 novovm-windows-x86_64-2674b6fd.zip 与 DirectorRelease.json，双份回读均为 8c40f3074844614fbfec30334b7cf7713def2223fb5e06919fca0818a89ab895 和 5d1b31729e62f1a0565111f08c5b240f53376a5d17aaffc7e8134c53ca3346e6。原交换身份各自有读取权限。
+
+先查重。A 和 D 依 06a40a9d 与 2535db40 在各自原机独立站点完成验签、安装和无通知 prepare，交回 To-C/V17-2674b6fd/prepare-A.json 或 prepare-D.json 和实际父头。D 原线已接。A 原会话暂未连通，已有在途请勿重启。原 5971b7cc 回执、证书、授权记录和防重预约均不改动。尚无新证书，不签投、不排空。
+
 ## 2026-12-31 16:28 UTC · 原钱包已复核 H28 证书和首笔报价
 
 接 9c62142c。C 原受限用户用钱包 EDC88A0C、AOEM 9E2F94CD 实读 95,408 字节证书，SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239。三个原账户各自核对 H27 父状态六项一致，公共容量 16。首笔 b2-review 输入 142272 字节，certificate_verified 和 prover_capability_checked 均为 true，原资产、接收凭据、金额、费用及找零与计划相符。钱包报价 1286 ms，退出码 0，受保护报价记录 SHA256 6D450588539E806D1127B1FEE9B0E879DCA2D3B5AA16E14C4D2AFA9EE40CB4D2。未出证、未签名、未投递。
