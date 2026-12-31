@@ -100,3 +100,39 @@ desktop installer changes. Only existing device grants and health requests.
   stopped at 9801 ms before server attach. The 3 s goal was missed.
   UDP handshakes completed at 2856/2559 ms and login at 4130/3577 ms.
   The second process launch did not exercise an IP change.
+- At 07:15 UTC the instrumented client authenticated over the relay in
+  6328 ms, opened Wintun at 6501 ms and answered the challenge at 8063 ms.
+  It had already emitted seven ready packets. Only six virtual packets had
+  entered the transport queue by exit, and the service only saw ready tags.
+  A successful adapter write alone cannot establish a two-way exchange.
+  Send one client opener per channel, leaving challenge retries to the
+  service. This preserves the original deadline and the pinned socket pair.
+- The single-opener Windows client (delta SHA-256
+  0A94169FAE51672B3298851CAD068154D405A5B2A4C372D0B41D3FDA3E779C90
+  against e520c9bf) and the above two-initiator service completed both
+  forced relay connections. Each host used a real Windows adapter. The
+  service received virtual replies at 07:20:21.644 and 07:21:24.951 UTC,
+  before the respective login_begin. Client elapsed milliseconds:
+
+  | Launch | Virtual pair ready | Login complete | Capabilities |
+  | --- | ---: | ---: | ---: |
+  | First | 8735 | 10919 | 11888 |
+  | After idle | 8338 | 10415 | 11361 |
+
+  Both selected relay for login. First launch promoted to native UDP at
+  14940 ms. Cold relay establishment alone exceeded the 3 s target.
+  A forced relay start does not exercise a real UDP outage.
+
+The original R25 desktop stayed open for a separate test. Only the ASAS
+listener was restarted with a different physical interface. No system route,
+firewall, or DHCP settings changed. The underlying relay may still use the
+OS default route. This test does not simulate a complete ISP outage.
+
+- Ethernet to hotspot: R25 interruption to ready 22665 ms via fallback.
+- Hotspot to Ethernet: native client exit to relay ready 16347 ms, then
+  another 3352 ms to native UDP. These intervals have different start events.
+- Supervisor restart to observed listener readiness was 13252/12227 ms.
+  Replacing the entire service tears down both carriers. These figures
+  cannot qualify live in-process migration, or the new desktop package.
+  Retain the authenticated relay during a listener change and validate
+  replacement UDP before switching. Existing session checks still apply.

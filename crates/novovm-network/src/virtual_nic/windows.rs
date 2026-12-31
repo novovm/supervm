@@ -90,12 +90,22 @@ pub(crate) async fn probe(pair: Pair, client: bool, binding: [u8; 32]) -> Result
     let mut packet = [0u8; 33];
     packet[1..].copy_from_slice(&binding);
     packet[0] = if client { 0 } else { 1 };
+    // Open the local UDP flow once. Repeating ready packets faster than
+    // the carrier can drain them strands the challenge reply behind them.
+    // The service retries its challenge, including after a lost opener.
+    if client {
+        ensure!(
+            socket.send(&packet).await? == packet.len(),
+            "short NIC opener"
+        );
+        nic_event("opener-sent");
+    }
     let mut retry = tokio::time::interval(PULSE_INTERVAL / 6);
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     nic_event("bound");
     loop {
         tokio::select! {
-            _ = retry.tick() => {
+            _ = retry.tick(), if !client => {
                 ensure!(socket.send(&packet).await? == packet.len(), "short NIC probe");
                 nic_event("probe-sent");
             }
