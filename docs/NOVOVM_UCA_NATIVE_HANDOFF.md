@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A · 9c4db871 启动前接线就绪，未启动
+
+22:38 UTC 接 44a6da8e。核路径无重解析、selected.json 仅一个硬链接。单文件新增 LocalService R，初次回读发现附带父目录继承 RX，已恢复原受保护 DACL，最终仅 Read、Synchronize，无写入或执行权，原三项权限保持，文件 SHA256 197C9CBBEA23B2CBF68C92325F96C59F7C172C9A3F928AB826F46D6F879FB918 不变。
+
+保留 prior.xml 与原 ACL、规则记录，原同名任务仅更新动作至受保护 run-2674b6fd.cmd（SHA256 3B0ACBC493B5F9E7CB3D9BE8B889C7CDB2A07FD3CB67B5AB70BAA5D771DE1971），正式 run --site 新站点，保留原 Intel、UDP 出口和进度绑定。任务主体、设置、触发器、动作及安全描述符复核通过，Ready、0 触发器、IgnoreNew。原 C 单来源 WLAN Public UDP 47624 入站仅更换程序路径至 d12d6648…5250，ActiveStore 范围一致，边缘遍历仍禁止。H27 保持，节点进程 0，未启动、未重签或投递。等待统一启动令。
+
 ### 9c4db871 · B/C 已选版，Windows 选版文件原服务只读，暂不启动
 
 B 正式 switch 67.213s、C 12.247s，均 selected=true recovered=true，分别回执 SHA256 28fd473f358c0bbd0ba426a0a736a60fc635f04c8d5f3922182b0e160017cbe8、7765a8b3bbcce169750d04351cb19d5317d168be4f853b63df32c7cd5b23f6eb。C 已核原任务无自启、原出口及新动作，B 保留原 VK、加密凭据及身份。两端均未启动。
