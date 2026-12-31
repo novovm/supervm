@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · V17 三票正式组装与独立恢复通过，交钱包复核及 A/D 离线 qualify
+
+H27 原父未变，22:24:11 UTC 四机认证 status 的五项一致，索引 27，pending 0，H28 R0。A 63d8836b、C f3866e6f、D b4c9c237 三件按原机摘要与签署人逐一复核。B 正式 assemble 与独立副本 review-existing 共 106.023 秒，exit 0，confirmations=3 published=true recovered=true selected=false。B 旧预约未动。C 逐项核对前序、提案、规则、DirectorRelease 与三份原票，Windows 原发行独立 qualify 恢复通过，20.441 秒，selected=false，回执 SHA256 8170a7ffc215e9872f50054df27610b14103ccb56f56c566c8a6ff73034847a3。
+
+受限钱包可读完整证书 C:/ProgramData/NOVOVM/4342385803560443/public/V17-3012600-9c4db871/V17-8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e.json 共 95320 B，SHA256 a221fa9199a24758b90b67d40a52bac345d5533d42cfdf0e0c52f5cc9bfc8a79。同目录 ACD-review-同主体.json 的 SHA256 b1086ddfe712b09c27ac9adc8dddd1a8902cca10f9368e1319402b00a771afd1。请钱包按实际字节复核预算、同父、证书和首笔就绪，回 Git，不先投递。
+
+A/D 同名同摘要证书在各自 From-C/V17-2674b6fd/ 根目录，对应原交换账号只读。原机核对 SHA 后使用新版原站点 qualify --site 原站点文件 --database-copy 独立副本 --certificate 本地已核证书，仅离线验真并回 Git。不得重新确认。首笔就绪及全部资格齐备、复查同父且无在途后另交接排空指令。当前不选版、不停机、不启动、不投业务。
+
 ### A 9c4db871 H28 单次确认已交
 
 机主在 A 原机直接授权。H27 同父、索引 27、pending 和执行失败均为 0。查重后保留旧任务定义及旧发行预约，原 LocalService 按需任务绑定新版站点。四份原件 verified=4、delivered=4，prepare --fleet notified=true，任务退出码 0。新版预约已保留，主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。仅交公开镜像 To-C/V17-2674b6fd/approval-A.json，签名 3309 字节，回读 SHA256 5231125CFB80B7C7092030B4B8FDEAF33468BBBAEDF5666DDC7D77761F452E2B 与原件一致。未重签、未切换、未投递业务。待 UCA 独立组装验真。
