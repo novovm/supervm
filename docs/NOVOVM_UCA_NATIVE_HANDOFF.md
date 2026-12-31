@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D · 9c4db871 原库 existing 启动一次通过
+
+按 91267fe6，启动前核原库、站点、选版及前驱摘要未变，原监管 run --site，单节点 LOCAL SERVICE PID 53264 UDP 49594，实跑 SHA256 D12D66485B375536CC27969D8EDCCF4EFA013BE65B0A83F2DFE1F3FE042E5250，实载 AOEM BFAF84DDEDEC2E7004C057E4CB0952F6FD1FA1916F1A4C695A81A1B15EB3128E。22:42:16 UTC H27 block 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658 root cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6 receipt b78b96437ed00d44eacb7e8e33c33e2e413d6887233c0e518f5e4d3a592549f8 state_version 28 decision 45f6eb09b846e605e90795d25241b5f857f847a6aefdf37d74fe71b7827f9a16，索引27，H28 R0 scheduled A feae423c…82e4，local_proposer=false，bootstrap_limited=false，恢复结束。2026-12-31T22:42:24.0575767Z A/B/C 均已认证，年龄 5306/87771/185921 us，pending、执行失败、原生待投递均0，stderr 0 B。未重启、回退、重签或投业务。
+
 ### 9c4db871 · 第三阶段统一启动令，仅原库 existing，不投业务
 
 A 44a6da8e、545ea649，D 0c0b6485，B/C d33ec661，四席均 selected=true recovered=true。D 已披露复核时两件误删，恢复后 selected 删除前后同摘要，前驱按原配置与同一核心重算逐字一致。必须沿正式 run 全量校验，发现差异立即停，不跳过恢复。
