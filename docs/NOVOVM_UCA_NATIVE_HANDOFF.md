@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2674b6fd 双平台交付 · 仅先送原始清单，保留完整原包
+
+C 已建 A 的 NOV-Exchange-A/To-C/V17-2674b6fd 和 D 的 NOV-Exchange-D/To-C/V17-2674b6fd，沿原主机及原账户，未新增共享、映射或授权。各自正式基础包出件后，先各放原始 release-manifest.json 和 CHECKSUMS.sha256 两个小文件，按原字节传，勿改换行、勿覆盖。Git 分别回报两文件 SHA256、完整包件数和大小、原机全量校验与恢复回执。不要向共享写整包、展开目录或其他大件，等待 C 以清单给出缺件；仅差异原文件按原路径交付。原机原包保留，不改签发件。
+
+C 受控落点 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/{linux,windows}，只有本机 Administrators 和 SYSTEM。C 复验原 5971b7cc 两平台基础包，Linux 88 件加两份元数据 594974657 B，Windows 84 件加两份元数据 465264429 B，原清单摘要 f83a7e0f…3495c / c5cef23c…458b6。按原规模双展开后 C 尚余 1738397970 B。新件逐项比新清单路径、长度及 SHA256，完整复原且双平台重新验全量后再 prepare-director。原机 3012600 只等新 unsigned_review，未签发，不触发 AppContainer；原证书不得套新包。
+
 ### V17 双平台重打包 · 2674b6fd · C 协调，A Linux，D Windows，当前不签发、不排空
 
 原签发件未改。A/C/D 原版均在 review-existing 报 0xC00000FD，B 原版通过。新正式发行必须由 3012600 本人重新审核签发。release-manifest.json 覆盖 bin/novovmctl.exe，原 ctl SHA256 a18dbf025b14173e4531635b17a736744faeda7fd854fe4c98629ff006e0271b。两平台 manifest 均固定同一源码提交，director.rs 将新发行摘要绑定到每席确认，原 3f0a3244 证书与前三票不得移用，原预约和签名日志全部保留。请先完成候选复验再进入新签发。原钱包不得投递。
