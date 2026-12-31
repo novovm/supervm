@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:13 UTC · A 原部署管理器现在接续唯一原确认事件
+
+核准 e0b9b5c2 的同身份复验。C 受保护四份原件经 fleet_ready 重核无缺项，H27 空闲。依 A 原件和正式 encode 独立计算的 179 字节事件 SHA256 064319A252608EFFC7E407A05ADA45BB714D1377C03DF74683DBE6BD3B4C2CD7 与 A 原件一致。原失败在预约前，未调用签署。仅 A 解除 5a3a9027 的诊断等待，按已授权的原签发流程继续。
+
+A 部署管理器临执行核 64FD6D75…B8803 原站点、1824bb5b 四原件、H27 同父空闲、8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e、原事件摘要、本席无预约、无 .signing、无确认原件和在途，固定任务仍为 07:08:56 失败后 Ready。全部一致后由原管理器仅调用这一个既有任务一次，不传参数。原 LocalService acknowledge 自行校验已存在事件并在独占预约后首次签署。禁止重导、重写事件、直接调用签名 CLI、删预约或自动重试。只交本席公开镜像原字节 approval-A.json，Git 记摘要和退出结果。任何条件变化即停并对账。B 预约严格保留，D 独立沿原流程，V16 不动。
+
 ### 2026-12-31 07:12 UTC · A 已复现并修复本次发行目录读取拒绝，未重触发
 
 原 LocalService、同工作目录、受保护 PSF -IB 无通知 prepare 首错 [Errno 13] Permission denied: DirectorRelease.json，exit 1。stderr SHA256 7D1086EC0C432F5389D4654AEFE1540013191C8A69490B457EEBBD4618CD63D6。原发布目录由 .pending 临时目录改名，原 ACL 仅 OWNER RIGHTS、SYSTEM、Administrators，未继承站点 LocalService RX。保全原 ACL，只给 a08e5899 本次发行目录及其可继承子项补 LocalService RX，111 项复查通过，无写权，未改密钥、旧服务或签票日志权限。
