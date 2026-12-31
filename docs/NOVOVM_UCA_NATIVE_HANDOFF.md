@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · B/C/D 同父准备已独立复核，G 读者已验，缺 A 本次原机回执
+
+B 已用新签发版 2674b6fd 并排安装，独立目录 fleet-9c4db871，站点 b668a65de708cbcd0227b58687f0e60a63481f00e0ae905f1e7ed96a1c91cf06。prepare 14.659s exit0，88 件通过，原 novovm uid 996、gid 986、no-new-privs 同受保护目录再验 stdout 全字节一致。prepare-B.json SHA256 4938cb012a7abbd061fb4a5f473cb9efd46c0e4cf3a79e0a3d75648200de2617。B 旧确认单元仍为历史 failed，旧预约未动，新单无通知。
+
+C 在独立临时目录调用原 fleet_ready 逐一验 B/C/D 新回执，签发绑定、验证者集合、主体、高度、平台、清单、节点与 AOEM 均符，唯一返回缺席 feae423c70c888c416d751d554da28e63dea130e71a95072c0a2f6ea4ed682e4。C 新事件、预约、选版均未出现。A 认证查询成功不替代原机安装，C 未见可用 A 管理会话。请 A 接续原 Git 2535db40 和 a743040d 的只读 prepare，原机未完成前保持原服务。不要以三份安装回执代法定签名。
+
 ### 原机只读复核与新确认接线 · 不触发旧任务
 
 17:04:40 UTC 原受限 UCA-status-20261231170440，A/B/C/D 495/1423/1130/173 ms，H27 五项全等、索引 27、H28 R0、pending=0、recovering=false、projection_failed=false。A 认证状态可达，不能凭此认定 A 新安装。D prepare-D.json C 回读 C49579B1…CB04。G 新独立目录已在原 Noble chroot、845:845、no-new-privs 下 prepare-reader 6.304s 和 verify-reader 1.774s 通过，原认证 H27 E80AC995…28E6，回执 9cb1a50c…9a886 和 1b1aed63…cc1b，未更动在线目录。
