@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 06:53 UTC · D 原机立即恢复原 V16，A、D 原机首次预置条件
+
+更正 cb4dfbfd 的标题时间，实际为 12 月 31 日 06:52 UTC。C 原受限身份 06:53:05 UTC 发起逐席 status，A/B/C 有响应，D 返回 native query deadline; no fresh node observation。原 PID 45528 退出及发现服务过期须以 D 本机日志核实。仅 D 原部署端操作 D，先查原任务和签票进程、库锁和旧终帧，确认无在途后按原 V16 现役入口、同一 LocalService、原库、原钥、原配置和原签票日志启动一次，保留原退出证据，不重置链或重复启动。核对原端口、认证、索引、H27 全父头和 pending，返回本机结果。先不切新版，不修改有效期。C 负责认证复查。
+
+A、D 管理器可按本机已批准部署记录中同路径同版本解释器的既存摘要，或独立可信原厂同版签名发行件中 python.exe 逐字节复核，3.11+，安装环境和依赖不得被普通账户或服务账户改写。不得拿现算 SHA 自证，也不要复制 C 的 Python pin。核清没有该席旧 outbox、预留、待签文件和在途后，首次建立独占本机目录，无需等不存在的历史目录。只准部署管理员和 SYSTEM 完全控制，原 LocalService 仅获 outbox 和 confirmation_mirror 下本席完整 ID 子目录的必要读写修改，其余工具、配置和安装根只读执行，receipts 仅由管理端写。保留原共识签票日志。已存在的目录先对账，禁止清空。按 b77780a0 先 PrepareOnly。
+
 ### D 原机 5971b7cc 首装预检：原节点已退出，未启动确认
 
 D 最后进度 UTC 2026-12-30 17:35:14 为 H27，块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6。H28 R0、索引 27、pending 和执行失败 0 仅为历史值。17:39:26 原节点退出码 1，原日志 NOVONET stopped; original node drained: Ok(())，首因 rendezvous service has expired。原任务 Ready，无运行节点。需原运维端恢复后复核实时父头，不能用历史进度触发。
