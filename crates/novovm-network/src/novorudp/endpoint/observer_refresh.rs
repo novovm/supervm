@@ -79,7 +79,7 @@ pub(super) struct Refresh {
 }
 
 // Only failed listener rounds need a candidate snapshot. Never start another
-// handshake while the first is active, even if the directory changes.
+// round while the first is active, even if the directory changes.
 struct ListenerRetry {
     peers: [NativePeer; 2],
     delay: Duration,
@@ -90,6 +90,7 @@ struct Round {
     leases: Option<[NativeRecoveryLocatorV1; 2]>,
     peers: [NativePeer; 2],
     first: Option<SocketAddr>,
+    partner: Option<Attempt>,
     attempt: Attempt,
 }
 
@@ -287,6 +288,16 @@ impl NativeEndpoint {
         wall_ms: u64,
         now: Instant,
     ) -> Result<Attempt> {
+        self.start_witness(peer, wall_ms, now, None)
+    }
+
+    fn start_witness(
+        &mut self,
+        peer: &NativePeer,
+        wall_ms: u64,
+        now: Instant,
+        partner_of: Option<usize>,
+    ) -> Result<Attempt> {
         let address = NativeRoute::Udp(peer.address);
         let id = peer_id_from_mldsa65_public_key_v1(&peer.key);
         // Borrow an established authenticated route without changing its owner.
@@ -307,7 +318,8 @@ impl NativeEndpoint {
             });
         }
         ensure!(
-            self.observation_peer.is_none()
+            self.observation_peer == partner_of
+                && self.observation_partner.is_none()
                 && !self.sources.contains_key(&address)
                 && !self.reconnect_source_in_use(address)
                 && !self
@@ -349,7 +361,11 @@ impl NativeEndpoint {
             },
             address,
         )?;
-        self.observation_peer = Some(handle);
+        if partner_of.is_some() {
+            self.observation_partner = Some(handle);
+        } else {
+            self.observation_peer = Some(handle);
+        }
         Ok(Attempt {
             peer: handle,
             deadline: now + ATTEMPT,
@@ -361,8 +377,13 @@ impl NativeEndpoint {
 
     pub(super) fn end_observation_peer(&mut self, peer: usize) {
         if self.observation_peer == Some(peer) {
-            self.sources.retain(|_, handle| *handle != peer);
+            let partner = self.observation_partner.take();
+            self.sources
+                .retain(|_, handle| *handle != peer && Some(*handle) != partner);
             self.peers.remove(&peer);
+            if let Some(other) = partner {
+                self.peers.remove(&other);
+            }
             self.observation_peer = None;
         }
     }
@@ -394,6 +415,14 @@ fn eligible_sources(
                 && p.address.is_ipv4() == local.is_ipv4()
         }))
     .then_some((peers, leases))
+}
+
+// Signed discovery leases sort before probe hints. Promotion can swap
+// positions without replacing either independent, currently authorized peer.
+// Configured leases are still compared in order by the caller.
+fn same_witness_pair(a: &[NativePeer; 2], b: &[NativePeer; 2]) -> bool {
+    let same = |x: &NativePeer, y: &NativePeer| x.key == y.key && x.address == y.address;
+    (same(&a[0], &b[0]) && same(&a[1], &b[1])) || (same(&a[0], &b[1]) && same(&a[1], &b[0]))
 }
 
 impl Refresh {
@@ -522,11 +551,7 @@ impl Refresh {
                 return;
             };
             if let Some(last) = &self.retry {
-                if !last.peers.iter().all(|old| {
-                    peers
-                        .iter()
-                        .any(|p| p.key == old.key && p.address == old.address)
-                }) {
+                if !same_witness_pair(&last.peers, &peers) {
                     self.retry = None;
                 } else if now < last.due {
                     if let Some(open) = &endpoint.open {
@@ -540,10 +565,28 @@ impl Refresh {
                 self.failed(endpoint, now, peers, 0);
                 return;
             };
+            // Overlap the two independent handshakes on this listener's
+            // original socket and wire budget. Keep one round and challenge
+            // the second peer only after rechecking both approved sources.
+            let partner =
+                if !self.is_configured() && endpoint.observation_peer == Some(attempt.peer) {
+                    match endpoint.start_witness(&peers[1], wall_ms, now, Some(attempt.peer)) {
+                        Ok(other) => Some(other),
+                        Err(_) => {
+                            endpoint.end_observation_peer(attempt.peer);
+                            self.trace_listener(1, "start_failed");
+                            self.failed(endpoint, now, peers, 1);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
             self.round = Some(Round {
                 leases,
                 peers,
                 first: None,
+                partner,
                 attempt,
             });
             return;
@@ -575,9 +618,7 @@ impl Refresh {
             && !attempt.answered_reverse
             && attempt.sent.is_some()
             && eligible_sources(&self.source, self.local, wall_ms).is_some_and(|(peers, leases)| {
-                leases == round.leases
-                    && peers[index].key == expected.key
-                    && peers[index].address == expected.address
+                leases == round.leases && same_witness_pair(&peers, &round.peers)
             })
         {
             attempt.answer_reverse(endpoint, frames);
@@ -585,7 +626,8 @@ impl Refresh {
         let mut observed = None;
         frames.retain(|frame| {
             if frame.peer() != attempt.peer {
-                return true;
+                // A speculative witness cannot deliver application frames.
+                return endpoint.observation_partner != Some(frame.peer());
             }
             if now < attempt.deadline {
                 if let Some(session) = attempt.sent {
@@ -599,22 +641,21 @@ impl Refresh {
             endpoint.observation_peer != Some(attempt.peer)
         });
         if let Some(address) = observed {
-            endpoint.end_observation_peer(attempt.peer);
             let approved = eligible_sources(&self.source, self.local, wall_ms).is_some_and(
                 |(approved, leases)| {
-                    leases == round.leases
-                        && approved
-                            .iter()
-                            .zip(&round.peers)
-                            .all(|(a, b)| a.key == b.key && a.address == b.address)
+                    leases == round.leases && same_witness_pair(&approved, &round.peers)
                 },
             );
             if !approved {
+                endpoint.end_observation_peer(attempt.peer);
                 self.trace_listener(index, "sources_changed");
                 self.state.store(None);
                 self.failed(endpoint, now, round.peers, index);
                 return;
             }
+            let partner = endpoint.observation_partner.take();
+            endpoint.end_observation_peer(attempt.peer);
+            endpoint.observation_peer = partner;
             if let Some(first) = round.first {
                 if first != address {
                     self.trace_listener(index, "mapping_mismatch");
@@ -636,9 +677,13 @@ impl Refresh {
                     ),
                     expires: now + SAMPLE_LIFETIME,
                 }));
-            } else if let Ok(attempt) =
-                endpoint.start_observation_peer(&round.peers[1], wall_ms, now)
-            {
+            } else if let Ok(mut attempt) = match round.partner.take() {
+                Some(other) => Ok(other),
+                None => endpoint.start_observation_peer(&round.peers[1], wall_ms, now),
+            } {
+                if now < attempt.deadline {
+                    attempt.send_challenge(endpoint);
+                }
                 self.trace_listener(0, "observed");
                 round.first = Some(address);
                 round.attempt = attempt;
@@ -714,35 +759,59 @@ mod tests {
         assert!(listener.observation_peer.is_some());
         // The first poll installs the temporary peer. Drive the normal
         // handshake sender on subsequent polls, as the listener loop does.
-        witnesses[0].set_nonblocking(true)?;
-        loop {
-            let elapsed = start.elapsed();
-            ensure!(
-                elapsed < ATTEMPT,
-                "paired witness did not receive the handshake"
-            );
-            listener.poll(wall + elapsed.as_millis() as u64, start + elapsed, 16)?;
-            match witnesses[0].recv_from(&mut [0; 2048]) {
-                Ok((_, source)) => {
-                    assert_eq!(source, paired);
-                    break;
+        assert!(listener.observation_partner.is_some());
+        assert_eq!(listener.peer_count(), 0);
+        // Neither observer answers. Both must see the same bound source
+        // before the first handshake times out.
+        for witness in &witnesses {
+            witness.set_nonblocking(true)?;
+            loop {
+                let elapsed = start.elapsed();
+                ensure!(elapsed < ATTEMPT, "paired handshake not received");
+                listener.poll(wall + elapsed.as_millis() as u64, start + elapsed, 16)?;
+                match witness.recv_from(&mut [0; 2048]) {
+                    Ok((_, source)) => {
+                        assert_eq!(source, paired);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) => return Err(e.into()),
             }
         }
         let next = UdpSocket::bind("127.0.0.4:0")?;
         let replacement = next.local_addr()?;
         listener.replace_paired_ipv4(&original, next, &mapping)?;
         assert!(listener.observation_peer.is_none());
+        assert!(listener.observation_partner.is_none());
+        assert!(listener.peers.is_empty() && listener.sources.is_empty());
         let refresh = listener.observer_refresh.as_ref().unwrap();
         assert!(refresh.round.is_none() && refresh.retry.is_none());
         assert_eq!(refresh.local, replacement);
         assert!(state.current(wall, Instant::now()).is_none());
         assert_eq!(listener.local_addr()?, primary);
         Ok(())
+    }
+
+    #[test]
+    fn witness_order_is_not_identity_but_key_and_address_must_stay_paired() {
+        let make = |i| NativePeer {
+            key: key(i).public_key().to_vec(),
+            address: SocketAddr::from(([127, 0, 0, i], 41000)),
+        };
+        let pair = [make(1), make(2)];
+        let mut other = [make(2), make(1)];
+        assert!(same_witness_pair(&pair, &other));
+        other[0].address.set_port(41001);
+        assert!(!same_witness_pair(&pair, &other));
+        other[0].address = pair[1].address;
+        other[0].key = make(3).key;
+        assert!(!same_witness_pair(&pair, &other));
+        other[0].key = pair[0].key.clone();
+        other[1].key = pair[1].key.clone();
+        assert!(!same_witness_pair(&pair, &other));
     }
 
     #[test]

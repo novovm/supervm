@@ -253,6 +253,8 @@ pub struct NativeEndpoint {
     observer_refresh: Option<observer_refresh::Refresh>,
     configured_observation: Option<configured_observation::ProbeState>,
     observation_peer: Option<usize>,
+    // Only for the other half of one approved listener witness pair.
+    observation_partner: Option<usize>,
     recovery_diagnostics: Option<Arc<NativeTransferDiagnosticsV1>>,
     recovery_authority: Option<(BTreeSet<Vec<u8>>, NativeRecoveryAuthorityV1)>,
     recovery_attempts: BTreeMap<usize, NativeRecoveryLocatorV1>,
@@ -467,6 +469,7 @@ impl NativeEndpoint {
             observer_refresh: None,
             configured_observation: None,
             observation_peer: None,
+            observation_partner: None,
             recovery_diagnostics: None,
             recovery_authority: None,
             recovery_attempts: BTreeMap::new(),
@@ -537,6 +540,7 @@ impl NativeEndpoint {
             observer_refresh: None,
             configured_observation: None,
             observation_peer: None,
+            observation_partner: None,
             recovery_diagnostics: None,
             recovery_authority: None,
             recovery_attempts: BTreeMap::new(),
@@ -665,6 +669,7 @@ impl NativeEndpoint {
             observer_refresh: None,
             configured_observation: None,
             observation_peer: None,
+            observation_partner: None,
             recovery_diagnostics: None,
             recovery_authority: None,
             recovery_attempts: BTreeMap::new(),
@@ -836,6 +841,7 @@ impl NativeEndpoint {
             observer_refresh: None,
             configured_observation: None,
             observation_peer: None,
+            observation_partner: None,
             recovery_diagnostics: None,
             recovery_authority: None,
             recovery_attempts: BTreeMap::new(),
@@ -1114,7 +1120,9 @@ impl NativeEndpoint {
         self.open.is_some()
     }
     pub fn peer_count(&self) -> usize {
-        self.peers.len() - usize::from(self.observation_peer.is_some())
+        self.peers.len()
+            - usize::from(self.observation_peer.is_some())
+            - usize::from(self.observation_partner.is_some())
     }
     /// Live handles can be sparse after dynamic client retirement.
     pub fn peer_indices(&self) -> impl Iterator<Item = usize> + '_ {
