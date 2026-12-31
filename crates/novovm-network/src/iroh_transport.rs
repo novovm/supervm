@@ -55,6 +55,26 @@ pub struct IrohPathSampleV1 {
 }
 
 impl IrohPathObserverV1 {
+    /// Point-in-time diagnostic only. Neither configured URLs nor a connected
+    /// relay prove selection. Never expose the address or use this for trust.
+    pub(crate) fn selected_kind(&self) -> Option<&'static str> {
+        if self.0.close_reason().is_some() {
+            return None;
+        }
+        let paths = self.0.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        match (path.local_addr(), path.remote_addr()) {
+            (LocalTransportAddr::Ip(_), TransportAddr::Ip(_)) => Some("iroh-direct"),
+            (LocalTransportAddr::Relay(_), TransportAddr::Relay(url))
+                if url.scheme() == "https" && url.port_or_known_default() == Some(443) =>
+            {
+                Some("relay443")
+            }
+            (LocalTransportAddr::Relay(_), TransportAddr::Relay(_)) => Some("relay-other"),
+            _ => None,
+        }
+    }
+
     pub fn selected(&self) -> Option<IrohSelectedPathV1> {
         self.sample().map(|selected| selected.path)
     }
@@ -4651,6 +4671,7 @@ mod tests {
                     ensure!(stream.read_frame().await? == frame, "reliable echo differs");
                 }
                 let path = stream.selected_path()?;
+                assert_eq!(observer.selected_kind(), Some("iroh-direct"));
                 let Some(IrohSelectedPathV1::Direct {
                     local_ip,
                     remote_address,

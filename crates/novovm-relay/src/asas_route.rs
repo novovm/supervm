@@ -671,6 +671,7 @@ impl RouteDriverV1 {
                                 &work.principal,
                                 work.peer.authenticated_udp_source(),
                             ) {
+                                let path = work.peer.current_carrier_kind().unwrap_or(path);
                                 novovm_network::native_application::timing::record(
                                     "target",
                                     format_args!("authenticated capabilities ready path={path}"),

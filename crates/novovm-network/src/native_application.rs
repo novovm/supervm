@@ -369,6 +369,7 @@ pub struct NativeApplicationRejected;
 
 #[derive(Clone)]
 pub struct AuthenticatedApplicationPeerV1 {
+    selected_path: std::sync::Weak<crate::iroh_transport::IrohPathObserverV1>,
     id: String,
     session: [u8; 16],
     channel_binding: [u8; 32],
@@ -444,6 +445,14 @@ fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 impl AuthenticatedApplicationPeerV1 {
+    /// Never retain a carrier after the owning dispatcher has exited.
+    pub fn current_carrier_kind(&self) -> Option<&'static str> {
+        if self.source.is_some() || !self.is_current() {
+            return None;
+        }
+        self.selected_path.upgrade()?.selected_kind()
+    }
+
     /// Only a locally provisioned, dedicated carrier can request a packet lane.
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
     pub fn local_nic_configured(&self) -> bool {
@@ -797,6 +806,7 @@ impl Binding {
             #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
             nic_attempted: false,
             peer: AuthenticatedApplicationPeerV1 {
+                selected_path: Default::default(),
                 id: remote,
                 session,
                 channel_binding: binding.finalize().into(),
@@ -838,6 +848,7 @@ struct Job {
     permit: Option<ServiceWorkPermitV1>,
 }
 pub struct NativeApplicationDispatcherV1 {
+    path_observer: Option<Arc<crate::iroh_transport::IrohPathObserverV1>>,
     route: NativeApplicationRouteV1,
     closes_route: bool,
     bindings: BTreeMap<usize, Binding>,
@@ -855,11 +866,19 @@ impl NativeApplicationDispatcherV1 {
     pub fn new(route: NativeApplicationRouteV1) -> Self {
         Self {
             route,
+            path_observer: None,
             closes_route: true,
             bindings: BTreeMap::new(),
             jobs: Vec::new(),
             admission_blocked: false,
         }
+    }
+    pub(crate) fn with_path_observer(
+        mut self,
+        observer: Option<crate::iroh_transport::IrohPathObserverV1>,
+    ) -> Self {
+        self.path_observer = observer.map(Arc::new);
+        self
     }
     pub(crate) fn borrowed(route: NativeApplicationRouteV1) -> Self {
         let mut dispatcher = Self::new(route);
@@ -1081,7 +1100,7 @@ impl NativeApplicationDispatcherV1 {
             .find(|&p| link.peer_id(p).is_ok_and(|id| id == body.peer))
             .context("unknown application peer")?;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.bindings.entry(peer) {
-            let binding = Binding::attach(
+            let mut binding = Binding::attach(
                 link,
                 peer,
                 self.route.stream,
@@ -1091,6 +1110,9 @@ impl NativeApplicationDispatcherV1 {
             .context(DispatchStep("attach"))?;
             if binding.peer.authenticated_udp_source().is_some() {
                 timing::record("application", format_args!("udp-session-attached"));
+            }
+            if let Some(observer) = self.path_observer.as_ref() {
+                binding.peer.selected_path = Arc::downgrade(observer);
             }
             entry.insert(binding);
         }

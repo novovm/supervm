@@ -435,6 +435,10 @@ pub(super) async fn serve_carrier_with_application(
         &peer,
         application.as_ref().map(|route| route.stream),
     )?;
+    let dispatcher = application.as_ref().map(|route| {
+        NativeApplicationDispatcherV1::borrowed(route.clone())
+            .with_path_observer(stream.iroh_path_observer())
+    });
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(stream, channel, streams)?;
     let transport = concurrency
         .as_ref()
@@ -454,7 +458,7 @@ pub(super) async fn serve_carrier_with_application(
         Admission::Carrier(permit),
         concurrency,
         check,
-        application.map(NativeApplicationDispatcherV1::borrowed),
+        dispatcher,
         grant.as_ref(),
     )
     .await
