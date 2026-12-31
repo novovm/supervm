@@ -5,36 +5,37 @@ $adapter = [guid]::NewGuid()
 $timeouts = [Collections.Generic.List[int]]::new()
 $ipv4Only = $false
 $reservedV6 = $false
-function Get-NetAdapter {
-    param([switch]$Physical)
-    if ($timeouts.Count -gt 0) {
-        [pscustomobject]@{InterfaceGuid=$adapter.ToString('B');Status='Up';ifIndex=1}
-    }
-}
-function Get-NetIPAddress {
-    param($InterfaceIndex,$AddressFamily,$ErrorAction)
-    if ($InterfaceIndex -ne 1) { throw 'Unexpected adapter' }
-    if ($AddressFamily -eq 'IPv4') {
-        foreach ($address in '169.254.1.1','10.1.1.2','192.168.1.8') {
-            [pscustomobject]@{AddressState='Preferred';IPAddress=$address;SuffixOrigin='Dhcp';SkipAsSource=($address -eq '10.1.1.2')}
-        }
+$providerFailure = $false
+function Get-CimInstance {
+    param($Namespace,$ClassName,$Filter,$ErrorAction)
+    if ($Namespace -ne 'root/StandardCimv2') { throw 'Unexpected namespace' }
+    if ($ClassName -eq 'MSFT_NetAdapter') {
+        if ($Filter -ne "InterfaceGuid='$($adapter.ToString('B'))' AND HardwareInterface=TRUE AND InterfaceOperationalStatus=1") { throw 'Wrong adapter filter' }
+        if ($timeouts.Count -gt 0) { [pscustomobject]@{InterfaceIndex=1} }
         return
     }
+    if ($ClassName -ne 'MSFT_NetIPAddress' -or $Filter -ne 'InterfaceIndex=1') { throw 'Unexpected address query' }
+    if ($providerFailure) { throw 'Provider offline' }
+    foreach ($address in '169.254.1.1','10.1.1.2','192.168.1.8') {
+        [pscustomobject]@{AddressFamily=2;AddressState=4;IPAddress=$address;SuffixOrigin=3;SkipAsSource=($address -eq '10.1.1.2')}
+    }
+    [pscustomobject]@{AddressFamily=2;AddressState=3;SkipAsSource=$false;IPAddress='10.1.1.3';SuffixOrigin=3}
+    [pscustomobject]@{AddressFamily=2;AddressState=4;SkipAsSource=$false;IPAddress='10.1.1.4';SuffixOrigin=5}
     if ($switch -is [hashtable] -and $switch.flap) {
         $switch.flap++
         # The new IPv6 address disappears between selection and recycle.
         if ($switch.flap -eq 3) { return }
     }
-    [pscustomobject]@{AddressState='Preferred';IPAddress='fe80::1';SuffixOrigin='Link'}
+    [pscustomobject]@{AddressFamily=23;AddressState=4;SkipAsSource=$false;IPAddress='fe80::1';SuffixOrigin=4}
     if ($reservedV6) {
         foreach ($address in '2001:0db8::1','2001:1ff::1','2002::1','3fff:fff::1','2600::5%1') {
-            [pscustomobject]@{AddressState='Preferred';IPAddress=$address;SuffixOrigin='Dhcp'}
+            [pscustomobject]@{AddressFamily=23;AddressState=4;SkipAsSource=$false;IPAddress=$address;SuffixOrigin=3}
         }
     }
     if ($timeouts.Count -ge 8 -and !$ipv4Only) {
-        [pscustomobject]@{AddressState='Preferred';IPAddress='2001:db8::1';SuffixOrigin='Link'}
-        [pscustomobject]@{AddressState='Preferred';IPAddress='2600::2';SuffixOrigin='Random'}
-        [pscustomobject]@{AddressState='Preferred';IPAddress='2600::3';SuffixOrigin='Dhcp'}
+        [pscustomobject]@{AddressFamily=23;AddressState=4;SkipAsSource=$false;IPAddress='2001:db8::1';SuffixOrigin=4}
+        [pscustomobject]@{AddressFamily=23;AddressState=4;SkipAsSource=$false;IPAddress='2600::2';SuffixOrigin=5}
+        [pscustomobject]@{AddressFamily=23;AddressState=4;SkipAsSource=$false;IPAddress='2600::3';SuffixOrigin=3}
     }
 }
 function Wait-Event {
@@ -126,6 +127,11 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    $providerFailure = $true
+    if ((Read-TestRoute).endpoint) { throw 'Reused stale address after provider failure' }
+    $providerFailure = $false
+    if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'No recovery after provider failure' }
+    'Provider recovery, deprecated, random and skipped sources checked'
     $reservedV6 = $true
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Unusable IPv6 shadowed IPv4' }
     $reservedV6 = $false

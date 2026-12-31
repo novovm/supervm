@@ -30,17 +30,29 @@ function Test-PublicRouteV6([ipaddress]$Address) {
 function Get-RouteEndpoint {
     $script:tentative = $false
     $script:pairedIPv4 = $null
-    $nic = Get-NetAdapter -Physical | Where-Object {
-        $_.InterfaceGuid -eq $AdapterId.ToString('B') -and $_.Status -eq 'Up'
+    # Query the same StandardCimv2 providers directly. Resolve both families
+    # from one snapshot, without loading the NetAdapter/NetTCPIP modules.
+    $id = $AdapterId.ToString('B')
+    try {
+        $nic = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetAdapter -ErrorAction Stop -Filter "InterfaceGuid='$id' AND HardwareInterface=TRUE AND InterfaceOperationalStatus=1")
+        if ($nic.Count -ne 1 -or $nic[0].InterfaceIndex -le 0) { return }
+        $index = [uint32]$nic[0].InterfaceIndex
+        $rows = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetIPAddress -ErrorAction Stop -Filter "InterfaceIndex=$index")
+    } catch {
+        # An unavailable provider is not evidence that the old binding changed.
+        $script:tentative = $true
+        return
     }
-    if (!$nic) { return }
-    $ip = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue |
-        Where-Object {
-            if ($_.AddressState -eq 'Tentative') { $script:tentative = $true }
-            $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
-            (Test-PublicRouteV6 $_.IPAddress) -and
-            $_.SuffixOrigin -in 'Link','Manual','WellKnown','Dhcp'
-        } | Sort-Object IPAddress | Select-Object -First 1
+    # NL_DAD_STATE tentative=1, preferred=4. Stable suffix origins are
+    # Manual, WellKnown, DHCP and Link. Exclude random and skipped sources.
+    $eligible = $rows | Where-Object {
+        if ([int]$_.AddressState -eq 1) { $script:tentative = $true }
+        [int]$_.AddressState -eq 4 -and $_.SkipAsSource -eq $false -and
+            [int]$_.SuffixOrigin -in 1,2,3,4
+    } | Sort-Object IPAddress
+    $ip = $eligible | Where-Object {
+        [int]$_.AddressFamily -eq 23 -and (Test-PublicRouteV6 $_.IPAddress)
+    } | Select-Object -First 1
     $primary = if ($ip) { "[$($ip.IPAddress)]:$Port" }
     # Explicit port policies keep their original single binding.
     if ($primary -and $Port) { return $primary }
@@ -49,13 +61,10 @@ function Get-RouteEndpoint {
     $ownerRoot = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).root
     if (!$ownerRoot -or ![IO.Path]::IsPathRooted($ownerRoot) -or
         !(Test-Path -LiteralPath (Join-Path $ownerRoot 'asas-discovery.json') -PathType Leaf)) { return $primary }
-    $v4 = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object {
-            if ($_.AddressState -eq 'Tentative') { $script:tentative = $true }
-            $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
-            $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)' -and
-            $_.SuffixOrigin -in 'Manual','Dhcp','Link','WellKnown'
-        } | Sort-Object IPAddress | Select-Object -First 1
+    $v4 = $eligible | Where-Object {
+        [int]$_.AddressFamily -eq 2 -and
+            $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)'
+    } | Select-Object -First 1
     if ($primary) {
         if ($v4) { $script:pairedIPv4 = [string]$v4.IPAddress }
         return $primary
