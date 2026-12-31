@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 9c4db871 并排安装及 LocalService 只读准备通过 · 2026-12-31 19:09 UTC
+
+新站点 release-5971b7cc/fleet-9c4db871/A-site.json SHA256 501610d4cc4ea95a3d9f4017e02fcaf4a459be0bd8a9bb0d9e750081dce28995。原脚本 6865bd3b、计划 9395be90、DirectorRelease 5d1b3172、ZIP 8c40f307。新站点使用独立 public、issued 与空 receipts。原 H27 块 23bab585…18658、根 cb10ece3…c6a5f6、索引 27、pending 和失败 0。prepare 5.645 秒 exit 0，84 件，目标 H28，subject 8bc78896…120e9e，missing=[]，notified=false。To-C/V17-2674b6fd/prepare-A.json 回读 SHA256 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c。
+
+仅新 issued/9c4db871… 目录授 LocalService RX，核 109 个子项。19:09:22 UTC 以原 PSF -IB 实测只读 prepare --site --plan，任务 exit 0，单独诊断任务已禁用。无 fleet、notify、新预约或对端回执导入。保留旧站点和固定确认任务，未重绑、签投、排空或切换，原 PID 24176。
+
 ### C 已完成本次确认任务绑定，未触发
 
 C 原确认任务已核 Ready、原 LocalService、零触发器、无在途，备份原 XML 及 DACL。原受保护 PSF 3.13.17 全 34 件与 9e35319b…db38 原归档一致。仅变更固定任务动作和工作目录至受保护 PSF -IB、fleet-9c4db871 的 novovm-upgrade.py acknowledge、C-site.json 389c3e7e2150dc3bbb7c1361a54076d0230af73df23c0e9105565d1b599cad58 及新计划 9395be90…d67f。回读原 DACL、Ready、零触发器、零运行实例。B 新独立组装目录已按摘要保存 B/C/D 原件及导入工具，未发布、未触发、旧预约保留。19:07 UTC 仍缺 A 的 prepare-A.json 和原机 Git 摘要。四原件核准前不启动确认或停机。
