@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 08:07 UTC · H27 再核，收件对账
+
+原受限客户端 UCA-status-20261231080700 逐席 status 均 exit 0，A 331 ms、B 777 ms、C 1183 ms、D 51 ms。高度、块哈希、状态根、收据承诺及状态版本与 H27 一致，索引 27、pending 0、未恢复中。B 原库和独立副本 11 件一致，原预约保留。C 的 D/To-C、同域公开目录、B 组装目录未见 D 的第三份确认，D 的 prepare-D.json 不能计票。当前仅有 A、C 原件。D 已有原任务，不另派、不重签。仅在收到同一主体的第三份公开原件后组装与独立复验，验过才交钱包，继续保持 V16。
+
 ### 2026-12-31 07:17 UTC · A、C 两份原签名通过，法定权重不足，未出证
 
 接 b00100c5 与 8b31cdf1。C 核 A 公开原件 SHA256 40C095510BA68BC1E462C5160690C1D45945446AAF8D8AF804123196291B7638，已原字节归入 B 受保护组装目录。B H27 原库与独立副本 11 文件核齐，A、C 两个不同原席在同一 8bc78896…0e9e 上以 5971b7cc 正式 assemble-private-payment 实跑 12.587 秒，exit 1，唯一拒因 activation has insufficient validator weight。crates/novovm-consensus/src/round_bft/wire/activation.rs 的 verify_for_release 第 176 行逐份验签，全部通过才到第 183 行权重检查。两份验签通过，不构成证书。H27-assemble-8bc78896/AC-check.log SHA256 AC007F2DEAE39AF247B5FD3C62E9582135F7280886CF89E80E5D09DFDAE8B4B0，无证书输出，无切换。
