@@ -9,6 +9,7 @@ use std::{io::ErrorKind, os::windows::fs::OpenOptionsExt, sync::Arc, time::Insta
 
 /// Signed Wintun 0.14.1 amd64. Never load by search path or from the working directory.
 fn device(pair: Pair, client: bool) -> Result<tun_rs::SyncDevice> {
+    nic_event("adapter-request");
     let ip = if client { pair.client } else { pair.service };
     let name = format!("NOVONET-{}-{}", std::process::id(), ip);
     let interfaces = netdev::get_interfaces();
@@ -44,9 +45,87 @@ fn device(pair: Pair, client: bool) -> Result<tun_rs::SyncDevice> {
         .ipv4(ip, 30, None)
         .mtu(MTU as u16)
         .enable(true)
-        .build_sync()?;
+        .build_sync()
+        .inspect_err(|_| nic_event("driver-failed"))?;
+    nic_event("driver-open");
     drop(file);
     Ok(nic)
+}
+
+/// Confirm delivery through both kernel interfaces, not merely adapter creation.
+/// Both endpoints are local policy. No unauthenticated network input supplies
+/// a route. A reply has no application authority and is scoped to this link.
+pub(crate) async fn probe(pair: Pair, client: bool, binding: [u8; 32]) -> Result<()> {
+    use crate::native_application::PULSE_INTERVAL;
+    use tokio::net::UdpSocket;
+    let a = (pair.client, pair.client_port);
+    let b = (pair.service, pair.service_port);
+    let (local, remote) = if client { (a, b) } else { (b, a) };
+    nic_event("opening-socket");
+    let socket = loop {
+        let attempt = async {
+            let s = UdpSocket::bind(local).await?;
+            s.connect(remote).await?;
+            Ok::<_, std::io::Error>(s)
+        }
+        .await;
+        match attempt {
+            Ok(socket) => break socket,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::AddrNotAvailable
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::HostUnreachable
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    // Both hosts initiate traffic on their connected sockets. An unsolicited
+    // first packet may be filtered, or arrive before the remote bind.
+    let mut frame = [0u8; 34];
+    let mut packet = [0u8; 33];
+    packet[1..].copy_from_slice(&binding);
+    packet[0] = if client { 0 } else { 1 };
+    let mut retry = tokio::time::interval(PULSE_INTERVAL / 6);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    nic_event("bound");
+    loop {
+        tokio::select! {
+            _ = retry.tick() => {
+                ensure!(socket.send(&packet).await? == packet.len(), "short NIC probe");
+                nic_event("probe-sent");
+            }
+            received = socket.recv(&mut frame) => {
+                let n = match received {
+                    Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => continue,
+                    result => result?,
+                };
+                if n != packet.len() || frame[1..n] != binding { continue; }
+                match (client, frame[0]) {
+                    (true, 1) => {
+                        packet[0] = 2;
+                        ensure!(socket.send(&packet).await? == n, "short NIC reply");
+                        nic_event("challenge-answered");
+                        return Ok(());
+                    }
+                    (false, 2) => {
+                        nic_event("reply-received");
+                        return Ok(());
+                    }
+                    (false, 0) => nic_event("peer-ready"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn nic_event(stage: &'static str) {
+    crate::native_application::timing::record("application", format_args!("nic-{stage}"));
 }
 
 /// Session-scoped. Drop on revoke or any error. Never transfer queued IP packets to another session.
@@ -139,6 +218,9 @@ impl Adapter {
             match self.nic.try_send(&bytes[HEADER..]) {
                 Ok(n) => {
                     ensure!(n == bytes.len() - HEADER, "short NIC write");
+                    if self.next < 16 {
+                        nic_event("kernel-injected");
+                    }
                     self.inbound = None;
                     progress = true;
                 }
@@ -162,6 +244,9 @@ impl Adapter {
         }
         if let Some(body) = &self.outbound {
             if link.try_send(self.index, STREAM, body, now)? {
+                if self.next < 16 {
+                    nic_event("link-queued");
+                }
                 self.outbound = None;
                 progress = true;
             }

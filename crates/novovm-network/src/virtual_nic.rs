@@ -62,7 +62,7 @@ pub struct Pair {
 }
 impl Pair {
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
-    pub(crate) fn local_policy(id: &str) -> Option<Self> {
+    pub fn local_policy(id: &str) -> Option<Self> {
         // Provisioned on the trusted host only, never via IPC or a peer's locator.
         if std::env::var("NOVONET_ASAS_NIC_PEER_ID").ok()? != id {
             return None;
@@ -133,6 +133,8 @@ impl Pair {
 mod windows;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use windows::Adapter;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use windows::probe;
 
 pub(crate) fn frame(
     sid: [u8; 16],

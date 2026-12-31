@@ -1293,7 +1293,22 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     .and_then(|time| time.elapsed().ok())
                     .is_none_or(|age| age >= Duration::from_secs(30))
         });
-    let cached = last.or(config.server_address).or(compact);
+    // The shared UDP listener cannot own a virtual adapter. For a locally
+    // provisioned peer explicitly requesting relay-only carrier setup, reserve
+    // first contact for the dedicated lane. Keep native recovery after login.
+    let dedicated = {
+        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+        {
+            config.carrier_relay_only
+                && novovm_network::virtual_nic::Pair::local_policy(&config.server_id()).is_some()
+        }
+        #[cfg(not(all(feature = "virtual-nic", windows, target_arch = "x86_64")))]
+        { false }
+    };
+    if dedicated {
+        candidates.clear();
+    }
+    let cached = last.or(config.server_address).or(compact).filter(|_| !dedicated);
     // Poll UDP first. Fresh or explicit routes keep the retransmission gate.
     let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
     let probe_config = config.clone();
@@ -1619,7 +1634,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     )?;
                     let has_backup = signed_carrier.is_ok() || pending_offer.is_some() || cached_pair.is_some();
                     let direct = native.as_ref().map(|route| route.address).filter(|addr| {
-                        probe_signed_route(*addr, cached, config.server_address, config.bind_address, has_backup)
+                        !dedicated && probe_signed_route(*addr, cached, config.server_address, config.bind_address, has_backup)
                     });
                     // An invitation timeout can leave the first relay socket in
                     // backoff. A verified directory fallback can use a fresh
@@ -2264,6 +2279,33 @@ impl<'a> ClientOwnerV1<'a> {
         } else {
             begin["public_key"] = STANDARD.encode(key.public_key()).into();
         }
+        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+        if matches!(self.readiness, Readiness::Carrier(_))
+            && self
+                .application
+                .authenticated_peer()?
+                .local_nic_configured()
+        {
+            ensure!(
+                self.application
+                    .authenticated_peer()?
+                    .authenticates_mldsa65_key(&config.server_key),
+                "NIC service key mismatch"
+            );
+            self.application
+                .open_local_nic(&mut self.link, &config.server_key)?;
+            eprintln!("ASAS network adapter open");
+            let peer = self.application.authenticated_peer()?.clone();
+            let (attached, ()) = tokio::try_join!(
+                self.request("network_attach", json!({
+                    "identity": uca.identity, "uca_number": number,
+                    "public_key": STANDARD.encode(key.public_key())
+                })),
+                peer.local_nic_ready(true)
+            )?;
+            ensure!(attached == json!({"networkAttached":1}), "NIC admission failed");
+            eprintln!("ASAS network interface ready before login");
+        }
         let (reply, initial) = {
             let login = self.request("login_begin", begin);
             tokio::pin!(login);
@@ -2383,10 +2425,6 @@ impl<'a> ClientOwnerV1<'a> {
                 .as_object_mut()
                 .and_then(|v| v.remove("nativeContinuation"))
                 == Some(1.into());
-        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
-        if matches!(self.readiness, Readiness::Carrier(_)) {
-            self.application.authenticated_peer()?.authorize_local_nic(&config.server_key);
-        }
         self.login = Some(response);
         Ok(health)
     }
@@ -2449,6 +2487,8 @@ impl<'a> ClientOwnerV1<'a> {
                 "result",
                 "cancel",
                 "claude_input",
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                "network_attach",
                 "login_begin",
                 "login_resume",
                 "login_complete"
@@ -2471,7 +2511,7 @@ impl<'a> ClientOwnerV1<'a> {
         if subscribe {
             input["nativeIdlePulse"] = 1.into();
         }
-        let trace_auth = matches!(operation, "login_begin" | "login_complete" | "login_resume")
+        let trace_auth = matches!(operation, "network_attach" | "login_begin" | "login_complete" | "login_resume")
             && std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
         let path = if matches!(self.readiness, Readiness::Udp(_)) {
@@ -3777,7 +3817,10 @@ mod tests {
         let addr: SocketAddr = "192.0.2.7:5000".parse().unwrap();
         let fresh = BindingReport::from(Some((addr, Instant::now())));
         assert_eq!(carrier_health_offer(true, Some(&fresh)), (Some(addr), true));
-        assert_eq!(carrier_health_offer(false, Some(&fresh)), (Some(addr), false));
+        assert_eq!(
+            carrier_health_offer(false, Some(&fresh)),
+            (Some(addr), false)
+        );
         let old = BindingReport::from(Some((addr, Instant::now() - paired::PRIVATE_TTL)));
         assert_eq!(carrier_health_offer(true, Some(&old)), (None, true));
     }

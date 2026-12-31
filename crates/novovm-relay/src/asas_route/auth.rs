@@ -459,7 +459,21 @@ impl LoginGate {
             .retain(|_, entry| entry.peer.is_current() && now < entry.until);
         self.sessions.retain(|_, entry| entry.peer.is_current());
         let binding = (peer.id().to_owned(), peer.session_id());
-        if operation == "login_begin" {
+        let attach = cfg!(all(
+            feature = "virtual-nic",
+            windows,
+            target_arch = "x86_64"
+        )) && operation == "network_attach";
+        if operation == "login_begin" || attach {
+            if attach {
+                ensure!(
+                    peer.authenticated_udp_source().is_none()
+                        && !self.pending.contains_key(&binding)
+                        && !self.sessions.contains_key(&binding)
+                        && input.get("carrierDevice").is_none(),
+                    "invalid NIC phase"
+                );
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Begin {
@@ -533,6 +547,13 @@ impl LoginGate {
                 view.permits_device_at_observed_height(&selector, view.revision),
                 "current UCA application permission required"
             );
+            // Only the transport-bound, currently authorized device can open
+            // the lane. No challenge, session, registration or task is created.
+            #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+            if attach {
+                peer.authorize_local_nic(&begin.public_key)?;
+                return Ok(Some(json!({"networkAttached":1})));
+            }
             let challenge = LoginChallengeV1 {
                 version: 1,
                 selector,

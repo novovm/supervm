@@ -294,6 +294,12 @@ async fn exercise(
     assert!(begin(&mut gate, &peer, &b, Some("101221")).await.is_err());
     assert!(begin(&mut gate, &peer, &b, Some("1010220")).await.is_err());
     let proof = begin(&mut gate, &peer, &b, number).await?;
+    // A NIC request cannot replace, consume or authorize a pending login.
+    let attach = json!({"identity":"uca:owner", "uca_number":number,
+        "public_key":STANDARD.encode(b.public_key())});
+    assert!(gate.request(&peer, "network_attach", &attach).await.is_err());
+    assert!(gate.sessions.is_empty());
+    assert!(gate.pending.contains_key(&(peer.id().to_owned(), peer.session_id())));
     assert!(gate.current_device(&peer).is_none());
     let old = serde_json::to_value(&proof)?;
     let compact = json!({"signature64":STANDARD.encode(&proof.signature)});

@@ -379,6 +379,8 @@ pub struct AuthenticatedApplicationPeerV1 {
     recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
     nic_grant: Arc<std::sync::OnceLock<(crate::virtual_nic::Pair, Vec<u8>)>>,
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    nic_state: Arc<std::sync::OnceLock<tokio::sync::watch::Sender<Option<bool>>>>,
 
     source: Option<std::net::SocketAddr>,
     validity: NativeSessionValidity,
@@ -442,15 +444,63 @@ fn lost_reverse_pulse(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 impl AuthenticatedApplicationPeerV1 {
-    /// Called only by the application login owner. No network-provided routes.
+    /// Only a locally provisioned, dedicated carrier can request a packet lane.
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
-    pub fn authorize_local_nic(&self, approved: &[u8]) {
-        if self.source.is_some() || !self.authenticates_mldsa65_key(approved) {
-            return;
+    pub fn local_nic_configured(&self) -> bool {
+        self.source.is_none()
+            && self.is_current()
+            && crate::virtual_nic::Pair::local_policy(self.id()).is_some()
+    }
+
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn authorize_local_nic(&self, approved: &[u8]) -> Result<()> {
+        ensure!(
+            self.source.is_none() && self.authenticates_mldsa65_key(approved),
+            "invalid NIC carrier identity"
+        );
+        let pair =
+            crate::virtual_nic::Pair::local_policy(self.id()).context("missing NIC policy")?;
+        self.nic_state
+            .get_or_init(|| tokio::sync::watch::channel(None).0);
+        ensure!(
+            self.nic_grant.set((pair, approved.to_vec())).is_ok(),
+            "duplicate NIC grant"
+        );
+        Ok(())
+    }
+
+    /// Retire the adapter on rejected admission or a revoked application grant.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn retire_local_nic(&self) {
+        if let Some(state) = self.nic_state.get() {
+            state.send_replace(Some(false));
         }
-        if let Some(pair) = crate::virtual_nic::Pair::local_policy(self.id()) {
-            let _ = self.nic_grant.set((pair, approved.to_vec()));
-        }
+    }
+
+    /// Await the socket owner's actual adapter open outside the login queue.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub async fn local_nic_ready(&self, client: bool) -> Result<()> {
+        let mut status = self
+            .nic_state
+            .get()
+            .context("missing NIC grant")?
+            .subscribe();
+        let opened = *tokio::time::timeout(PULSE_INTERVAL * 2, status.wait_for(Option::is_some))
+            .await
+            .context("NIC open deadline")??;
+        ensure!(opened == Some(true) && self.is_current(), "NIC unavailable");
+        let pair = self.nic_grant.get().context("missing NIC pair")?.0;
+        tokio::time::timeout(
+            PULSE_INTERVAL * 2,
+            crate::virtual_nic::probe(pair, client, self.channel_binding()?),
+        )
+        .await
+        .context("NIC roundtrip deadline")??;
+        ensure!(
+            self.is_current() && *status.borrow() == Some(true),
+            "NIC retired"
+        );
+        Ok(())
     }
 
     /// Bind a live relay and a newly authenticated UDP lane in the same
@@ -679,9 +729,26 @@ impl Binding {
         let Some((pair, key)) = self.peer.nic_grant.get() else {
             return false;
         };
+        if self
+            .peer
+            .nic_state
+            .get()
+            .is_some_and(|state| *state.borrow() == Some(false))
+        {
+            return self.nic.take().is_some();
+        }
         if !self.nic_attempted {
             self.nic_attempted = true;
             self.nic = crate::virtual_nic::Adapter::open(link, &self.peer, role, *pair, key).ok();
+            if let Some(state) = self.peer.nic_state.get() {
+                state.send_if_modified(|value| {
+                    if value.is_some() {
+                        return false;
+                    }
+                    *value = Some(self.nic.is_some());
+                    true
+                });
+            }
             if self.nic.is_none() {
                 timing::record("application", format_args!("virtual-interface-unavailable"));
             }
@@ -693,6 +760,9 @@ impl Binding {
             Ok(progress) => progress,
             Err(_) => {
                 self.nic.take();
+                if let Some(state) = self.peer.nic_state.get() {
+                    state.send_replace(Some(false));
+                }
                 timing::record("application", format_args!("virtual-interface-retired"));
                 false
             }
@@ -737,6 +807,8 @@ impl Binding {
                 recovery: Arc::default(),
                 #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
                 nic_grant: Arc::default(),
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                nic_state: Arc::default(),
                 source: match link.peer_route(peer)? {
                     crate::novorudp::carrier::NativeRoute::Udp(addr) => Some(addr),
                     _ => None,
@@ -1192,6 +1264,19 @@ impl NativeApplicationClientV1 {
             "application session retired"
         );
         Ok(&self.binding.peer)
+    }
+
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn open_local_nic(&mut self, link: &mut NativeObjectLink, key: &[u8]) -> Result<()> {
+        ensure!(
+            self.stream == u64::from_be_bytes(*b"NVASAS01"),
+            "invalid NIC stream"
+        );
+        self.authenticated_peer()?.authorize_local_nic(key)?;
+        self.binding
+            .poll_nic(link, NativeApplicationRole::Client, Instant::now());
+        ensure!(self.binding.nic.is_some(), "local NIC unavailable");
+        Ok(())
     }
 
     /// Arm a passive responder only for the original authenticated peer.

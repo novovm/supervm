@@ -27,18 +27,37 @@ control plane, login, DNS service, or peer discovery. No VPN account is needed.
   first contact during simultaneous UDP failure and TLS reset. The observed
   R30 pair and service resets are transport observations, not attribution.
 
+## A/C pre-login admission
+
+The client checks its pinned service key on a live, dedicated transport.
+The service requires the existing numbered device, local peer policy,
+current certified grant and live proof of possession on the same transport.
+Attach cannot register a device, open a login session or start a task.
+
+Each socket owner opens its adapter. Both connected UDP sockets initiate
+traffic over the approved virtual pair. A ready packet, challenge and
+reply carry separate tags and the current channel binding. After the service
+receives the reply and acknowledges it over the original carrier, the client
+begins ordinary ASAS login. Reserve both ports for this exchange.
+
+For an explicitly relay-only carrier profile with a provisioned peer, shared
+UDP candidates cannot preempt initial attachment. Native recovery remains
+eligible after login. Ordinary unprovisioned profiles retain native-first
+routing. The shared listener accepts no virtual IP traffic. Application RPC
+remains on NVASAS01. Do not route its carrier through the adapter.
+
 ## Local Windows qualification on top of 456f93f0
 
 The relay crate virtual-nic feature opts the native Acode client and ASAS
 service into dedicated NVASAS01 carrier lane accounting. The same total byte
 budget covers application and virtual packets. Shared UDP listener permissions
-are unchanged. The login owner can request a pair only after verified login,
-on the service after numbered registration and grant checks. A local owner
+are unchanged. The optional network_attach operation precedes login_begin on an already
+registered numbered link. A local owner
 must separately provision NOVONET_ASAS_NIC_PEER_ID (authenticated device ID),
 NOVONET_ASAS_NIC_CLIENT and NOVONET_ASAS_NIC_SERVICE (IPv4 socket addresses).
 No public locator or IPC field supplies these settings. Keep disabled on
 unprovisioned installations. No remote driver deployment was performed.
-The feature provides a post-login packet channel, not a first-contact route.
+The virtual interface requires an authenticated physical carrier.
 Do not route the control connection back through that channel.
 
 A TLS failure followed by a different failed dial previously lost the DNS
@@ -57,8 +76,27 @@ the customer's reset, and cannot recover a dead service or an unreachable relay.
 - Filtered network suite 40 passed, 3 ignored (including opt-in tests).
   Windows cargo check --locked --offline -p novovm-relay --features
   virtual-nic,tls-transport --bin novovm-asas-client --bin novovm-rendezvous-service passed.
-- Pending: lifecycle and packaging for a least-privilege desktop, two-host
+- At that baseline, pending: lifecycle and packaging for a least-privilege desktop, two-host
   policy and route provisioning, activation with real ASAS authorization,
   primary UDP and relay reachability, reconnection after address change, chat,
   latency and SDK/platform acceptance. Maintenance host unavailable during checks.
   No customer change or public release.
+
+## Windows A/C qualification, 2026-12-31 UTC
+
+Native Windows release builds on 4d5e5dd0 with scoped network and relay
+changes. The signed Wintun runtime was staged in protected directories. No
+desktop installer changes. Only existing device grants and health requests.
+
+- Earlier single-initiator probe build: native UDP client startup to ready
+  1565 ms and 788 ms on a second launch after 50 s idle. Relay-only stream
+  5306 ms, transport authentication 8915 ms, then network_attach accepted
+  by the authorization worker but no completed virtual exchange before exit
+  at 13418 ms. This does not establish firewall attribution.
+- Two-initiator patch SHA-256 541E1C4B767B1DCACDB55E6F29CC0AB17E62D7BF8CF8E42638BE1FBAE3774F83.
+  Client 2DC890939FC0F1531E812E6349CCC427C6D432BC7FB68C4F3EC303C925A41965.
+  Service B7CB7448AD8D61D45789269D61E1E1E1CF265389575C23B8945A2C5C738AAAA5.
+  UDP ready in 4564/5462 ms. Relay stream 5907 ms, authenticated at 8898 ms,
+  stopped at 9801 ms before server attach. The 3 s goal was missed.
+  UDP handshakes completed at 2856/2559 ms and login at 4130/3577 ms.
+  The second process launch did not exercise an IP change.

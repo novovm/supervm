@@ -128,6 +128,8 @@ impl NativeApplicationHandlerV1 for Handler {
                     "result",
                     "cancel",
                     "claude_input",
+                    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                    "network_attach",
                     "login_begin",
                     "login_resume",
                     "login_complete"
@@ -174,6 +176,19 @@ impl NativeApplicationHandlerV1 for Handler {
                     },
                 );
             }
+            #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+            let nic = if request.operation == "network_attach" {
+                ensure!(
+                    principal.is_empty()
+                        && number.as_deref().is_some()
+                        && number.as_deref() == request.input["uca_number"].as_str()
+                        && peer.local_nic_configured(),
+                    "unprovisioned NIC peer"
+                );
+                Some(peer.clone())
+            } else {
+                None
+            };
             let (reply, result) = oneshot::channel();
             queue
                 .try_send(Work {
@@ -183,9 +198,17 @@ impl NativeApplicationHandlerV1 for Handler {
                     reply,
                 })
                 .map_err(|_| anyhow::anyhow!("ASAS busy or unavailable"))?;
-            result
+            let response = result
                 .await
-                .context("ASAS worker disconnected; inspect original task")?
+                .context("ASAS worker disconnected; inspect original task")??;
+            #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+            if let Some(peer) = nic {
+                if let Err(error) = peer.local_nic_ready(false).await {
+                    peer.retire_local_nic();
+                    return Err(error);
+                }
+            }
+            Ok(response)
         })
     }
 }
@@ -441,6 +464,22 @@ impl RouteDriverV1 {
             let mut stage = "authorization";
             let result = async {
                 let mut operation = operation.as_str();
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                if operation == "network_attach" {
+                    let n = input["uca_number"].as_str().context("missing NIC owner")?;
+                    ensure!(
+                        numbered
+                            && self.numbers.contains_key(n)
+                            && self.devices.registered(work.peer.id()).as_deref() == Some(n),
+                        "NIC requires an existing device registration"
+                    );
+                    let gate = self.login.as_mut().context("missing device authority")?;
+                    let reply = gate
+                        .request(&work.peer, operation, &input)
+                        .await?
+                        .context("missing NIC response")?;
+                    return Ok(serde_json::to_vec(&reply)?);
+                }
                 let mut completion = None;
                 let mut original = None;
                 if let Some(gate) = &mut self.login {
@@ -480,10 +519,6 @@ impl RouteDriverV1 {
                             self.devices.registered(work.peer.id()).as_deref() == Some(n),
                             "device not registered"
                         );
-                        #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
-                        if operation == "login_complete" && authorized.is_some() {
-                            work.peer.authorize_local_nic(key);
-                        }
                         work.principal = principal.clone();
                     }
                     if let Some(mut response) = authorized {
@@ -685,6 +720,10 @@ impl RouteDriverV1 {
             }
             .await;
             if result.is_err() {
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                if stage == "authorization" {
+                    work.peer.retire_local_nic();
+                }
                 timing("reject_at", &operation, stage);
             }
             timing(
