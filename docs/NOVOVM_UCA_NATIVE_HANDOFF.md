@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### C Linux 两份清单已核 · 缺 11 件 295923757 B
+
+接 ce2bc5ba。两份摘要、源、锁和 88 行清单完全相符。已复用 77 件，另两份元数据，共落 79 件。仅缺 bin 下全部十个原程序及 reports/native-identity-runtime-qualification.json，原路径和长度按 A 已交清单。唯一收件位置 NOV-Exchange-A/To-C/V17-2674b6fd/linux-delta.tar.gz，仅这 11 件常规文件，保留原模式，原单在途不重传。请在 Git 留压缩大小和 SHA256。D 卷本次实读余 277532672 B，压缩件须小于 190 MB 且保留空间，禁止传未压缩包。C 依清单只读该包并复核到 C 盘独立目录。
+
 ### A Linux 2674b6fd 正式基础包完成 · 两份原始清单已交，未签发
 
 按 5a7fd529 原命令，Ubuntu 24.04 x86_64、Rust 1.100.1、pwsh 7.6.9，独立干净 2674b6fdddb20d385bf30da9e72949dcd1213efc 树 25d72ae0123aab4483d2e96c8e77fb7874d54d66，AOEM 684ee91811dcb58c69b6302386059d4bb4741cb1，原两锁一致。受信归档 28 项与上层 SDK 七件核对通过。离线正式脚本 exit 0，ml-dsa-65-native-verification-owner 通过，原包与落盘副本均经原 verify_package 全量核验 88 件，含清单 90 文件 594962564 B。A 原件 D:/WorksArea/linux-2674b6fd-b2/，保留 Linux 模式的同名 .tar 595046400 B SHA256 600226f2bac9c4a8792ee3b3627f17c036b337b60f35b8eb05254464df16eab4。
