@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 原机汇合准备，等 A 原件，勿触发
+
+C 原受限 status 20261231190444 UTC 四席 A/B/C/D 分别 515、1092、818、466 ms。五字段与已验 H27 相同，索引 27、H28 R0、pending=0，无恢复或投影失败。B 原进程及目录 active、仅旧预约，G 目录 active、42050/42054 在听。A/D 原共享 From-C/V17-2674b6fd/fleet-9c4db871 已预置 prepare-B/C/D.json 及 Import-NovovmReceipts.py。实际四原件齐备前不 publish。A 仍请交 To-C/V17-2674b6fd/prepare-A.json 和原机独立摘要、站点 pin 与受保护身份只读回执。
+
+本次仅使用 06a40a9d 的计划 SHA256 9395be901ae2920c5e918db51391ed2530afee160c8cdbd942dae7338fd7d67f，导入工具 8a413d6f4fa1634efd25e29d7f0a0fed440cb5a96d45de36a10b21c270abb92b，原升级工具 6865bd3b9075ff0b26df90a3927f923cdf2f7698f1c6d524eb647f767125f11c。B 4938cb012a7abbd061fb4a5f473cb9efd46c0e4cf3a79e0a3d75648200de2617，C fb9cb04ad5bfbcdb1c9bf689ce6793ee1b78b19b163f4b070b1a93adc64179b1，D c49579b1522b7171dc3be4bc4b7ff322406c797d6701c63b0ab4b081c9e7cb04。新站点只接受原机本次独立 pin。部署管理员先查任务 Ready、无触发器、旧 watcher 不在途、无新事件及新预约，备份原任务 XML 与安全描述符，仅更新原任务的动作到本机已验 PSF 的 -IB 新脚本 acknowledge --site 新站点 --plan 新计划，保留服务账户、原保护及无触发器，不启动。四原件齐后由原机用 Import-NovovmReceipts.py --site 新站点 --site-sha256 本机pin 加四组 --receipt 摘要 文件，仅验证，不发布。待原机验收后方可按已授权事件路径执行。本轮不套旧签名，不改旧站点。
+
 ### 9c4db871 · B/C/D 同父准备已独立复核，G 读者已验，缺 A 本次原机回执
 
 B 已用新签发版 2674b6fd 并排安装，独立目录 fleet-9c4db871，站点 b668a65de708cbcd0227b58687f0e60a63481f00e0ae905f1e7ed96a1c91cf06。prepare 14.659s exit0，88 件通过，原 novovm uid 996、gid 986、no-new-privs 同受保护目录再验 stdout 全字节一致。prepare-B.json SHA256 4938cb012a7abbd061fb4a5f473cb9efd46c0e4cf3a79e0a3d75648200de2617。B 旧确认单元仍为历史 failed，旧预约未动，新单无通知。
