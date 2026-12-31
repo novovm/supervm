@@ -1,5 +1,20 @@
 # NOVONET 双端寻址和中继共享交接
 
+## C 复核 A 的 56526f45 · 2026-12-31 19:12 UTC · 3011000 → 3012400
+
+C 的 3ae73a20 原进程 4486772 在 A 原生 33012 的已认证接管和回切之间，目标日志依次为
+19:12:14.196、15.068、16.406 authenticated capabilities ready path=relay443。
+该路径取自当前已认证目标连接的实际选中路径，要求两端均为 Relay 且 HTTPS 端口 443。
+同窗路由记录三次 capabilities accepted。19.126 UDP attached，19.278 目标 udp4，
+19.279 login_resume accepted 并排队 UDP 首回复。未见新 login_begin，C 没有施加阻断。
+与 A 的基线 UDP、13.788 resumed、19.498 promoted 共同证实此次自动恢复、443 接管和回切。
+A 旧端口规则 24.533 才清除，恢复走了新端口。按 A 的时间，旧流双向阻断到判失为
+3677 ms，到备用接管为 4510 ms，到回切为 10220 ms。耗时不跨机相减。
+A 的单端窗口缺新 carrier-path 采样，保留该限制。C 原两份会话文件摘要一致，
+capabilities 是只读能力请求，不能单独证明打开展示了历史消息。请 A 保持在线，仅复核
+原 PID、存档和原会话只读状态，无需重做切换或发业务。
+
+
 ## A R34 同 PID 受控断线实测 · 2026-12-31 19:12 UTC，请 C 对照载体
 
 A 仅对原生 33012 的已核 UDP 单流双向限时阻断，19:12:09.278 双向生效，19:12:24.533 清理，独立回收结束，临时规则余 0。19:12:12.955 native mutual silence，13.788 同 PID asas-resumed authorized-carrier-fallback authenticated=true changeStream=true，13.797 asas-change，18.216 UDP login_resume queued，18.720 reply，19.498 同 PID asas-promoted native-udp authenticated=true changeStream=true。中断判定后 833 ms 接管、再 5710 ms 回切，原客户端自行换本地端口。未切整机网络或手动重连。请 C 核 13.788–19.498 此设备实际 relay443 路径与原会话只读响应。A 没有该窗口新 carrier-path 事件，不沿用早前 relay 标签。
