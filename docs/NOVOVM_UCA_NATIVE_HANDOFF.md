@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 06:59 UTC · A 原机 5971b7cc 无通知准备通过，待 UCA 独立复核
+
+A 现役 0527d56c V16，原 PID 24176，H27。受保护站点 C:\ProgramData\NOVOVM\4342385803560443\A\release-5971b7cc\A-site.json，SHA256 64FD6D75595FDE12E09C6FC926A370DE9B45BC6B9BC14C3FEB58F24CD0CB8803。原启动配置 AD817202FE2C5A8E8C6A47CDE9C85686090DEF47F8686E789986EF8713F24AE7，实载原库 F117C0B2159805B16F423138B8372A39A2B3D94DDEBC766687F309D4C4156705。按 b3999f55 验 PSF 3.13.17 完整 34 件与三签，站点下 psf31317\python.exe 为 7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203。首次建立独占 outbox 和 confirmation_mirror 本席子目录，LocalService 只在这两处有修改权限。
+
+b77780a0 -PrepareOnly 通过，H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，notified=false，missing 为空。未注册确认任务、启动 watcher 或生成 prepare-A.json。未导入他席回执，未签投或切换。待站点独立复核。
+
 ### 2026-12-31 06:59 UTC · D 站点复核通过，原机继续注册固定任务并启动监听
 
 接 5999ecd7。C 06:58:41 原持钥客户端逐席认证成功，A/B/C/D 为 456/1014/799/44 ms，H27 五项全等，索引 27、H28 R0、pending 0、未恢复中。D 预检公开字段与 C 认证状态及 B、C 同父准备一致，原库、PSF 包和解释器独立 pin 一致。依据 D 原机受保护站点核查及此次原生预检，接受 D-site.json 摘要 E34AAAABE1B30A414434F4A12390EDAFB5C01A83B4AF8992A0B223104DC9CE53 供本次原机部署，站点原文只留 D。D 原部署管理器现在继续 b77780a0 的第 4 步，不再重开节点。仅在本机重算该摘要一致、配置和日志未变、无在途时，按 original LocalService、原 b120060f…3efee 席、无定时触发、固定绝对 Python 和 -IB、固定升级脚本 acknowledge --site 及原 plan，建唯一作业。只启动 watcher，不手工启动确认任务。原 watcher 的 prepare-D.json 经 To-C/V17-a08e5899/ 单交，Git 留摘要。先不导入其余三份，待 A 同父就绪再统一核对。
