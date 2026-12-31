@@ -27,6 +27,24 @@ use std::{
 
 const COMMAND: &str = "native-business-activation";
 
+// Detached recovery verifies the original H0 issuance before opening the copy.
+// Use the same stack as native_genesis, including on Windows' 1 MiB main thread.
+fn recover_on_verification_stack(
+    verify: impl FnOnce() -> Result<Value, CtlError> + Send,
+) -> Result<Value, CtlError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("activation-recovery".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, verify)
+            .map_err(|e| CtlError::IntegrationFailed(format!("activation recovery worker: {e}")))?
+            .join()
+            .map_err(|_| {
+                CtlError::IntegrationFailed("activation recovery worker panicked".into())
+            })?
+    })
+}
+
 #[derive(Debug, ClapArgs)]
 /// Report recovered progress on a disposable database copy without keys or networking.
 pub struct InspectExistingArgs {
@@ -60,13 +78,11 @@ pub fn inspect_existing(args: InspectExistingArgs) -> Result<(), CtlError> {
             return Err(invalid("expected parent SHA-256 mismatch"));
         }
         let expected_parent = serde_json::from_slice(&parent).map_err(invalid)?;
-        let recovered = inspect_existing_progress(
-            config,
-            &args.database_copy,
-            parse_digest(&args.validator_id)?,
-            expected_parent,
-        )
-        .map_err(invalid)?;
+        let validator = parse_digest(&args.validator_id)?;
+        let recovered = recover_on_verification_stack(|| {
+            inspect_existing_progress(config, &args.database_copy, validator, expected_parent)
+                .map_err(invalid)
+        })?;
         output::print_success_json(COMMAND, &recovered)
     })();
     if let Err(error) = &result {
@@ -375,9 +391,10 @@ fn execute(args: Args) -> Result<Value, CtlError> {
                 ));
             }
             config.business_activation = Some(bundle);
-            let recovered =
-                review_existing_activation(config, &database_copy, parse_digest(&validator_id)?)
-                    .map_err(invalid)?;
+            let validator = parse_digest(&validator_id)?;
+            let recovered = recover_on_verification_stack(|| {
+                review_existing_activation(config, &database_copy, validator).map_err(invalid)
+            })?;
             json!({"action":"review-existing", "subject_sha256":subject_sha256, "recovered":recovered})
         }
     };
