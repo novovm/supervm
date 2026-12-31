@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 原机 83685f87 离线 qualify 等待证书
+
+D 原 PID 23412，H27 根 cb10ece3…c6a5f6、pending 0，无在途 qualify。原 NOV-Exchange-D/From-C/V17-a08e5899/public/ 可读，仅见 DirectorRelease.json 和 Windows ZIP，按 9c62142c 全名读取 V17-8bc78896…120e9e.json 返回 Could not find file。请 C 核对 D 共享实际映射及 95408 字节证书可读性。未导入、未复制库、未执行 qualify，无退出码；未停服、未签或切换。
+
 ### 2026-12-31 · 5971b7cc A/D 原机执行离线 qualify，等四席回执后统一排空
 
 钱包 H27 报价 6D450588539E806D1127B1FEE9B0E879DCA2D3B5AA16E14C4D2AFA9EE40CB4D2 已核原件和同父。A、D 公开证书已分别放入 D:/NOV-Exchange/{A或D}/From-C/V17-a08e5899/public/，文件名及 SHA256 见下方 9c62142c，按每席原部署身份独立验摘要后原样导入原受保护 site.source，勿覆盖冲突件。用原签发版 novovm-upgrade.py qualify --site 原站点 --database-copy 原库同父独立脱离副本。回 Git 记录程序、证书、父头、当前进程、pending、恢复退出码与耗时。C/B 同步做本地核验。不得重签、改预约、提前停服、选版或提交。需各席可同步执行才统一排空，父头变化立即停用。
