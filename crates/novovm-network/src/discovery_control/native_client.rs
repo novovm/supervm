@@ -1150,6 +1150,17 @@ impl NativeLocatorDiscoveryV1 {
                             stage.as_str()
                         ),
                     );
+                } else if budget.is_some() {
+                    use crate::bound_session::BoundSessionStage::*;
+                    // Record completed local steps even when the next await times out.
+                    let step = match stage {
+                        OfferWritten => "uca-offer-written",
+                        ResponseVerified => "uca-response-verified",
+                        FinishedWritten => "uca-finished-written",
+                        FinishedVerified => "uca-finished-verified",
+                        OfferVerified | ResponseWritten => return Ok(()),
+                    };
+                    lookup_trace(index, step, started.elapsed());
                 }
                 Ok(())
             },

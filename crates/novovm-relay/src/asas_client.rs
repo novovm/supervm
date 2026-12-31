@@ -177,6 +177,12 @@ fn physical_udp_only() -> bool {
 }
 
 impl ClientConfigV1 {
+    fn uses_relay_only_fallback(&self, discovery: &NativeLocatorDiscoveryV1) -> bool {
+        self.carrier_relay_only
+            || (self.carrier_fallback
+                && discovery.seeds.iter().all(|s| !s.contact.relays.is_empty()))
+    }
+
     fn fallback_config(
         &self,
         discovery: &NativeLocatorDiscoveryV1,
@@ -185,10 +191,7 @@ impl ClientConfigV1 {
         // Reuse one relay-only owner for discovery and fallback whenever all
         // pinned seeds advertise an approved relay. Never infer a seed address
         // from the allow-list. Direct-only seeds can still serve discovery.
-        if self.carrier_relay_only
-            || (self.carrier_fallback
-                && discovery.seeds.iter().all(|s| !s.contact.relays.is_empty()))
-        {
+        if self.uses_relay_only_fallback(discovery) {
             config.with_relay_only()
         } else {
             Ok(config)
@@ -241,7 +244,18 @@ impl ClientConfigV1 {
             .discovery
             .clone()
             .context("directory profile required")?;
-        let carrier = self.directory_config(&discovery, physical_udp_only())?;
+        let physical = physical_udp_only();
+        let carrier = self.directory_config(&discovery, physical)?;
+        // Keep the same pinned CONNECT owner alive through the entire read as
+        // during login. Relay-only alone does not select a Windows interface.
+        #[cfg(windows)]
+        let (carrier, _connector) = if physical && self.uses_relay_only_fallback(&discovery) {
+            let mut carrier = carrier;
+            let guard = physical_relay::start(&mut carrier).await?;
+            (carrier, Some(guard))
+        } else {
+            (carrier, None)
+        };
         Self::signed_directory_candidates(discovery, self.identity()?, position, carrier).await
     }
 
@@ -1489,9 +1503,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             #[cfg(windows)]
             let settings = {
                 let mut settings = settings;
-                if std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
-                {
+                if physical_only {
                     connector = Some(physical_relay::start(&mut settings).await?);
                 }
                 settings
@@ -4315,6 +4327,15 @@ mod tests {
             .fallback_config(&mixed)?
             .with_bind_address(bind)
             .is_err());
+        assert!(automatic.uses_relay_only_fallback(&mixed));
+        assert!(!config.uses_relay_only_fallback(&mixed));
+        let mut direct = mixed.clone();
+        direct.seeds[0].contact.relays.clear();
+        assert!(!automatic.uses_relay_only_fallback(&direct));
+        assert!(automatic
+            .directory_config(&direct, true)?
+            .with_bind_address(bind)
+            .is_ok());
         let mut restricted = config.clone();
         restricted.carrier_relay_only = true;
         restricted.carrier_fallback = false;
