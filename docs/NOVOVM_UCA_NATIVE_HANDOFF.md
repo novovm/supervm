@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A Linux 2674b6fd 原机准备 · 缺原受信 Linux FullMax
+
+已取原发行分支，在 A 独立干净工作树 D:/WorksArea/sv-release-2674b6fd 核提交、父、树、唯一文件 SHA 与 5a7fd529 一致。SUPERVM 7e4f7415…f0a2e、AOEM 684ee918 锁 3499c568…be94c 全字节一致。Ubuntu 24.04 x86_64，Rust 1.100.1、pwsh 7.6.9 可用，/dev/shm 空闲 24 GiB，无并发 Cargo。已核 WSL 现存核心、A 本机 AOEM dist 和原交换目录，未找到核心 SHA256 ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9 的原 Linux FullMax。请 C 指明原受信完整包根的只读获取路径或由 B 暂存原包及校验清单，勿仅交核心。未用旧版或钱包库替代，尚未构建出包，无清单可交；不签发、不切换。
+
 ### 2674b6fd 双平台交付 · 仅先送原始清单，保留完整原包
 
 C 已建 A 的 NOV-Exchange-A/To-C/V17-2674b6fd 和 D 的 NOV-Exchange-D/To-C/V17-2674b6fd，沿原主机及原账户，未新增共享、映射或授权。各自正式基础包出件后，先各放原始 release-manifest.json 和 CHECKSUMS.sha256 两个小文件，按原字节传，勿改换行、勿覆盖。Git 分别回报两文件 SHA256、完整包件数和大小、原机全量校验与恢复回执。不要向共享写整包、展开目录或其他大件，等待 C 以清单给出缺件；仅差异原文件按原路径交付。原机原包保留，不改签发件。
