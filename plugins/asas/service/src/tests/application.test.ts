@@ -293,3 +293,17 @@ test('native UCA device can open another folder without crossing session or task
     assert.equal(status,'completed');
   }
 });
+
+test('Connection-only grants require UCA and cannot start inference or access tasks', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-connection-'));
+  const node = 'novovm-mldsa65:' + '1'.repeat(64);
+  const app = await Application.open(root, [{ ...peer, connectionOnly: true }], {
+    claude: { models: ['fixture'], run: async () => { throw Error('unexpected inference'); } }
+  });
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  await app.dispatch(peer.id, 'capabilities', {}, node, true);
+  await assert.rejects(app.dispatch(peer.id, 'capabilities', {}, node), /connection-only/);
+  await assert.rejects(app.dispatch(peer.id, 'capabilities', { claudeSelection: {} }, node, true), /connection-only/);
+  for (const operation of ['submit', 'events', 'result', 'cancel', 'claude_input'])
+    await assert.rejects(app.dispatch(peer.id, operation, {}, node, true), /connection-only/);
+});

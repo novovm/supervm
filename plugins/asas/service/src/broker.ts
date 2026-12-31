@@ -10,7 +10,7 @@ import type { ControlProvider } from './controls';
 import { ClaudeInputRequest, ClaudeInputReceipt, TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
 
-export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string; ucaAuthenticated?: boolean };
+export type Peer = { id: string; tokenSha256: string; projects: string[]; connectionOnly?: boolean; nodeId?: string; ucaAuthenticated?: boolean };
 const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
   engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),

@@ -38,6 +38,8 @@ export class Application {
     const peer = { ...grant, ucaAuthenticated, nodeId: nodeId === undefined ? undefined : NodeId.parse(nodeId) };
     // An empty legacy project list never authorizes a bearer-only caller.
     if ((ucaAuthenticated && !peer.nodeId) || (!ucaAuthenticated && !peer.projects.length)) throw Error('403 authenticated worker required');
+    if (grant.connectionOnly && (!ucaAuthenticated || operation !== 'capabilities' || input?.claudeSelection !== undefined))
+      throw Error('403 connection-only grant');
     const ownUsage = () => this.engines.claude ? { claude: this.broker.meter.view(peer.id, peer.nodeId) } : {};
     if (operation === 'capabilities') {
       if (this.engines.claude) await this.broker.meter.touch(peer.id, peer.nodeId);
