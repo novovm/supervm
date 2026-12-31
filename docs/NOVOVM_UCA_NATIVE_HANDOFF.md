@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 10:14 UTC · G 原读者 H27 正式前缀复验通过，新版工具缺运行环境
+
+同 5d29c2f4。G 保留原 chroot、845:845、no-new-privs，复核 PID 6935 原程序 SHA256 FADA8F38DE6193D199A4070E79C90E7471C0E1EAE28778B3EB7A52F7368F3DC8 和原 AOEM 643252DE…4264。原 profile 759C34E4…CE2B 的 check-installed-profile 退出 0，链 4342385803560443，锚点 0。首次独立调用未继承状态目录，报 activation parent missing from the verified local prefix。核实并使用原服务 XDG_STATE_HOME=/opt/novovm-4342385803560443/bootstrap-G/read-H1 后，从原 1 至 27 连续 proof 经 activation-parent 27 正式验真退出 0。H27.proof 为 D7FE9B57BCFB203B6CA34FBB5F63ABA42505C8045DA7BE20A829006035F1DBC9。原域 read-H1/.H27-release-check.02uIfphE/parent.json 564 B，SHA256 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6，与 B/C 同父。
+
+仍不能计作 5971b7cc 新版 prepare-reader 或 verify-reader。原宿主仅 Python 3.5.2、glibc 2.23，原版升级脚本 6865BD3B…5F11C 做内存语法检查第 115 行 invalid syntax，且缺 Path.is_relative_to、str.removeprefix。glibc 2.39 原 chroot 中缺 Python 3 和已验部署脚本，未发现该版发行目录。需在该边界可用的受信 Python 3.9+、完整标准库和原固定部署输入，沿用原 XDG_STATE_HOME。两项验证 H27 均无需 V17 新证书。不装工具、不更改边界，原服务 active，未切换。
+
 ### 2026-12-31 10:11 UTC · 5971b7cc 手动切换前检查
 
 接 5d29c2f4。原钱包受限读者 UCA-status-20261231101030 四席认证 A/B/C/D 309/902/586/129 ms，五项同 H27，索引 27、H28 R0、pending 0。B/C 父头文件均为 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6。B 独立副本 11 文件仍与原库一致，A/C 原票摘要同 a146949d，B 预约保留。D/To-C 截至本次只有 prepare-D.json。第三份原件到齐方可组装，尚无证书，不补签、不发业务。
