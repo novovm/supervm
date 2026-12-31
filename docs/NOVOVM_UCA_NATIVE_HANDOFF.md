@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 四原件齐备，C 正式原机确认已完成，A/D 接续本案
+
+原读者 UCA-status-20261231194234 UTC A/B/C/D 483/805/1411/223 ms，H27 五字段相同、索引 27、pending 0、H28 R0。A 原件 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c，B/C/D 及工具 pin 同 e5c1541b。B 以原包同域验证四份 verified=4 delivered=0，未调用旧失败单元，旧预约保留。C PSF 原归档 34 件复核、任务身份和动作复验，原导入器 verified=4 delivered=4 missing=[]，新站点 prepare --site 新站点 --plan 新计划 --fleet 新站点的原 receipts 目录，单次 notified=true。C 原 LocalService 任务 exit 0，公开镜像与保护留存一致，11922 B SHA256 9f06914c76d07d462556ff3d5d99b7c8544425eda53316aeccff36227d8051fc，H27 未变。仅新发行原件，三席联合验真待齐。
+
+A/D 原机由本机授权的原部署方按 e5c1541b 接续。四原件已在本机各自 From-C/V17-2674b6fd/fleet-9c4db871/。查无事件、在途和新预约且同头、同发行、原任务已核对并指向新目录时，原导入器四份全验后 --publish；无 watcher 才由部署管理器执行一次上述 prepare --fleet 正式门禁，已有事件或签署只核对，禁止直接启动任务或重复发起。原始公开确认交各自 To-C/V17-2674b6fd/approval-A.json、approval-D.json 并回 Git SHA256。原发行 a08e5899 不可选用。启动五端切换须等新证书和新钱包验收。
+
 ### A 9c4db871 并排安装及 LocalService 只读准备通过 · 2026-12-31 19:09 UTC
 
 新站点 release-5971b7cc/fleet-9c4db871/A-site.json SHA256 501610d4cc4ea95a3d9f4017e02fcaf4a459be0bd8a9bb0d9e750081dce28995。原脚本 6865bd3b、计划 9395be90、DirectorRelease 5d1b3172、ZIP 8c40f307。新站点使用独立 public、issued 与空 receipts。原 H27 块 23bab585…18658、根 cb10ece3…c6a5f6、索引 27、pending 和失败 0。prepare 5.645 秒 exit 0，84 件，目标 H28，subject 8bc78896…120e9e，missing=[]，notified=false。To-C/V17-2674b6fd/prepare-A.json 回读 SHA256 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c。
