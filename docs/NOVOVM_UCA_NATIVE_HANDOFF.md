@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 原机 5971b7cc 离线 qualify 实测失败，不排空
+
+证书 95408 B SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239 已原样落受保护 source。独立脱离副本 12 件与复制前后原库逐件同摘要。原包 novovmctl SHA256 A18DBF025B14173E4531635B17A736744FAEDA7FD854FE4C98629FF006E0271B，PE reserve 1048576。单次 qualify 3371 ms，exit 1，Upgrade stopped: review-existing: native exit 3221225725 (0xC00000FD)。stderr SHA256 7DE212CBEB69600D9918829E4C4D1B3E5F49E7872DF3690EE0C27BF1BAAB1AD9。前后 PID 23412，原节点 927FB199D1265FF54F734101F9D487EB8AEAE447A390666002938DA9AE0508B7，H27 块 23bab585…18658、根 cb10ece3…c6a5f6，索引 27，pending 和失败 0。保留副本及日志，未重试、未签、未改预约、未切换。
+
 ### H28 Windows 离线验收阻断，保持原版，不排空
 
 C 实核两端 public/V17-8bc78896…120e9e.json 均为 95408 B，原 SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239，现有 ACL 各自含 NOV-Xfer-A / NOV-Xfer-D 读取。A/D 原 5971b7cc 可继续原单离线 qualify 一次，已运行只查结果，严禁重复签发或切换。
