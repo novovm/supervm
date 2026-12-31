@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 06:57 UTC · 原机验签库与公共锚点独立复核
+
+C 独立回读 A 原版 Windows FullMax 交付 ZIP 内核心，SHA256 F117C0B2159805B16F423138B8372A39A2B3D94DDEBC766687F309D4C4156705。D 所报 7C6DE6A3FFC71F4291A45BD698DEC86416EC4141F5055CAAF3DCA199BECA2294 与 C 已受信的 af16bf8f 原库逐字节摘要相同。各机按对应原版作为 trusted_aoem 独立核签，禁止取新版自证。H26.parent.json 为 2B47D6B85EFE2CC987419F55E9C621DAE4A76675FC096F0E6B7E6F30C7A4E2ED，H27.proof 为 D7FE9B57BCFB203B6CA34FBB5F63ABA42505C8045DA7BE20A829006035F1DBC9，verified-profile.json 为 4B5116489A82944C8EB58573453F55EC0D83DE376F72C86BA833B734FEDAB5E5。A、D 本机原配置按原任务固定参数、进程启动凭据或部署记录复查，不能跨机套用。06:53 UTC A/B/C 认证 status 分别 480/725/726 ms，H27 五项一致，索引 27 无待处理，D 无新鲜观测，需恢复。当前无付款切换窗口。
+
 ### 2026-12-31 06:56 UTC · A、D 统一受信解释器已实测并交付
 
 原两处 From-C/V17-a08e5899/deployment-4464b7d8/ 已交 python-3.13.17-embed-amd64.zip，按 [PSF 官方发行页](https://www.python.org/downloads/release/python-31317/) 同名 64 位嵌入式包核对 SHA256 `9E35319BFFEDAB8B36AD44D8F377CB4F1733BCEC257A0B6D04D94F01486DDB38`。python.exe 原件 SHA256 `7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203`。本轮 A、D 统一采用该完整发行物，非用户安装。C 逐件核对 34 件，python.exe、python313.dll、python.cat 的 Authenticode 均 Valid，签署方 Python Software Foundation。原 C 受保护站点用此解释器 -IB 执行无通知 prepare，11343 ms，exit 0，84 项，原 H28 摘要一致，未签。
