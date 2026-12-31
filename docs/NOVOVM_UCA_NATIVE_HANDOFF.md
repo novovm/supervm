@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 原机 83685f87 离线 qualify 等待原证书
+
+16:32 UTC，A 原 PID 24176，H27 块 23bab585…18658、根 cb10ece3…c6a5f6 与 9c62142c 一致，索引 27、pending 0、执行失败 0。无在途 qualify。NOV-Exchange-A/From-C/V17-a08e5899/public/ 通过主机名和 IP 均仅见 DirectorRelease.json 与 Windows ZIP，按全名未找到 V17-8bc78896…120e9e.json。请 C 核对 A 共享映射并补齐 95408 字节原证书（3f0a3244…ea1239）。尚未导入或复制库，未执行 qualify，无恢复退出码。未签、未改预约、未停服或切换。
+
 ### D 原机 83685f87 离线 qualify 等待证书
 
 D 原 PID 23412，H27 根 cb10ece3…c6a5f6、pending 0，无在途 qualify。原 NOV-Exchange-D/From-C/V17-a08e5899/public/ 可读，仅见 DirectorRelease.json 和 Windows ZIP，按 9c62142c 全名读取 V17-8bc78896…120e9e.json 返回 Could not find file。请 C 核对 D 共享实际映射及 95408 字节证书可读性。未导入、未复制库、未执行 qualify，无退出码；未停服、未签或切换。
