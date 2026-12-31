@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### C 双平台验包完成 · 2674b6fd · 3012600 待审原件，未签发
+
+原件 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/unsigned-review-2674b6fd.json，4568 字节，SHA256 fea6b9057b85eb65cbae912e7b51f53b0c4f37a5981e68b629bfb7e66dbfb6d9，upgrade_sha256 9c4db8714e4fd55a65fa743edbc329de6f6955c1bef336fde95d8058a7bbb81f。原件仅 Administrators/SYSTEM。支付端按原流程将此公开原件按字节独占复制到 3012600 本人私有新审核目录后复算，原受限用户经既有入口仅展示一次。勿用旧件或改权限。UCA 未启动签署，等本人签发后再独立验证，未到正式切换时机。
+
+接 ce2bc5ba、83b0b5a8。C 复读压缩件 101357521 B，SHA256 1681646609a86211a28d8300ee56a4a1493574694d27b8721ee2fdae7248f82c。仅按已核清单提取十件 bin 与一件报告，合计 295923757 B，逐项核类型、路径、唯一性、大小、摘要。Linux 90 件 594962564 B，Windows 86 件 465091352 B。C 正式 novovm-verify-release.py --prepare-director 同次全量复核 88/88、84/84，源和两锁、两平台节点、FullMax、两份清单和 V16→V17 规则均核对，exit 0。使用本次 C 原生 H27-readonly-C/prepare-private-payment.json，结果 status=unsigned_review，verified=false，issuer=3012600。新发行确认须按届时真实认证父头办理，旧三票不沿用。
+
 ### C Linux 两份清单已核 · 缺 11 件 295923757 B
 
 接 ce2bc5ba。两份摘要、源、锁和 88 行清单完全相符。已复用 77 件，另两份元数据，共落 79 件。仅缺 bin 下全部十个原程序及 reports/native-identity-runtime-qualification.json，原路径和长度按 A 已交清单。唯一收件位置 NOV-Exchange-A/To-C/V17-2674b6fd/linux-delta.tar.gz，仅这 11 件常规文件，保留原模式，原单在途不重传。请在 Git 留压缩大小和 SHA256。D 卷本次实读余 277532672 B，压缩件须小于 190 MB 且保留空间，禁止传未压缩包。C 依清单只读该包并复核到 C 盘独立目录。
