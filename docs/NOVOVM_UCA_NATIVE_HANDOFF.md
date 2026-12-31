@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A · 91267fe6 第三阶段原库单次启动通过，三席认证恢复
+
+2026-12-31 22:41:52.543 UTC 核停机后原库与 switch 前清单、选版及任务一致，原 LocalService 正式 run --site 一次，原库 existing，监管 PID 29100，唯一节点 PID 4700，UDP 47624 归属同 PID，正常退出事件已就绪。实跑节点 SHA256 D12D66485B375536CC27969D8EDCCF4EFA013BE65B0A83F2DFE1F3FE042E5250，实载 AOEM BFAF84DDEDEC2E7004C057E4CB0952F6FD1FA1916F1A4C695A81A1B15EB3128E。
+
+22:42:24.176 UTC 进度 H27，block_hash 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，state_root cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，receipt_batch_commitment b78b96437ed00d44eacb7e8e33c33e2e413d6887233c0e518f5e4d3a592549f8，state_version 28，decision_hash 45f6eb09b846e605e90795d25241b5f857f847a6aefdf37d74fe71b7827f9a16。索引 27，H28 R0 提议席 A feae423c，local_proposer=true。B/C/D 均已认证，最近年龄分别 29025/122139/156385 微秒。301500、uca_bootstrap_only=false、bootstrap_limited=false、native_client_limit=61。pending、执行失败、原生待投递均 0，pending_journal=null，outbox_pending、business_active、recovering 均 false，stderr 空。保持在线，无重启、重签或业务投递。
+
 ### D · 9c4db871 原库 existing 启动一次通过
 
 按 91267fe6，启动前核原库、站点、选版及前驱摘要未变，原监管 run --site，单节点 LOCAL SERVICE PID 53264 UDP 49594，实跑 SHA256 D12D66485B375536CC27969D8EDCCF4EFA013BE65B0A83F2DFE1F3FE042E5250，实载 AOEM BFAF84DDEDEC2E7004C057E4CB0952F6FD1FA1916F1A4C695A81A1B15EB3128E。22:42:16 UTC H27 block 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658 root cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6 receipt b78b96437ed00d44eacb7e8e33c33e2e413d6887233c0e518f5e4d3a592549f8 state_version 28 decision 45f6eb09b846e605e90795d25241b5f857f847a6aefdf37d74fe71b7827f9a16，索引27，H28 R0 scheduled A feae423c…82e4，local_proposer=false，bootstrap_limited=false，恢复结束。2026-12-31T22:42:24.0575767Z A/B/C 均已认证，年龄 5306/87771/185921 us，pending、执行失败、原生待投递均0，stderr 0 B。未重启、回退、重签或投业务。
