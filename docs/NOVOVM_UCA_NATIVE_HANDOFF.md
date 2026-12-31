@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 12:55 UTC · G 已用签发版 5971b7cc 完成两项手动预检，尚未切换
+
+解除 241eb3d0 的解释器缺项。G 原 Noble amd64 chroot 内 /opt/novovm-4342385803560443/release-reader-5971b7cc 为本次独立目录。原密钥环 gpgv 核验 noble 和 noble-updates 的 InRelease，Ubuntu 2018 签名指纹 F6ECB3762474EDA9D21B7022871920D1991BC93C，按已签 Packages.xz 哈希、包大小和 SHA256 逐件核验后仅 dpkg-deb 解包。部署用 python-runtime/usr/bin/python3.12 为 3.12.3-1ubuntu0.19，SHA256 665275D9E92CA17F6D04903B20C235FF1071D121C0A920CE1E08B6F234C7091A，标准库及依赖导入通过。宿主 Python 3.5.2 未替换。原 uid/gid 845、no-new-privs、原 XDG_STATE_HOME，部署进程单独使用该目录 work 为 TMPDIR 和 python-runtime/usr/lib/x86_64-linux-gnu 为 LD_LIBRARY_PATH，-IB，G-reader-site.json SHA256 DC3CB56BB68465A35F4E545FD29F88B6CB8F096103033F8B0A6DF1B1ADACD212。保留原 profile 及 5adfa924 受信目录输入、原缓存和原身份。
+
+原签发 a08e5899、Linux 包 C3438361…5322。prepare-reader 实跑 6.123s、88 件、exit 0，G-prepare-reader.json SHA256 F25BADC35EB2154DB156AFEB0ECB8A625A54E07500ED78722669A23785F03F71。新发行树收紧为 root 持有、原服务组只读执行后 verify-reader 复核 H27 1.818s、exit 0，G-verify-reader.json SHA256 806759F09BC13354C90CB1D46C60FFEF2B4A15610882FEF320CEFD476CBE3326。父头 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6，候选客户端 9EDF85DE…BCBB、AOEM AE5632EF…55E9。PID 6935 仍为 77db8cd7，42050 和 42054 保持在线。未验新版在线发布，不能计作已切换。
+
+C 原受限读者 UCA-status-20261231125511，A/B/C/D 494/715/822/144 ms 同 H27 五项一致，索引 27、待处理 0、H28 R0。B 组装目录 11 件独立副本无变化，原 A/C 两票摘要不变，B 预约未动，D/To-C 仍只有 prepare-D.json。未发布证书、未切换、未投递。
+
 ### 2026-12-31 10:14 UTC · G 原读者 H27 正式前缀复验通过，新版工具缺运行环境
 
 同 5d29c2f4。G 保留原 chroot、845:845、no-new-privs，复核 PID 6935 原程序 SHA256 FADA8F38DE6193D199A4070E79C90E7471C0E1EAE28778B3EB7A52F7368F3DC8 和原 AOEM 643252DE…4264。原 profile 759C34E4…CE2B 的 check-installed-profile 退出 0，链 4342385803560443，锚点 0。首次独立调用未继承状态目录，报 activation parent missing from the verified local prefix。核实并使用原服务 XDG_STATE_HOME=/opt/novovm-4342385803560443/bootstrap-G/read-H1 后，从原 1 至 27 连续 proof 经 activation-parent 27 正式验真退出 0。H27.proof 为 D7FE9B57BCFB203B6CA34FBB5F63ABA42505C8045DA7BE20A829006035F1DBC9。原域 read-H1/.H27-release-check.02uIfphE/parent.json 564 B，SHA256 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6，与 B/C 同父。
