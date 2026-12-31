@@ -104,12 +104,35 @@ struct PublicationExpired(&'static str);
 #[derive(Default)]
 struct DirectoryBudget {
     connected_at: std::sync::OnceLock<tokio::time::Instant>,
+    relay_verified_at: std::sync::OnceLock<tokio::time::Instant>,
+    lookup_start: Option<tokio::time::Instant>,
     path: std::sync::OnceLock<crate::iroh_transport::IrohPathObserverV1>,
 }
 
 impl DirectoryBudget {
     fn connected(&self) {
         let _ = self.connected_at.set(tokio::time::Instant::now());
+    }
+
+    // Only the first authenticated relay flight may spend unused dial time.
+    // Never grant time for a queued offer, a missing Finished or another page.
+    fn verified_read_end(
+        &self,
+        dial_end: tokio::time::Instant,
+        slot: Duration,
+    ) -> Option<tokio::time::Instant> {
+        let connected = *self.connected_at.get()?;
+        let verified = *self.relay_verified_at.get()?;
+        (connected <= dial_end && verified >= connected && verified <= connected + slot)
+            .then(|| (verified + slot).min(dial_end + slot))
+    }
+
+    fn trace_io(&self, seed: usize, stage: &'static str) {
+        if self.lookup_start.is_some() {
+            if let Some(path) = self.path.get() {
+                path.trace_directory_io(seed, stage);
+            }
+        }
     }
 
     fn observe_publication(&self, stream: &CarrierStreamV1<'_>, sequence: u64, seed: usize) {
@@ -132,7 +155,16 @@ impl DirectoryBudget {
             Ok(value) => Ok(value),
             Err(err) => match self.connected_at.get() {
                 Some(connected) if *connected <= dial_end => {
-                    tokio::time::timeout_at(*connected + slot, work).await
+                    let auth_end = *connected + slot;
+                    let result = tokio::time::timeout_at(auth_end, &mut work).await;
+                    if result.is_err() {
+                        if let Some(until) = self.verified_read_end(dial_end, slot) {
+                            if until > tokio::time::Instant::now() {
+                                return tokio::time::timeout_at(until, work).await;
+                            }
+                        }
+                    }
+                    result
                 }
                 _ => Err(err),
             },
@@ -1055,7 +1087,9 @@ impl NativeLocatorDiscoveryV1 {
             }
         };
         // Only emit bounded facts. Do not expose peer addresses, errors or credentials.
-        let started = tokio::time::Instant::now();
+        let started = budget
+            .and_then(|b| b.lookup_start)
+            .unwrap_or_else(tokio::time::Instant::now);
         let failure = |step: &str, error: &anyhow::Error| {
             use crate::iroh_transport::{
                 IrohConnectRefusedV1, IrohConnectUnavailableV1, IrohConnectionCapacityV1,
@@ -1115,6 +1149,14 @@ impl NativeLocatorDiscoveryV1 {
             budget.connected();
             if sequence.is_none() {
                 lookup_trace(index, "uca-stream", started.elapsed());
+                if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    if let Some(path) = stream.iroh_path_observer() {
+                        let _ = budget.path.set(path);
+                        budget.trace_io(index, "connected");
+                    }
+                }
             }
         }
         phase("connected");
@@ -1174,6 +1216,11 @@ impl NativeLocatorDiscoveryV1 {
                 Local(source) => failure("auth-local", source),
             }
         })?;
+        if let Some(budget) = budget {
+            if budget.lookup_start.is_some() && stream.selected_path()? == "relay" {
+                let _ = budget.relay_verified_at.set(tokio::time::Instant::now());
+            }
+        }
         phase("domain");
         let instance =
             select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None)
@@ -1794,7 +1841,10 @@ impl NativeLocatorDiscoveryV1 {
                 let mut after = [0; 32];
                 let mut resumed = false;
                 loop {
-                    let budget = DirectoryBudget::default();
+                    let budget = DirectoryBudget {
+                        lookup_start: Some(started),
+                        ..Default::default()
+                    };
                     let read = async {
                         loop {
                             let (mut stream, channel, instance) = self
@@ -1893,6 +1943,7 @@ impl NativeLocatorDiscoveryV1 {
                         }
                     };
                     let result = budget.run(read).await.inspect_err(|_| trace("uca-timeout"));
+                    budget.trace_io(index + 1, "end");
                     let interrupted = match &result {
                         Err(_) => true,
                         Ok(Err(e)) => is_service_transport_failure(e),
@@ -3482,6 +3533,26 @@ mod tests {
         let (discovery, application) = tokio::join!(discovery, application);
         application?;
         discovery
+    }
+
+    #[test]
+    fn only_verified_relay_can_reuse_dial_slack_within_original_two_slots() {
+        let start = tokio::time::Instant::now();
+        let slot = Duration::from_secs(8);
+        let end = start + slot;
+        let budget = DirectoryBudget::default();
+        let connected = start + Duration::from_secs(2);
+        budget.connected_at.set(connected).unwrap();
+        assert_eq!(budget.verified_read_end(end, slot), None);
+        budget.relay_verified_at.set(connected + slot).unwrap();
+        assert_eq!(budget.verified_read_end(end, slot), Some(end + slot));
+        assert!(budget.relay_verified_at.set(end + slot).is_err());
+        let late = DirectoryBudget::default();
+        late.connected_at.set(connected).unwrap();
+        late.relay_verified_at
+            .set(connected + slot + Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(late.verified_read_end(end, slot), None);
     }
 
     #[tokio::test]

@@ -1782,37 +1782,57 @@ async fn serve_directory_stream(
     let trace = std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").is_some();
     let started = Instant::now();
     let mut stage = "entry";
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
-        let (mut channel, _) = authenticate_structured_service_client_observed(
-            &mut stream,
-            &identity,
-            policy,
-            &mut HandshakeReplayCacheV1::new(8),
-            &mut |step, _| {
-                stage = step.as_str();
-                Ok(())
-            },
-        )
-        .await?;
-        let instance = store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?
-            .instance();
-        select(&mut stream, &mut channel, pins, Some(instance)).await?;
-        stage = "domain_selected";
-        serve_authenticated_node_locators_with_uca_v2(
-            &mut stream,
-            channel,
-            store,
-            pins,
-            &identity,
-            authority,
-        )
-        .await?;
-        stage = "served";
-        Ok(())
-    })
-    .await;
+    let slot = Duration::from_secs(8);
+    let auth_end = tokio::time::Instant::now() + slot;
+    let mut verified_ms = None;
+    let mut verified_path = "unknown";
+    let result = {
+        let authenticate = async {
+            authenticate_structured_service_client_observed(
+                &mut stream,
+                &identity,
+                policy,
+                &mut HandshakeReplayCacheV1::new(8),
+                &mut |step, _| {
+                    stage = step.as_str();
+                    Ok(())
+                },
+            )
+            .await
+        };
+        match tokio::time::timeout_at(auth_end, authenticate).await {
+            Err(timeout) => Err(timeout),
+            Ok(Err(error)) => Ok(Err(anyhow::Error::from(error))),
+            Ok(Ok((mut channel, _))) => {
+                // Only a peer with a verified Finished gets an RPC window.
+                // Domain selection, all requests and close share one deadline.
+                let verified = tokio::time::Instant::now();
+                verified_ms = Some(started.elapsed().as_millis());
+                verified_path = stream.selected_path().unwrap_or("unknown");
+                let end = directory_rpc_end(auth_end, verified, slot, verified_path == "relay");
+                tokio::time::timeout_at(end, async {
+                    let instance = store
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?
+                        .instance();
+                    select(&mut stream, &mut channel, pins, Some(instance)).await?;
+                    stage = "domain_selected";
+                    serve_authenticated_node_locators_with_uca_v2(
+                        &mut stream,
+                        channel,
+                        store,
+                        pins,
+                        &identity,
+                        authority,
+                    )
+                    .await?;
+                    stage = "served";
+                    Ok(())
+                })
+                .await
+            }
+        }
+    };
     if trace {
         let outcome = match &result {
             Ok(Ok(())) => "complete",
@@ -1820,12 +1840,26 @@ async fn serve_directory_stream(
             Err(_) => "deadline",
         };
         eprintln!(
-            "directory inbound {outcome} last={stage} elapsed_ms={}",
+            "directory inbound {outcome} last={stage} elapsed_ms={} verified_ms={verified_ms:?} path={verified_path}",
             started.elapsed().as_millis()
         );
     }
     result?
 }
+
+fn directory_rpc_end(
+    auth_end: tokio::time::Instant,
+    verified: tokio::time::Instant,
+    slot: Duration,
+    relay: bool,
+) -> tokio::time::Instant {
+    if relay && verified <= auth_end {
+        verified + slot
+    } else {
+        auth_end
+    }
+}
+
 pub(super) fn resident_locator_authority(
     queries: query_carrier::Ingress,
     pins: Pins,
@@ -1999,6 +2033,18 @@ async fn select(
 mod tests {
     use super::*;
     use crate::native_pipeline::consensus::native::tests::separated_material;
+
+    #[test]
+    fn only_an_authenticated_relay_gets_one_bounded_rpc_window() {
+        let start = tokio::time::Instant::now();
+        let slot = Duration::from_secs(8);
+        let end = start + slot;
+        let verified = start + Duration::from_secs(6);
+        assert_eq!(directory_rpc_end(end, verified, slot, false), end);
+        assert_eq!(directory_rpc_end(end, verified, slot, true), verified + slot);
+        assert_eq!(directory_rpc_end(end, end, slot, true), end + slot);
+        assert_eq!(directory_rpc_end(end, end + slot, slot, true), end);
+    }
 
     #[test]
     fn standalone_close_only_tolerates_timeout_after_verified_work() -> Result<()> {

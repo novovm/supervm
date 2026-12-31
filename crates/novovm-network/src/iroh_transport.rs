@@ -55,6 +55,25 @@ pub struct IrohPathSampleV1 {
 }
 
 impl IrohPathObserverV1 {
+    // A completed local write only queued the offer. Stream frame counters
+    // distinguish a silent peer from a partial response without logging data.
+    pub(crate) fn trace_directory_io(&self, seed: usize, stage: &'static str) {
+        let stats = self.0.stats();
+        let paths = self.0.paths();
+        let rtt = paths
+            .iter()
+            .find(|path| path.is_selected())
+            .map_or(0, |path| path.stats().rtt.as_millis());
+        eprintln!(
+            "ASAS directory-io {seed} {stage} rtt_ms={rtt} tx_stream={} rx_stream={} rx_ack={} lost={} rx_close={}",
+            stats.frame_tx.stream,
+            stats.frame_rx.stream,
+            stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks),
+            stats.lost_packets,
+            stats.frame_rx.connection_close,
+        );
+    }
+
     /// Sample validated QUIC paths, not candidate IPs or home relay status.
     /// Deliberately omit all addresses, keys and disconnect reasons.
     pub(crate) fn record_directory_paths(&self, sequence: u64, seed: usize, stage: &'static str) {
