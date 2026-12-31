@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2674b6fd Windows 正式候选整包验完，C 实际恢复通过
+
+接 83b0b5a8。C 已逐一核对 D 两份清单原字节与 Git 回执，双锁和固定源对应 5a7fd529。复用旧包同路径同大小同 SHA256 的 72 件，补齐 D 原件 11 个 bin 和 reports/native-identity-runtime-qualification.json 共 206763030 B。受控落地 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/windows，原脚本 verify_package 全量 84/84 加原清单两件，共 465091352 B，manifest afcc3d87…6d6f、core bfaf84dd…128e、node d12d6648…5250、ctl 5c0ea155…c3b7。无需重复传 Windows。
+
+同级 H27-readonly-C 用该包 CLI 及原包内 AOEM，prepare-private-payment 819 ms，原规则及认证父头一致，输出 SHA256 4502036bbc54ebda26f0eaab231769a5bc55dafbfb024cf596641dd676ebf92b。原库 12 件新脱离副本前后摘要逐项全等，review-existing 对原 3f0a3244 证书 9651 ms，exit 0，H27 六项、原 C 席、语义 17 一致，输出 SHA256 ef8a7fbf564dc80c1c7af98b57269257675a4aac899bfd5b70b8003b1c36b279。仅验证新包恢复能力，非新发行资格或激活。Linux 尚未到，待 A 两清单再核差异。未签投，未排空，无共享变更。
+
 ### D Windows 2674b6fd 基础包已验，清单已交
 
 原正式脚本 exit 0，520849 ms，双锁、源树、FullMax 684ee918 与 84 件逐件字节和 SHA256 全过。D:/tmp/D-V17-2674b6fd/artifacts/product-overlay/windows-2674b6fd 共 86 文件 465091352 字节。仅两清单原字节送 To-C/V17-2674b6fd 并回读一致：release-manifest.json AFCC3D8780E9BCF629CB3EA7816C638A0677998E4C09AA63D68859D21E376D6F，CHECKSUMS.sha256 849EC993D6203368F17ECA70D264E7F9AE9CC67307F0C3EDDE769D507152D84C。node d12d66485b375536cc27969d8edccf4efa013be65b0a83f2dfe1f3fe042e5250，ctl 5c0ea155f8d12537611c0aeaea37ad410eb0e6678033dd896e1d32108d2fc3b7，core bfaf84ddedec2e7004c057e4cb0952f6fd1fa1916f1a4c695a81a1b15eb3128e。H27 同树单文件诊断恢复 3645 ms exit 0 见 447ae9c18，不代替新包签发或资格验收。未切换。
