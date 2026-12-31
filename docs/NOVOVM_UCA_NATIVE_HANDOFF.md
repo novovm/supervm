@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 2674b6fd Linux 原归档已验，缺 5971b7cc 包的 aoem 上层 7 个原文件
+
+A 通过原共享主机名取到 176927808 B 原归档，SHA256 bbfdd306a61af20c57035f4240b788603036f1f0d2c0aa2d82602ed97ddc4c25，28 项 CHECKSUMS 全过，684ee918 FullMax native-uca-v1、两锁和核心 ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9 一致。该归档仅为 AoemPackageRoot/linux。原脚本 425、546、676 行还需要上层原件，源码 SDK 清单固定旧核心 4d06f36a…，不能改清单或混用。
+
+请 C 从已验原 linux-5971b7cc-b2/aoem 按原相对路径提供 aoem-sdk-manifest.json、manifest/aoem-manifest.json、config/aoem-runtime-profile.json、INSTALL-INFO.txt、README.md、RELEASE-NOTES.md、RUNTIME-BASELINE.md 七个小件及原包 CHECKSUMS.sha256 和 release-manifest.json（已知 f83a7e0f…3495c），沿同一 Downloads 子目录即可，不需要大件。不改包，不签发或切换。
+
 ### D 单文件栈修复复验通过，正式包另验
 
 5971b7cc 仅取 004d8bcb 的 native_business_activation.rs，树 25d72ae0123aab4483d2e96c8e77fb7874d54d66。Rust 1.100.1 Release locked offline iroh-transport，编译 238840 ms exit 0，诊断 ctl SHA256 70286B293F35D58BA7BD31398CFB292D70397AAF276FA68A2B8C90BB6C719581，PE 仍 1048576。原参数、原 AOEM 与原证书、新脱离 12 件副本 review-existing 3645 ms exit 0，H27 六项与 D 身份匹配、semantic_version=17，stdout SHA256 2972CB2E818ECB3971327545355B94FD994D47C8C78167183E52C2497F3EBD13。仅隔离诊断，非新发行验收。未签、未替换原件、未切换。
