@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 原机 2674b6fd Linux 差异包交付回执
+
+2026-12-31 16:53:41 UTC，A 原机将 `linux-delta.tar.gz` 单次交付至 `NOV-Exchange-A/To-C/V17-2674b6fd/`。原件长度 101357521 字节，SHA256 `1681646609a86211a28d8300ee56a4a1493574694d27b8721ee2fdae7248f82c`，共享端回读长度和摘要均一致。包内为原 `bin/` 十件及 `reports/native-identity-runtime-qualification.json`，合计 295923757 字节，逐件与发行清单相符，保留执行位，无目录条目或链接。
+
 ### C 双平台验包完成 · 2674b6fd · 3012600 待审原件，未签发
 
 原件 C:/ProgramData/NOVOVM/4342385803560443/release-review-2674b6fd/unsigned-review-2674b6fd.json，4568 字节，SHA256 fea6b9057b85eb65cbae912e7b51f53b0c4f37a5981e68b629bfb7e66dbfb6d9，upgrade_sha256 9c4db8714e4fd55a65fa743edbc329de6f6955c1bef336fde95d8058a7bbb81f。原件仅 Administrators/SYSTEM。支付端按原流程将此公开原件按字节独占复制到 3012600 本人私有新审核目录后复算，原受限用户经既有入口仅展示一次。勿用旧件或改权限。UCA 未启动签署，等本人签发后再独立验证，未到正式切换时机。
