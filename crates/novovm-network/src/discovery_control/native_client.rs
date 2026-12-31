@@ -95,14 +95,30 @@ async fn paired_selection_or_directory<T>(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("publication lease elapsed at {0}")]
+struct PublicationExpired(&'static str);
+
 // A cold carrier dial is outside the directory's RPC lifetime. Start the
 // second clock once, on the first stream, never on a page or a retry.
 #[derive(Default)]
-struct DirectoryBudget(std::sync::OnceLock<tokio::time::Instant>);
+struct DirectoryBudget {
+    connected_at: std::sync::OnceLock<tokio::time::Instant>,
+    path: std::sync::OnceLock<crate::iroh_transport::IrohPathObserverV1>,
+}
 
 impl DirectoryBudget {
     fn connected(&self) {
-        let _ = self.0.set(tokio::time::Instant::now());
+        let _ = self.connected_at.set(tokio::time::Instant::now());
+    }
+
+    fn observe_publication(&self, stream: &CarrierStreamV1<'_>, sequence: u64, seed: usize) {
+        if std::env::var_os("NOVOVM_ASAS_TIMING_DIRECTORY").is_some() {
+            if let Some(observer) = stream.iroh_path_observer() {
+                observer.record_directory_paths(sequence, seed, "connected");
+                let _ = self.path.set(observer);
+            }
+        }
     }
 
     async fn run<F: std::future::Future>(
@@ -114,7 +130,7 @@ impl DirectoryBudget {
         tokio::pin!(work);
         match tokio::time::timeout_at(dial_end, &mut work).await {
             Ok(value) => Ok(value),
-            Err(err) => match self.0.get() {
+            Err(err) => match self.connected_at.get() {
                 Some(connected) if *connected <= dial_end => {
                     tokio::time::timeout_at(*connected + slot, work).await
                 }
@@ -145,26 +161,75 @@ fn locator_failure(error: &anyhow::Error) -> &'static str {
 
 const PUBLICATION_PAUSE: Duration = Duration::from_secs(5);
 
-// Charge a failed UCA publication's transport wait to this round's pause.
-// A slow write left over from an earlier round must not erase the pacing of
-// a newer one. An optional observer timeout after PUT cannot undo the ACK.
+// Charge only the interrupted directory's own transport wait to its pause.
+// Optional observer work after PUT cannot undo the joint acknowledgement.
 fn retry_publication<T>(
     result: &std::result::Result<Result<T>, tokio::time::error::Elapsed>,
     pending_uca: bool,
 ) -> bool {
     let interrupted = match result {
         Err(_) => true,
-        Ok(Err(error)) => is_service_transport_failure(error),
+        Ok(Err(error)) => is_service_transport_failure(error) || error.is::<PublicationExpired>(),
         Ok(Ok(_)) => false,
     };
     pending_uca && interrupted
 }
 
-fn publication_pause(retry: bool, elapsed: Duration) -> Duration {
-    if retry {
-        PUBLICATION_PAUSE.saturating_sub(elapsed)
-    } else {
-        PUBLICATION_PAUSE
+// Keep the normal batch together, but never make a failed seed wait on a
+// different seed's success timer. A retry must not wake a healthy peer early.
+#[derive(Clone, Copy)]
+enum PublicationSlot {
+    Ready,
+    Writing,
+    Cooling(tokio::time::Instant),
+}
+
+async fn wait_for_publication<F>(
+    writes: &mut futures_util::stream::FuturesUnordered<F>,
+    slots: &mut [PublicationSlot],
+) where
+    F: std::future::Future<Output = (usize, Option<tokio::time::Instant>)>,
+{
+    use futures_util::StreamExt;
+    use tokio::time::{sleep_until, Instant};
+    // No publishable route yet. Address changes still interrupt this wait.
+    if writes.is_empty() && slots.iter().all(|s| matches!(s, PublicationSlot::Ready)) {
+        tokio::time::sleep(PUBLICATION_PAUSE).await;
+        return;
+    }
+    let mut batch = None;
+    loop {
+        let due = slots
+            .iter()
+            .filter_map(|slot| match slot {
+                PublicationSlot::Cooling(at) => Some(*at),
+                _ => None,
+            })
+            .min();
+        let timer = async {
+            match due {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            Some((index, retry_at)) = writes.next(), if !writes.is_empty() => {
+                let at = retry_at.unwrap_or_else(|| {
+                    *batch.get_or_insert_with(|| Instant::now() + PUBLICATION_PAUSE)
+                });
+                slots[index] = PublicationSlot::Cooling(at);
+            }
+            _ = timer => {
+                let now = Instant::now();
+                for slot in slots.iter_mut() {
+                    if matches!(slot, PublicationSlot::Cooling(at) if *at <= now) {
+                        *slot = PublicationSlot::Ready;
+                    }
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -1053,6 +1118,11 @@ impl NativeLocatorDiscoveryV1 {
             }
         }
         phase("connected");
+        if let Some(sequence) = sequence {
+            if let Some(budget) = budget {
+                budget.observe_publication(&stream, sequence, index);
+            }
+        }
         stream
             .write_frame(NATIVE_DISCOVERY_ENTRY)
             .await
@@ -1168,10 +1238,7 @@ impl NativeLocatorDiscoveryV1 {
             );
             if let Some((address, pinned)) = indexed {
                 let ttl = record.expires_at_ms.saturating_sub(now_ms()?).min(30_000);
-                ensure!(
-                    ttl > 0,
-                    "UCA locator expired during discovery authentication"
-                );
+                ensure!(ttl > 0, PublicationExpired("before-uca"));
                 client
                     .put_uca_locator_v2(
                         address,
@@ -1191,7 +1258,7 @@ impl NativeLocatorDiscoveryV1 {
                 );
                 // Only mirror a UCA publication after this same directory acknowledged it.
                 let remaining = record.expires_at_ms.saturating_sub(now_ms()?).min(ttl);
-                ensure!(remaining > 0, "service lease expired after UCA publication");
+                ensure!(remaining > 0, PublicationExpired("after-uca"));
                 client
                     .put_node_locator_v1(record.sequence, remaining.try_into()?, pinned.to_vec())
                     .await?;
@@ -1895,11 +1962,11 @@ impl NativeLocatorDiscoveryV1 {
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
-        use futures_util::{stream::FuturesUnordered, StreamExt};
+        use futures_util::stream::FuturesUnordered;
         // At most one exchange per approved seed. A slow directory retains its
         // own RPC deadline without holding up renewal on responsive peers.
         let mut writes = FuturesUnordered::new();
-        let mut busy = vec![false; self.seeds.len()];
+        let mut slots = vec![PublicationSlot::Ready; self.seeds.len()];
         'publish: while !stop.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(pool) = &observers {
                 pool.refresh_grants().await;
@@ -1949,13 +2016,14 @@ impl NativeLocatorDiscoveryV1 {
                 let published = NativeMailboxEndpointV7::from_record(&record)?.map(|v| v.address);
                 let record = Arc::new(record);
                 for (index, seed) in self.seeds.iter().enumerate() {
-                    if busy[index] {
+                    if !matches!(slots[index], PublicationSlot::Ready) {
                         continue;
                     }
-                    busy[index] = true;
+                    slots[index] = PublicationSlot::Writing;
                     let (record, pinned) = (record.clone(), pinned.clone());
                     let (observers, wake, last) = (&observers, &wake, &last);
                     writes.push(async move {
+                        let started = tokio::time::Instant::now();
                         let indexed = address.zip(pinned.as_ref().map(|p| p.as_slice()));
                         let acknowledged = std::sync::atomic::AtomicBool::new(false);
                         let ack = || {
@@ -1978,6 +2046,9 @@ impl NativeLocatorDiscoveryV1 {
                                 Some(&budget),
                             ))
                             .await;
+                        if let Some(path) = budget.path.get() {
+                            path.record_directory_paths(sequence, index + 1, "end");
+                        }
                         let pending_uca = address.is_some() && !acknowledged.into_inner();
                         let outcome = match &result {
                             Ok(Ok(_)) => "acknowledged",
@@ -1991,6 +2062,7 @@ impl NativeLocatorDiscoveryV1 {
                                     }
                                     "bounded application locator lease required" => "lease",
                                     "discovery receipt differs" => "receipt",
+                                    _ if error.is::<PublicationExpired>() => "lease-elapsed",
                                     _ => observer_cause(error),
                                 };
                                 crate::native_application::timing::record(
@@ -2011,27 +2083,13 @@ impl NativeLocatorDiscoveryV1 {
                                 index + 1
                             ),
                         );
-                        (index, retry_publication(&result, pending_uca))
+                        let retry_at = retry_publication(&result, pending_uca)
+                            .then(|| started + PUBLICATION_PAUSE);
+                        (index, retry_at)
                     });
                 }
             }
-            let renewal = async {
-                let started = tokio::time::Instant::now();
-                let pause = if let Some((index, retry)) = writes.next().await {
-                    busy[index] = false;
-                    publication_pause(retry, started.elapsed())
-                } else {
-                    PUBLICATION_PAUSE
-                };
-                let delay = tokio::time::sleep(pause);
-                tokio::pin!(delay);
-                loop {
-                    tokio::select! {
-                        _ = &mut delay => break,
-                        Some((index, _)) = writes.next(), if !writes.is_empty() => busy[index] = false,
-                    }
-                }
-            };
+            let renewal = wait_for_publication(&mut writes, &mut slots);
             if !publication_changed(
                 renewal,
                 scope.service_address_changed(&current),
@@ -2044,7 +2102,7 @@ impl NativeLocatorDiscoveryV1 {
             }
             // Obsolete routes must not hold a seed or notify a new mapping.
             writes.clear();
-            busy.fill(false);
+            slots.fill(PublicationSlot::Ready);
         }
         Ok(())
     }
@@ -2656,22 +2714,61 @@ mod tests {
     async fn publication_timeout_only_spends_the_unacknowledged_uca_pause() {
         let timed_out =
             tokio::time::timeout(Duration::ZERO, std::future::pending::<Result<()>>()).await;
-        let elapsed = Duration::from_millis(1200);
-        assert_eq!(
-            publication_pause(retry_publication(&timed_out, true), elapsed),
-            PUBLICATION_PAUSE - elapsed
-        );
-        assert_eq!(
-            publication_pause(retry_publication(&timed_out, true), Duration::from_secs(8)),
-            Duration::ZERO
-        );
+        assert!(retry_publication(&timed_out, true));
         // Confirmed UCA + optional read timeout, plain NODE, success and
         // unclassified rejection all retain the full pause.
         assert!(!retry_publication(&timed_out, false));
         assert!(!retry_publication(&Ok(Ok(())), true));
         let rejection = Ok(Err::<(), _>(anyhow::anyhow!("rejected")));
         assert!(!retry_publication(&rejection, true));
-        assert_eq!(publication_pause(false, elapsed), PUBLICATION_PAUSE);
+        let expired = Ok(Err::<(), _>(PublicationExpired("after-uca").into()));
+        assert!(retry_publication(&expired, true));
+        assert!(!retry_publication(&expired, false));
+    }
+
+    #[tokio::test]
+    async fn slow_second_failure_does_not_wait_for_or_relaunch_healthy_seed() {
+        use futures_util::{future::ready, stream::FuturesUnordered};
+        use tokio::time::{timeout, Instant};
+        let mut writes = FuturesUnordered::new();
+        let mut slots = [PublicationSlot::Writing; 2];
+        writes.push(ready((0, None)));
+        writes.push(ready((1, Some(Instant::now() - Duration::from_secs(1)))));
+        timeout(
+            Duration::from_secs(1),
+            wait_for_publication(&mut writes, &mut slots),
+        )
+        .await
+        .expect("overdue second seed blocked by healthy peer");
+        assert!(matches!(slots[0], PublicationSlot::Cooling(_)));
+        assert!(matches!(slots[1], PublicationSlot::Ready));
+        assert!(writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_other_inflight_exchange_and_its_deadline() {
+        use futures_util::{future::ready, stream::FuturesUnordered};
+        use tokio::time::{timeout, Instant};
+        let now = Instant::now();
+        let later = now + PUBLICATION_PAUSE;
+        let mut slots = [
+            PublicationSlot::Writing,
+            PublicationSlot::Cooling(later),
+            PublicationSlot::Writing,
+        ];
+        let mut writes = FuturesUnordered::new();
+        writes.push(futures_util::future::Either::Left(ready((0, Some(now)))));
+        writes.push(futures_util::future::Either::Right(std::future::pending()));
+        timeout(
+            Duration::from_secs(1),
+            wait_for_publication(&mut writes, &mut slots),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(slots[0], PublicationSlot::Ready));
+        assert!(matches!(slots[1], PublicationSlot::Cooling(at) if at == later));
+        assert!(matches!(slots[2], PublicationSlot::Writing));
+        assert_eq!(writes.len(), 1);
     }
 
     #[tokio::test]

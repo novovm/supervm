@@ -55,6 +55,38 @@ pub struct IrohPathSampleV1 {
 }
 
 impl IrohPathObserverV1 {
+    /// Sample validated QUIC paths, not candidate IPs or home relay status.
+    /// Deliberately omit all addresses, keys and disconnect reasons.
+    pub(crate) fn record_directory_paths(&self, sequence: u64, seed: usize, stage: &'static str) {
+        let paths = self.0.paths();
+        let direct = paths.iter().filter(|p| p.is_ip()).count();
+        let relay = paths.iter().filter(|p| p.is_relay()).count();
+        let selected = paths.iter().find(|p| p.is_selected());
+        let (kind, rtt, lost, tx, rx) = match selected {
+            Some(path) => {
+                let stats = path.stats();
+                let kind = if path.is_ip() {
+                    "direct"
+                } else if path.is_relay() {
+                    "relay"
+                } else {
+                    "other"
+                };
+                (
+                    kind,
+                    stats.rtt.as_micros(),
+                    stats.lost_packets,
+                    stats.udp_tx.datagrams,
+                    stats.udp_rx.datagrams,
+                )
+            }
+            None => ("none", 0, 0, 0, 0),
+        };
+        crate::native_application::timing::record("locator-path", format_args!(
+            "sequence={sequence} seed={seed} sample={stage} direct={direct} relay={relay} selected={kind} rtt_us={rtt} lost={lost} tx={tx} rx={rx}"
+        ));
+    }
+
     /// Point-in-time diagnostic only. Neither configured URLs nor a connected
     /// relay prove selection. Never expose the address or use this for trust.
     pub(crate) fn selected_kind(&self) -> Option<&'static str> {
