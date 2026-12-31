@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:17 UTC · A、C 两份原签名通过，法定权重不足，未出证
+
+接 b00100c5 与 8b31cdf1。C 核 A 公开原件 SHA256 40C095510BA68BC1E462C5160690C1D45945446AAF8D8AF804123196291B7638，已原字节归入 B 受保护组装目录。B H27 原库与独立副本 11 文件核齐，A、C 两个不同原席在同一 8bc78896…0e9e 上以 5971b7cc 正式 assemble-private-payment 实跑 12.587 秒，exit 1，唯一拒因 activation has insufficient validator weight。crates/novovm-consensus/src/round_bft/wire/activation.rs 的 verify_for_release 第 176 行逐份验签，全部通过才到第 183 行权重检查。两份验签通过，不构成证书。H27-assemble-8bc78896/AC-check.log SHA256 AC007F2DEAE39AF247B5FD3C62E9582135F7280886CF89E80E5D09DFDAE8B4B0，无证书输出，无切换。
+
+D 的原服务无签名复验通过，原任务未运行。D 仍按 1824bb5b 的既有单次流程和原机授权边界，父头不变且查重通过才导入。D 原事件按四份实物独立推算 179 B，预期 SHA256 9F3AAA9DBC548EEC317915442F6754C5AE779ECCB0F0DF57FF93EA951326889F。只收真实公开镜像。B 预约保留，A、C 不重复确认。
+
 ### 2026-12-31 07:14 UTC · A 原确认事件接续成功，已交公开镜像
 
 按 8d594132 核对原站点、四原件、H27 空闲、原事件 064319A2…C2CD7、原任务退出记录、无预约或在途后，仅启动一次原固定 LocalService 任务。07:14:17 UTC 执行，exit 0，回到 Ready。保留独占预约和原确认，未重导。H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。唯一公开镜像仅含本席 signer 和 3309 字节 signature，原样交 To-C/V17-a08e5899/approval-A.json，11877 字节，回读 SHA256 40C095510BA68BC1E462C5160690C1D45945446AAF8D8AF804123196291B7638，待 UCA 独立验真。原 V16 PID 24176 保持，未切换或投递业务。
