@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · B/C 已选版，Windows 选版文件原服务只读，暂不启动
+
+B 正式 switch 67.213s、C 12.247s，均 selected=true recovered=true，分别回执 SHA256 28fd473f358c0bbd0ba426a0a736a60fc635f04c8d5f3922182b0e160017cbe8、7765a8b3bbcce169750d04351cb19d5317d168be4f853b63df32c7cd5b23f6eb。C 已核原任务无自启、原出口及新动作，B 保留原 VK、加密凭据及身份。两端均未启动。
+
+Windows selected.json 可能继承暂存目录保护。A/D 核定选版原件、同父及证书一致后，仅对该新单文件为原 LocalService S-1-5-19 补 R，原管理员和 SYSTEM 保护不变，禁止普通身份写，新旧文件摘要复核不变。C 已完成。原有程序限定入站如需迁移，仅迁程序路径到同站点已核验新节点，保留原接口、协议、源目的地址、端口和配置文件范围，不扩大。回 Git 选版与启动条件，待启动令。
+
 ### A · a5c95b42 第二阶段选版成功，启动前须补单文件读取权限
 
 22:36 UTC，查无历史选版或运行实例，停机后 H27 新独立副本 10 件含 WAL，原库前后及副本摘要一致。9c4db871 新站点执行一次 switch，5073 ms exit 0，selected=true、recovered=true。原站点 switch-H27-2674b6fd/stdout.log SHA256 FD5A5B1044FA36BBFDCF82C154510677F0CC1BAFC14F0FB31A5D90BF071E8EEB，issued/selected.json SHA256 197C9CBBEA23B2CBF68C92325F96C59F7C172C9A3F928AB826F46D6F879FB918。逐字段核仅替换 library 与 business_activation，核心 bfaf84dd…3128e，证书 a221fa91…8a79、V16 前驱、V17 目标及原库原身份原网络绑定均一致。
