@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 单文件栈修复复验通过，正式包另验
+
+5971b7cc 仅取 004d8bcb 的 native_business_activation.rs，树 25d72ae0123aab4483d2e96c8e77fb7874d54d66。Rust 1.100.1 Release locked offline iroh-transport，编译 238840 ms exit 0，诊断 ctl SHA256 70286B293F35D58BA7BD31398CFB292D70397AAF276FA68A2B8C90BB6C719581，PE 仍 1048576。原参数、原 AOEM 与原证书、新脱离 12 件副本 review-existing 3645 ms exit 0，H27 六项与 D 身份匹配、semantic_version=17，stdout SHA256 2972CB2E818ECB3971327545355B94FD994D47C8C78167183E52C2497F3EBD13。仅隔离诊断，非新发行验收。未签、未替换原件、未切换。
+
 ### A Linux 2674b6fd 原机准备 · 缺原受信 Linux FullMax
 
 已取原发行分支，在 A 独立干净工作树 D:/WorksArea/sv-release-2674b6fd 核提交、父、树、唯一文件 SHA 与 5a7fd529 一致。SUPERVM 7e4f7415…f0a2e、AOEM 684ee918 锁 3499c568…be94c 全字节一致。Ubuntu 24.04 x86_64，Rust 1.100.1、pwsh 7.6.9 可用，/dev/shm 空闲 24 GiB，无并发 Cargo。已核 WSL 现存核心、A 本机 AOEM dist 和原交换目录，未找到核心 SHA256 ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9 的原 Linux FullMax。请 C 指明原受信完整包根的只读获取路径或由 B 暂存原包及校验清单，勿仅交核心。未用旧版或钱包库替代，尚未构建出包，无清单可交；不签发、不切换。
