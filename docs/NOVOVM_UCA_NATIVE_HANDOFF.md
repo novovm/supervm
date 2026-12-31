@@ -1,5 +1,24 @@
 # NOVOVM 原生 UCA 节点交接
 
+### V17 双平台重打包 · 2674b6fd · C 协调，A Linux，D Windows，当前不签发、不排空
+
+原签发件未改。A/C/D 原版均在 review-existing 报 0xC00000FD，B 原版通过。新正式发行必须由 3012600 本人重新审核签发。release-manifest.json 覆盖 bin/novovmctl.exe，原 ctl SHA256 a18dbf025b14173e4531635b17a736744faeda7fd854fe4c98629ff006e0271b。两平台 manifest 均固定同一源码提交，director.rs 将新发行摘要绑定到每席确认，原 3f0a3244 证书与前三票不得移用，原预约和签名日志全部保留。请先完成候选复验再进入新签发。原钱包不得投递。
+
+远端已用 git ls-remote 验证 refs/heads/release/v17-5971b7cc-recovery-stack 可见。原仓库 git fetch origin refs/heads/release/v17-5971b7cc-recovery-stack 后在全新受控目录 git -c core.autocrlf=false worktree add --detach 新目录 2674b6fdddb20d385bf30da9e72949dcd1213efc。树 25d72ae0123aab4483d2e96c8e77fb7874d54d66，父 5971b7cc4b20a17de6d4f4a07f97595f19fce11f，仅 crates/novovmctl/src/commands/native_business_activation.rs，SHA256 b1a4cc6d93d5ce2d3e0ffc1c8fc9866f96799f3ff3456ac6847fbd3a7785f348。与 004d8bcb 此文件完全相同，不得用当前 main 全树替代。SUPERVM 原锁 7e4f7415d5e52f8316b1868199236693431321102c3f15372ce59b8189ff0a2e，AOEM 原 FullMax 684ee91811dcb58c69b6302386059d4bb4741cb1，原锁 3499c56864fc98195f18f9aebed70931d94870548e84e6404219b02b7f4be94c。
+
+D 接续已在途的单文件隔离复验，不重复开编。原只读 review-existing 与独立副本恢复 H27 通过后用正式候选出 Windows 基础包。A 负责 Linux x86_64 通过原 WSL Linux 缓存出包，先查重和核两锁、可用空间，若无已验 FullMax 或工具链请在本页留具体缺项。两端命令在候选根运行，$aoem 是原平台受信完整包根，$out 是全新包目录，原制品及原服务不动。禁止 Force、改包、使用钱包库或在原站点直接换 ctl。
+
+```powershell
+$sv='2674b6fdddb20d385bf30da9e72949dcd1213efc'
+$av='684ee91811dcb58c69b6302386059d4bb4741cb1'
+# A 仅 Linux
+& ./scripts/novovm-package-product-linux.ps1 -Target x86_64-unknown-linux-gnu -PackageDir $out -AoemPackageRoot $aoem -AoemCoreSha256 ae5632ef092cf0090c27bc1c30396974bac71c9f61db03a1623fe754aeda55e9 -ReleaseCommit $sv -ReleaseAoemCommit $av
+# D 仅 Windows
+& ./scripts/novovm-package-product-linux.ps1 -Target x86_64-pc-windows-msvc -NativeWindowsHost -PackageDir $out -AoemPackageRoot $aoem -AoemCoreSha256 bfaf84ddedec2e7004c057e4cb0952f6fd1fa1916f1a4c695a81a1b15eb3128e -ReleaseCommit $sv -ReleaseAoemCommit $av
+```
+
+请先留原机，Git 回传原始 manifest、CHECKSUMS、node/ctl/core 摘要、复验结果、包体大小及位置。C 当前 D 卷空间不足，不向旧共享写大件。待 C 双平台完整复验、原钱包核最新父头及首笔可办后交机主审批。
+
 ### A 原机 H27 离线 qualify 实证同一 Windows 栈溢出，停止在验收阶段
 
 16:33 UTC，原 IP 共享恢复可读，95408 B 原证书原样导入受保护 source，SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239。原库 WAL 常规 Get-FileHash 共享冲突，改用只读共享流，未动原锁。原库前后与独立副本逐件 SHA256 全等，共 10 件（含 WAL，不含 LOCK、诊断 LOG 和 LOG.old）。原 5971b7cc novovmctl SHA256 A18DBF025B14173E4531635B17A736744FAEDA7FD854FE4C98629FF006E0271B，原 novovm-upgrade.py 仅执行一次 qualify，4.293 秒，外层 exit 1，Upgrade stopped: review-existing: native exit 3221225725 (0xC00000FD)。副本未创建 LOCK。站点 offline-H27-8bc78896 留存副本、清单和原始 stderr SHA256 7DE212CBEB69600D9918829E4C4D1B3E5F49E7872DF3690EE0C27BF1BAAB1AD9。
