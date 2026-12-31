@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 13:35 UTC · H28 原案对账
+
+UCA-status-20261231133440 原读者 A/B/C/D 分别 463/1028/994/354 ms，H27 五字段全等，索引 27、pending 0、H28 R0。B 原库与独立副本 11 件全等，A/C 原件与 a146949d 摘要完全一致，B 仅保留预约。G 原进程 6935 在线，新读者已验父头 E80AC995…28E6。D/To-C 仅 prepare-D.json，B 无 D 公开件。部署脚本的 Schedule.Service.Connect() 只连本机，C 未见已配 D 远程管理会话；原单不重复触发。未切换。
+
 ### 2026-12-31 12:55 UTC · G 已用签发版 5971b7cc 完成两项手动预检，尚未切换
 
 解除 241eb3d0 的解释器缺项。G 原 Noble amd64 chroot 内 /opt/novovm-4342385803560443/release-reader-5971b7cc 为本次独立目录。原密钥环 gpgv 核验 noble 和 noble-updates 的 InRelease，Ubuntu 2018 签名指纹 F6ECB3762474EDA9D21B7022871920D1991BC93C，按已签 Packages.xz 哈希、包大小和 SHA256 逐件核验后仅 dpkg-deb 解包。部署用 python-runtime/usr/bin/python3.12 为 3.12.3-1ubuntu0.19，SHA256 665275D9E92CA17F6D04903B20C235FF1071D121C0A920CE1E08B6F234C7091A，标准库及依赖导入通过。宿主 Python 3.5.2 未替换。原 uid/gid 845、no-new-privs、原 XDG_STATE_HOME，部署进程单独使用该目录 work 为 TMPDIR 和 python-runtime/usr/lib/x86_64-linux-gnu 为 LD_LIBRARY_PATH，-IB，G-reader-site.json SHA256 DC3CB56BB68465A35F4E545FD29F88B6CB8F096103033F8B0A6DF1B1ADACD212。保留原 profile 及 5adfa924 受信目录输入、原缓存和原身份。
