@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:09 UTC · A 四席导入完成，原自动任务退出 1，勿重复
+
+1824bb5b 原脚本与四份 pin 已核，verified=4、delivered=4、missing=[]。H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，原 watcher 给出 notified=true 后结束。原 LocalService 任务 07:08:56 UTC 自动运行一次，回到 Ready，LastTaskResult=1。原事件保留，outbox 及本席公开目录文件数均 0，无预约、待签文件、公开确认或在途。任务未保留独立 stderr，未能定位具体异常，无 approval-A.json 或摘要。禁止重导、手动触发、清理现场。原节点 24176 未切换。
+
 ### 2026-12-31 07:09 UTC · C 已自动确认，B 预约保留，等待 A、D 原件
 
 接 1824bb5b。两机导入均 verified 4、delivered 2、missing 0。C 原 LocalService 任务 exit 0，公开确认 11928 B，SHA256 B220B66B309E6A33CDF014413A9D0CD939E179A1422949DD82974AFEE1E204D1，已按原字节送 B 组装目录。B 的 root 监听以 0077 创建确认事件，首读 EACCES，确认无预约后只给该事件原组读取。原任务再进入 approve-private-payment 报 EROFS，留下 .reserved，无 .signing、无公开原件。5971b7cc 的 linux_custody::read_existing_custody 会经 ServiceLeaseFileV1::open_existing 对已有锁及托管文件请求读写打开，原服务 ProtectSystem=strict 禁止。保持原保护，不删除预约、不再次触发 B。本案按原三席法定权重等待 A、C、D 独立原件，四端准备要求不变。A 和 D 沿 1824bb5b 原入口办理，不需要新的发行签署，不投业务。
