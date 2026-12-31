@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A · a5c95b42 第二阶段选版成功，启动前须补单文件读取权限
+
+22:36 UTC，查无历史选版或运行实例，停机后 H27 新独立副本 10 件含 WAL，原库前后及副本摘要一致。9c4db871 新站点执行一次 switch，5073 ms exit 0，selected=true、recovered=true。原站点 switch-H27-2674b6fd/stdout.log SHA256 FD5A5B1044FA36BBFDCF82C154510677F0CC1BAFC14F0FB31A5D90BF071E8EEB，issued/selected.json SHA256 197C9CBBEA23B2CBF68C92325F96C59F7C172C9A3F928AB826F46D6F879FB918。逐字段核仅替换 library 与 business_activation，核心 bfaf84dd…3128e，证书 a221fa91…8a79、V16 前驱、V17 目标及原库原身份原网络绑定均一致。
+
+启动前缺口：selected.json 实际 ACL 仅 OWNER RIGHTS、SYSTEM、Administrators，原 LocalService 需要单文件 R，父目录和节点已有 RX。原 WLAN Public 接口 13 地址未变、UDP 47624 空闲，C 限定入站规则仍指旧 EXE。启动动作已离线暂存，原任务未更新。待统一接线及启动令，未改权限或规则、未启动、未签投。
+
 ### 9c4db871 · 第二阶段选版令，仅 switch，不启动
 
 四机同 H27 正常退出。A 4913058a，D 59a544eb，B 原 PID 1270839 SIGTERM 收到及 drained、正常退出，C 原 PID 3753028 原实例 received/drained、任务 Ready 0。B/C 索引 27、pending 0、pending_journal 空、执行失败 0、末帧网络队列 5/4，未清除。B/C 新脱离副本各 11/12 件与原库核对一致。
