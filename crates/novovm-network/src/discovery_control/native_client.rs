@@ -1064,7 +1064,25 @@ impl NativeLocatorDiscoveryV1 {
             seed.transport_key.clone(),
             true,
             &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            &mut |stage, path| {
+                // Record progress before the next await: a deadline drops this future.
+                // Keep high-frequency diagnostics out of the renewal history.
+                if let Some(sequence) = sequence {
+                    let route = match path {
+                        "direct" => "direct",
+                        "relay" => "relay",
+                        _ => "unknown",
+                    };
+                    crate::native_application::timing::record(
+                        "locator-auth",
+                        format_args!(
+                            "publish sequence={sequence} seed={index} step={} path={route}",
+                            stage.as_str()
+                        ),
+                    );
+                }
+                Ok(())
+            },
         )
         .await
         .inspect_err(|e| {
@@ -1162,6 +1180,15 @@ impl NativeLocatorDiscoveryV1 {
                         encode_uca_node_locator_v2(record, self.pins(), address)?,
                     )
                     .await?;
+                // A later mirror timeout must not hide the confirmed number write.
+                // Only the existing joint receipt below can notify the listener.
+                crate::native_application::timing::record(
+                    "locator",
+                    format_args!(
+                        "publish sequence={} phase=uca_ack seed={seed_index}",
+                        record.sequence
+                    ),
+                );
                 // Only mirror a UCA publication after this same directory acknowledged it.
                 let remaining = record.expires_at_ms.saturating_sub(now_ms()?).min(ttl);
                 ensure!(remaining > 0, "service lease expired after UCA publication");
