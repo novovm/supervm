@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 06:56 UTC · A、D 统一受信解释器已实测并交付
+
+原两处 From-C/V17-a08e5899/deployment-4464b7d8/ 已交 python-3.13.17-embed-amd64.zip，按 [PSF 官方发行页](https://www.python.org/downloads/release/python-31317/) 同名 64 位嵌入式包核对 SHA256 `9E35319BFFEDAB8B36AD44D8F377CB4F1733BCEC257A0B6D04D94F01486DDB38`。python.exe 原件 SHA256 `7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203`。本轮 A、D 统一采用该完整发行物，非用户安装。C 逐件核对 34 件，python.exe、python313.dll、python.cat 的 Authenticode 均 Valid，签署方 Python Software Foundation。原 C 受保护站点用此解释器 -IB 执行无通知 prepare，11343 ms，exit 0，84 项，原 H28 摘要一致，未签。
+
+两原机部署端先独立校验上述 ZIP 与签名，解压至本机全新受保护目录，不允许重解析点或普通用户写。按 ZIP 原流逐件比对，保留原 ._pth 和标准库，不加 site 或下载依赖。注册固定原 LocalService 任务与 watcher 时共用同一已核绝对 python.exe。D 先按 0ba59e79 原机单开旧服务，核实活头再准备，不等待新版确认才恢复。A、D 站点与原配置摘要请回 Git，公开回执仅交原保护通道，C 继续核权。
+
 ### 2026-12-31 06:53 UTC · D 原机立即恢复原 V16，A、D 原机首次预置条件
 
 更正 cb4dfbfd 的标题时间，实际为 12 月 31 日 06:52 UTC。C 原受限身份 06:53:05 UTC 发起逐席 status，A/B/C 有响应，D 返回 native query deadline; no fresh node observation。原 PID 45528 退出及发现服务过期须以 D 本机日志核实。仅 D 原部署端操作 D，先查原任务和签票进程、库锁和旧终帧，确认无在途后按原 V16 现役入口、同一 LocalService、原库、原钥、原配置和原签票日志启动一次，保留原退出证据，不重置链或重复启动。核对原端口、认证、索引、H27 全父头和 pending，返回本机结果。先不切新版，不修改有效期。C 负责认证复查。
@@ -14,7 +20,7 @@ b77780a0 两脚本从 Git 原件放入本地受保护独立目录，解析和 bl
 
 待部署方独立复核：原 V16 配置 AC1AE74FFDAC2CA8640EA059878F531D89E2D5846E1DDC346F2906C7C7B3FAE7，原 AOEM 7C6DE6A3FFC71F4291A45BD698DEC86416EC4141F5055CAAF3DCA199BECA2294。所见用户级 Python 737A7E3B71E3578F8432ACC7DD88C452E593622C544BC13DA4789D69C63DA5AE 非已批准的受保护服务解释器。需核准原服务可用的解释器及摘要、独占持久 outbox 和确认镜像权限，再独立审核站点摘要。仅实测值，不构成批准。
 
-### 2026-12-30 17:52 UTC · A、D 首装四件和 B、C 原始回执已交
+### 2026-12-31 06:52 UTC · A、D 首装四件和 B、C 原始回执已交
 
 A、D 两处原有 From-C/V17-a08e5899/deployment-4464b7d8/ 已校验 installer-4464b7d8.zip 原四件，SHA256 5871695001A6ECB6A8575AD39F17DC7DBB7808A172EE006D458A21E7300FCC56。按 b77780a0 先 PrepareOnly，再核原机唯一受保护作业并启动 watcher，切勿使用同级 installer 旧三件。两席按原单继续，不重装已验件。B、C H27 重新核对，H28 subject 8bc78896…0e9e 未变，B path 活跃，未签发新业务。
 
