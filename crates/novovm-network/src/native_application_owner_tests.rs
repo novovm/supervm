@@ -28,7 +28,22 @@ fn shared_application_reserves_whole_frames_without_overcommitting() -> Result<(
         domain: APP_DOMAIN,
         handler: Arc::new(SlowApplication(Arc::default(), Arc::default())),
     };
-    let minimum = LIMITS.wire_bytes + crate::native_application::MAX_WIRE_BYTES;
+    let base = LIMITS.wire_bytes + crate::native_application::MAX_WIRE_BYTES;
+    // Only ASAS multiplexes the additional authenticated IPv4 frame. Keep
+    // the exact byte assertion for other application streams as well.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    let minimum = {
+        let other = NativeApplicationRouteV1 {
+            stream: APP + 1,
+            domain: APP_DOMAIN,
+            handler: app.handler.clone(),
+        };
+        let plain = reserve_link_transport(&owner, Some(&other))?;
+        assert_eq!(plain.bytes_per_direction(), base);
+        base + crate::virtual_nic::LIMIT
+    };
+    #[cfg(not(all(feature = "virtual-nic", windows, target_arch = "x86_64")))]
+    let minimum = base;
     let budget = owner.snapshot();
     assert!(budget.transport_bytes / (budget.connection_limit + 1) / 2 < minimum);
     let mut permits = Vec::new();
