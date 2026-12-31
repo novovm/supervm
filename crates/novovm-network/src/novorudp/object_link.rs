@@ -610,6 +610,12 @@ impl NativeObjectLink {
             .observe_listener_mapping(peers, Instant::now())
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn observe_paired_socket(&mut self, local: std::net::SocketAddr) -> Result<()> {
+        anyhow::ensure!(self.paired_owner.is_some(), "no paired IPv4 socket");
+        self.endpoint.observe_paired_socket(local)
+    }
+
     /// Explicit local test observer. It cannot change peer/session or IO state.
     pub fn observe_initial_send(&mut self, object: [u8; 32]) {
         self.observed_send = Some(object);

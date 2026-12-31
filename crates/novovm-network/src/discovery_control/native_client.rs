@@ -481,6 +481,10 @@ impl ListenerObservers {
         }
     }
 
+    pub(crate) fn select_paired_socket(&mut self, local: SocketAddr) {
+        self.local = local;
+    }
+
     pub(crate) fn peers(&self) -> Vec<crate::novorudp::endpoint::NativePeer> {
         self.sources(false)
     }

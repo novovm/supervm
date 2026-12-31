@@ -247,6 +247,40 @@ impl NativeEndpoint {
         Ok(state)
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn observe_paired_socket(&mut self, local: SocketAddr) -> Result<()> {
+        ensure!(
+            !self.traffic_started && self.local_addr()?.is_ipv6() && local.is_ipv4(),
+            "paired observation requires an idle dual-stack listener"
+        );
+        let refresh = self
+            .observer_refresh
+            .as_mut()
+            .context("missing observation")?;
+        ensure!(!refresh.is_configured(), "configured observation is fixed");
+        refresh.local = local;
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn invalidate_paired_observation(&mut self, local: SocketAddr) {
+        let Some(refresh) = &mut self.observer_refresh else {
+            return;
+        };
+        if refresh.is_configured() || !refresh.local.is_ipv4() {
+            return;
+        }
+        // Neither an in-flight first reply nor an old confirmed address
+        // may be reused for a different physical socket.
+        refresh.state.store(None);
+        refresh.local = local;
+        refresh.next = Instant::now();
+        refresh.retry = None;
+        if let Some(round) = refresh.round.take() {
+            self.end_observation_peer(round.attempt.peer);
+        }
+    }
+
     fn start_observation_peer(
         &mut self,
         peer: &NativePeer,
@@ -640,6 +674,76 @@ mod tests {
         test_identity::key,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(feature = "iroh-transport")]
+    #[test]
+    fn paired_witness_uses_the_bound_socket_and_retires_the_old_flight() -> Result<()> {
+        let v6 = UdpSocket::bind("[::1]:0")?;
+        let primary = v6.local_addr()?;
+        let mut listener = NativeEndpoint::listen_clients(
+            v6,
+            key(101),
+            1,
+            vec![7],
+            NativeHandshakeBudget {
+                lifetime: ATTEMPT,
+                retry: Duration::from_millis(50),
+            },
+        )?;
+        let v4 = UdpSocket::bind("127.0.0.1:0")?;
+        let paired = v4.local_addr()?;
+        let mapping = crate::novorudp::stun::Mapping::default();
+        let original = listener.attach_paired_ipv4(v4, mapping.clone())?;
+        let witnesses = [
+            UdpSocket::bind("127.0.0.2:0")?,
+            UdpSocket::bind("127.0.0.3:0")?,
+        ];
+        let peers: Vec<_> = witnesses
+            .iter()
+            .enumerate()
+            .map(|(i, socket)| NativePeer {
+                key: key(102 + i as u8).public_key().to_vec(),
+                address: socket.local_addr().unwrap(),
+            })
+            .collect();
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let state = listener.observe_listener_mapping(Arc::new(move || peers.clone()), start)?;
+        listener.observe_paired_socket(paired)?;
+        listener.poll(wall, start, 16)?;
+        assert!(listener.observation_peer.is_some());
+        // The first poll installs the temporary peer. Drive the normal
+        // handshake sender on subsequent polls, as the listener loop does.
+        witnesses[0].set_nonblocking(true)?;
+        loop {
+            let elapsed = start.elapsed();
+            ensure!(
+                elapsed < ATTEMPT,
+                "paired witness did not receive the handshake"
+            );
+            listener.poll(wall + elapsed.as_millis() as u64, start + elapsed, 16)?;
+            match witnesses[0].recv_from(&mut [0; 2048]) {
+                Ok((_, source)) => {
+                    assert_eq!(source, paired);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let next = UdpSocket::bind("127.0.0.4:0")?;
+        let replacement = next.local_addr()?;
+        listener.replace_paired_ipv4(&original, next, &mapping)?;
+        assert!(listener.observation_peer.is_none());
+        let refresh = listener.observer_refresh.as_ref().unwrap();
+        assert!(refresh.round.is_none() && refresh.retry.is_none());
+        assert_eq!(refresh.local, replacement);
+        assert!(state.current(wall, Instant::now()).is_none());
+        assert_eq!(listener.local_addr()?, primary);
+        Ok(())
+    }
 
     #[test]
     fn periodic_observation_retries_timeout_and_notices_replacement_without_overlap() -> Result<()>

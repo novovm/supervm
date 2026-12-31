@@ -481,8 +481,8 @@ pub struct NativeMailboxListenerV7 {
 }
 impl NativeMailboxListenerV7 {
     /// Bind the owner's selected IPv4 interface for paired traversal. Only the
-    /// primary endpoint can enter the public record. The second socket is
-    /// polled by the same link, never by an independent STUN or data reader.
+    /// primary endpoint is advertised by default. A paired address requires
+    /// two authorized observations, never a local bind or a STUN hint.
     pub fn enable_paired_ipv4(
         &mut self,
         ip: std::net::Ipv4Addr,
@@ -914,6 +914,15 @@ impl NativeMailboxListenerV7 {
                     && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr),
                 "invalid pinned observation hint"
             );
+        }
+        // Only an explicit pair of IPv4 witnesses opts a dual-stack listener
+        // into observing its IPv4 socket. Keep the primary route for fallback.
+        if self.bound_address.is_ipv6() && pins.iter().all(|(_, _, addr)| addr.is_ipv4()) {
+            if let Some(ready) = self.paired_readiness.as_ref() {
+                let local = ready.local_addr()?;
+                self.link.observe_paired_socket(local)?;
+                pool.select_paired_socket(local);
+            }
         }
         pool.pinned = pins.into();
         Ok(self)

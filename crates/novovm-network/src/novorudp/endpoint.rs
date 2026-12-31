@@ -1098,9 +1098,11 @@ impl NativeEndpoint {
             "listener mismatch"
         );
         socket.set_nonblocking(true)?;
+        let local = socket.local_addr()?;
         let next = Arc::new(super::carrier::PairedIpv4Io::new(primary.clone(), socket));
         let bindings = super::stun::Bindings::new(mapping.clone(), true);
         mapping.reset_for_rebind()?;
+        self.invalidate_paired_observation(local);
         self.io = next;
         self.stun = Some(bindings);
         Ok(())
