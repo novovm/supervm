@@ -679,8 +679,27 @@ pub struct ClientOwnerV1<'a> {
     readiness: Readiness<'a>,
     pulse_timeout: Option<Duration>,
     native_continuation: bool,
+    // Moves with the actual owner, including replacement standbys. Never
+    // sample an old connection after it has become idle or been retired.
+    carrier_observer: Option<novovm_network::iroh_transport::IrohPathObserverV1>,
     login: Option<Value>,
 }
+#[derive(Default)]
+struct ActiveCarrierTrace {
+    last: Option<(&'static str, Instant)>,
+}
+
+impl ActiveCarrierTrace {
+    fn sample(&mut self, now: Instant, selected: impl FnOnce() -> &'static str) -> Option<&'static str> {
+        if self.last.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(2)) {
+            return None;
+        }
+        let kind = selected();
+        let prior = self.last.replace((kind, now));
+        (prior.map(|(path, _)| path) != Some(kind)).then_some(kind)
+    }
+}
+
 fn standby_matches(expected: &Value, actual: &Value, worker: &Value, caps: &Value) -> bool {
     same_authenticated_binding(expected, actual)
         && !worker.is_null()
@@ -1858,42 +1877,21 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             moved = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?));
                         }
                         eprintln!("ASAS B transport selected: authorized-carrier-fallback");
-                        use novovm_network::iroh_transport::IrohSelectedPathV1;
-                        let mut previous = None;
-                        let observe = async {
-                            loop {
-                                let kind = match path.selected() {
-                                    Some(IrohSelectedPathV1::Direct { remote_address, .. })
-                                        if novovm_network::endpoint_observation::is_public_observed_endpoint_v2(remote_address) =>
-                                            if remote_address.is_ipv6() { "public-ipv6" } else { "public-ipv4" },
-                                    Some(IrohSelectedPathV1::Direct { .. }) => "nonpublic",
-                                    Some(IrohSelectedPathV1::Relay { .. }) => "relay",
-                                    None => "unknown",
-                                };
-                                if previous != Some(kind) {
-                                    eprintln!("ASAS selected carrier path: {kind}");
-                                    previous = Some(kind);
-                                }
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                            }
-                        };
-                        tokio::select! {
-                            result = client.serve_io_upgrading(
-                                stdin, tokio::io::stdout(),
-                                Some(NativeRecovery {
-                                    config: &config,
-                                    identity: &identity,
-                                    scope,
-                                    address: native.as_ref().map(|n| n.address).or(moved).or(cached),
-                                    expires: native.as_ref().map(|_| record.expires_at_ms),
-                                    sequence: if invited { 0 } else { record.sequence },
-                                    paired_lane: invited || (current_pair.is_some() && scope.is_relay_only() && native.is_none()),
-                                    paired_key: current_pair,
-                                    published_native: native.is_some(),
-                                }),binding, startup,
-                            ) => result.context(ClientFailureStage::Stdio),
-                            _ = observe => unreachable!(),
-                        }
+                        client.carrier_observer = Some(path);
+                        client.serve_io_upgrading(
+                            stdin, tokio::io::stdout(),
+                            Some(NativeRecovery {
+                                config: &config,
+                                identity: &identity,
+                                scope,
+                                address: native.as_ref().map(|n| n.address).or(moved).or(cached),
+                                expires: native.as_ref().map(|_| record.expires_at_ms),
+                                sequence: if invited { 0 } else { record.sequence },
+                                paired_lane: invited || (current_pair.is_some() && scope.is_relay_only() && native.is_none()),
+                                paired_key: current_pair,
+                                published_native: native.is_some(),
+                            }),binding, startup,
+                        ).await.context(ClientFailureStage::Stdio)
                     };
                     // Only mixed/direct-only discovery needs a separate carrier.
                     // The original scope still owns signed locator refreshes.
@@ -2094,6 +2092,7 @@ impl ClientOwnerV1<'static> {
             readiness,
             pulse_timeout: None,
             native_continuation: false,
+            carrier_observer: None,
             login: None,
         };
         Ok(owner)
@@ -2147,6 +2146,7 @@ impl<'a> ClientOwnerV1<'a> {
             readiness,
             pulse_timeout: None,
             native_continuation: false,
+            carrier_observer: None,
             login: None,
         })
     }
@@ -2182,6 +2182,7 @@ impl<'a> ClientOwnerV1<'a> {
             login: None,
             pulse_timeout: None,
             native_continuation: false,
+            carrier_observer: None,
         };
         Ok((next, observer))
     }
@@ -2210,6 +2211,7 @@ impl<'a> ClientOwnerV1<'a> {
             matches!(observer.selected(), Some(IrohSelectedPathV1::Relay { .. })),
             "standby is not relayed"
         );
+        next.carrier_observer = Some(observer);
         Ok(next)
     }
 
@@ -3243,7 +3245,21 @@ impl<'a> ClientOwnerV1<'a> {
         let mut backoff = recovery::TransportBackoff::default();
         let mut spare_peek = vec![0; 65536];
         let mut watch = paired::SessionWatch::default();
+        let mut trace = ActiveCarrierTrace::default();
         loop {
+            if let (Readiness::Carrier(_), Some(path)) = (&self.readiness, &self.carrier_observer) {
+                use novovm_network::iroh_transport::IrohSelectedPathV1;
+                if let Some(kind) = trace.sample(Instant::now(), || match path.selected() {
+                    Some(IrohSelectedPathV1::Direct { remote_address, .. })
+                        if novovm_network::endpoint_observation::is_public_observed_endpoint_v2(remote_address) =>
+                            if remote_address.is_ipv6() { "public-ipv6" } else { "public-ipv4" },
+                    Some(IrohSelectedPathV1::Direct { .. }) => "nonpublic",
+                    Some(IrohSelectedPathV1::Relay { .. }) => "relay",
+                    None => "unknown",
+                }) {
+                    eprintln!("ASAS selected carrier path: {kind}");
+                }
+            }
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let mut transport_error = None;
             let mut spare_error = None;
@@ -3322,7 +3338,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let native = Self {
                         link: direct.link, application: direct.application, login: direct.login,
                         readiness: Readiness::Udp(socket), pulse_timeout: direct.pulse_timeout,
-                        native_continuation: false,
+                        native_continuation: false, carrier_observer: None,
                     };
                     standby = Some((std::mem::replace(self, native), route, wake));
                     watch.changed_path();
@@ -3492,6 +3508,7 @@ impl<'a> ClientOwnerV1<'a> {
                             ));
                             probing = true;
                             changes = 3;
+                            trace = ActiveCarrierTrace::default();
                             eprintln!("ASAS B transport resumed: authenticated-carrier");
                         }
                     }
@@ -3685,6 +3702,7 @@ impl<'a> ClientOwnerV1<'a> {
                     ));
                     probing = true;
                     changes |= 3;
+                    trace = ActiveCarrierTrace::default();
                     eprintln!("ASAS B transport resumed: authenticated-carrier");
                 }
             }
@@ -4189,6 +4207,19 @@ mod tests {
             assert_eq!(pulse_deadline(unknown), Duration::from_secs(9));
         }
         assert_eq!(pulse_deadline(Some(1500)), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn sample_the_actual_carrier_again_on_every_takeover() {
+        let now = Instant::now();
+        let mut trace = ActiveCarrierTrace::default();
+        assert_eq!(trace.sample(now, || "relay"), Some("relay"));
+        assert_eq!(trace.sample(now, || panic!("early repeat")), None);
+        let later = now + Duration::from_secs(2);
+        assert_eq!(trace.sample(later, || "relay"), None);
+        trace = ActiveCarrierTrace::default();
+        assert_eq!(trace.sample(later, || "relay"), Some("relay"));
+        assert_eq!(trace.sample(later + Duration::from_secs(2), || "nonpublic"), Some("nonpublic"));
     }
 
     #[test]
