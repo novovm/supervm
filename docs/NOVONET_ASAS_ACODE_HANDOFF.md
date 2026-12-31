@@ -1,4 +1,21 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · A 3011000 整机断网换 IP → C 3012400，等待实测
+
+本次需 A 原客户端经历真实整机断网、另一网络恢复。此前“不断系统网络”
+仅适用于旧的 C 服务接口切换窗口。C 服务维持原 0efd39c7，不切换共用节点。
+A 本机只读取证入口见 AOEM-CODE main 6c16cda0 的
+docs/asas/ACODE-DESKTOP-HANDOFF.md 和 scripts/watch-asas-outage.ps1。
+先确认现场能恢复网络、原会话空闲且路由日志可用。仅通过 Git 回传实际
+UTC、客户端摘要、是否全断、地址变化、自动接管及回切、原会话和历史核对结果。
+C 依据同一时窗 target.log 中实际 relay443 及 udp4 核对。恢复后直接 UDP
+只证明直连恢复。不要为取得 443 成绩强制选路。没有新实测请保留未验状态。
+
+C 截至 11:01:51 UTC，自上次有线恢复起 1108 秒，原服务仍绑定有线，
+双见证 51 次确认、14 次超时事件，最长确认间隔 60985 ms。目标认证记录
+最后一次 10:43:35.920 UTC。未出现后续目标记录不能用于判定断线或在线。
+asas-status.json 的 native_route_bound 阶段写入固定 carrierFallbackReady=false，
+该快照只供启动核查，不能确定实际业务选路。
+
 ## 2026-12-31 UTC · A 端验收索引与 C 恢复后持续观测
 
 AOEM-CODE main 051cc1a0 提供只读脚本 scripts/check-asas-handover.mjs，
