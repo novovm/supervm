@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][guid]$AdapterId,
     [ValidateRange(0,65535)][int]$Port = 0,
+    [guid]$AlternateIPv4AdapterId,
     [switch]$InspectOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,9 @@ function Test-PublicRouteV6([ipaddress]$Address) {
         !($first -eq 0x3fff -and $second -lt 0x1000)
 }
 
+# An explicit second physical NIC can carry the paired UDP socket. The
+# selector contains no address and cannot enroll an arbitrary interface.
+$selection = Join-Path $Root 'paired-ipv4-adapter.txt'
 function Get-RouteEndpoint {
     $script:tentative = $false
     $script:pairedIPv4 = $null
@@ -61,6 +65,32 @@ function Get-RouteEndpoint {
     $ownerRoot = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).root
     if (!$ownerRoot -or ![IO.Path]::IsPathRooted($ownerRoot) -or
         !(Test-Path -LiteralPath (Join-Path $ownerRoot 'asas-discovery.json') -PathType Leaf)) { return $primary }
+    if ($primary -and $AlternateIPv4AdapterId -and $AlternateIPv4AdapterId -ne $AdapterId) {
+        try {
+            $chosen = if ([IO.File]::Exists($selection)) {
+                [guid]([IO.File]::ReadAllText($selection).Trim())
+            } else { $AdapterId }
+            if ($chosen -eq $AlternateIPv4AdapterId) {
+                $other = $chosen.ToString('B')
+                $alt = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetAdapter -ErrorAction Stop -Filter "InterfaceGuid='$other' AND HardwareInterface=TRUE AND InterfaceOperationalStatus=1")
+                if ($alt.Count -eq 1 -and $alt[0].InterfaceIndex -gt 0) {
+                    $idx = [uint32]$alt[0].InterfaceIndex
+                    $addr = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetIPAddress -ErrorAction Stop -Filter "InterfaceIndex=$idx"
+                    $candidate = $addr | Where-Object {
+                        [int]$_.AddressState -eq 4 -and $_.SkipAsSource -eq $false -and
+                            [int]$_.SuffixOrigin -in 1,2,3,4 -and [int]$_.AddressFamily -eq 2 -and
+                            $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)'
+                    } | Sort-Object IPAddress | Select-Object -First 1
+                    if ($candidate) {
+                        $script:pairedIPv4 = [string]$candidate.IPAddress
+                        return $primary
+                    }
+                }
+                # DHCP may lag a link change. Use the original NIC in the interim.
+                $script:tentative = $true
+            }
+        } catch { $script:tentative = $true }
+    }
     $v4 = $eligible | Where-Object {
         [int]$_.AddressFamily -eq 2 -and
             $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)'
@@ -228,6 +258,7 @@ $restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
 $child = $null
 $pairPipe = $null
+$selectorWatcher = $null
 $pairWait = $null
 $bound = $null
 $boundV4 = $null
@@ -236,6 +267,14 @@ try {
     Register-ObjectEvent ([Net.NetworkInformation.NetworkChange]) NetworkAddressChanged -SourceIdentifier asas.ip
     foreach ($kind in 'Changed','Created','Renamed','Deleted') {
         Register-ObjectEvent $files $kind -SourceIdentifier "asas.$kind"
+    }
+    if ($AlternateIPv4AdapterId -and $AlternateIPv4AdapterId -ne $AdapterId) {
+        $selectorWatcher = [IO.FileSystemWatcher]::new($Root,[IO.Path]::GetFileName($selection))
+        foreach ($kind in 'Changed','Created','Renamed','Deleted') {
+            Register-ObjectEvent $selectorWatcher $kind -SourceIdentifier "asas.selection.$kind"
+        }
+        Register-ObjectEvent $selectorWatcher Error -SourceIdentifier 'asas.selection.Error'
+        $selectorWatcher.EnableRaisingEvents = $true
     }
     $pending = $false
     $retrySeconds = 2
@@ -383,6 +422,10 @@ try {
             }
             Remove-Event -EventIdentifier $eventItem.EventIdentifier
             if ($eventItem.SourceIdentifier -eq 'asas.exit') { continue }
+            if ($eventItem.SourceIdentifier -like 'asas.selection.*') {
+                $retrySeconds = 2
+                break
+            }
             if ($eventItem.SourceIdentifier -eq 'asas.ip' -or $pending) {
                 if ($eventItem.SourceIdentifier -eq 'asas.ip') { $retrySeconds = 2 }
                 # Coalesce Windows duplicate address detection and atomic task-file renames.
@@ -402,6 +445,7 @@ try {
 } finally {
     Get-EventSubscriber | Where-Object SourceIdentifier -like 'asas.*' | Unregister-Event
     if ($pairPipe) { $pairPipe.Dispose() }
+    if ($selectorWatcher) { $selectorWatcher.Dispose() }
     $files.Dispose()
     if ($guard) { $guard.Dispose() }
     if ($child) { $child.Dispose() }

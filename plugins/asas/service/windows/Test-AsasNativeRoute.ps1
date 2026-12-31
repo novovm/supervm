@@ -2,6 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $adapter = [guid]::NewGuid()
+$alternate = [guid]::NewGuid()
+$alternateReady = $true
 $timeouts = [Collections.Generic.List[int]]::new()
 $ipv4Only = $false
 $reservedV6 = $false
@@ -9,6 +11,16 @@ $providerFailure = $false
 function Get-CimInstance {
     param($Namespace,$ClassName,$Filter,$ErrorAction)
     if ($Namespace -ne 'root/StandardCimv2') { throw 'Unexpected namespace' }
+    if ($ClassName -eq 'MSFT_NetAdapter' -and $Filter -eq "InterfaceGuid='$($alternate.ToString('B'))' AND HardwareInterface=TRUE AND InterfaceOperationalStatus=1") {
+        if ($alternateReady) { [pscustomobject]@{InterfaceIndex=2} }
+        return
+    }
+    if ($ClassName -eq 'MSFT_NetIPAddress' -and $Filter -eq 'InterfaceIndex=2') {
+        foreach ($ip in '169.254.2.1','10.2.0.1','10.2.0.2') {
+            [pscustomobject]@{AddressFamily=2;AddressState=4;IPAddress=$ip;SuffixOrigin=3;SkipAsSource=($ip -eq '10.2.0.1')}
+        }
+        return
+    }
     if ($ClassName -eq 'MSFT_NetAdapter') {
         if ($Filter -ne "InterfaceGuid='$($adapter.ToString('B'))' AND HardwareInterface=TRUE AND InterfaceOperationalStatus=1") { throw 'Wrong adapter filter' }
         if ($timeouts.Count -gt 0) { [pscustomobject]@{InterfaceIndex=1} }
@@ -166,6 +178,21 @@ throw 'Finished route observation'
     $ipv4Only = $false
     if ((Read-TestRoute).endpoint -ne '[2600::3]:12345') { throw 'IPv6 preference lost' }
     if ((Read-TestRoute).pairedIPv4Candidate) { throw 'Unexpected second socket for fixed port' }
+    $choice = Join-Path $root 'paired-ipv4-adapter.txt'
+    function Read-Alternate {
+        & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -AlternateIPv4AdapterId $alternate -InspectOnly
+    }
+    [IO.File]::WriteAllText($choice,$alternate.ToString())
+    if ((Read-TestRoute -Dynamic).pairedIPv4Candidate -ne '192.168.1.8') { throw 'Alternate not enabled' }
+    $selected = Read-Alternate
+    if ($selected.endpoint -ne '[2600::3]:0' -or $selected.pairedIPv4Candidate -ne '10.2.0.2') { throw 'Wrong alternate' }
+    $alternateReady = $false
+    if ((Read-Alternate).pairedIPv4Candidate -ne '192.168.1.8') { throw 'Missing original fallback' }
+    $alternateReady = $true
+    [IO.File]::WriteAllText($choice,[guid]::NewGuid().ToString())
+    if ((Read-Alternate).pairedIPv4Candidate -ne '192.168.1.8') { throw 'Unapproved interface' }
+    [IO.File]::Delete($choice)
+    'Explicit paired adapter selection and fallback passed'
     $dual = Read-TestRoute -Dynamic
     if ($dual.endpoint -ne '[2600::3]:0' -or $dual.pairedIPv4Candidate -ne '192.168.1.8') {
         throw 'Dual-stack launcher missed the same physical IPv4 interface'
