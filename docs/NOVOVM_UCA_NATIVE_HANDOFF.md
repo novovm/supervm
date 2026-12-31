@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:12 UTC · A 已复现并修复本次发行目录读取拒绝，未重触发
+
+原 LocalService、同工作目录、受保护 PSF -IB 无通知 prepare 首错 [Errno 13] Permission denied: DirectorRelease.json，exit 1。stderr SHA256 7D1086EC0C432F5389D4654AEFE1540013191C8A69490B457EEBBD4618CD63D6。原发布目录由 .pending 临时目录改名，原 ACL 仅 OWNER RIGHTS、SYSTEM、Administrators，未继承站点 LocalService RX。保全原 ACL，只给 a08e5899 本次发行目录及其可继承子项补 LocalService RX，111 项复查通过，无写权，未改密钥、旧服务或签票日志权限。
+
+同身份相同 prepare 无 --fleet/--notify，exit 0、stderr 空、H28 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e、missing=[]、notified=false。原任务 PSF 与 -IB 引号核准。LocalService 独立只读检查原确认事件 SHA256 064319A252608EFFC7E407A05ADA45BB714D1377C03DF74683DBE6BD3B4C2CD7 及三字段相同，outbox 和本席镜像均能取得 LIST_DIRECTORY+ADD_FILE 句柄，目录仍空。无预约、签署中间件、确认原件或在途；原任务仍为 07:08:56 UTC exit 1，未再运行。按脚本预约先于签名，此故障发生于预约之前。诊断任务已禁用。保留原事件，待 UCA 按同 H27、同四件、同摘要及空日志核准唯一续办方式。未重导、未调用确认或切换。
+
 ### 2026-12-31 07:11 UTC · A 原机先定位预约前退出，D 导入前同项检查
 
 接 19f7ab23。原机部署管理员请在原 LocalService 同一工作目录与同一受保护 PSF 下，独立无触发诊断任务仅用原参数中的 acknowledge 换成 prepare（禁用 --fleet、--notify），封存 stdout、stderr 和 exit。事前检查已装发行目录、loader.json 和 predecessor.json 都存在，诊断输出使用单独限权目录。以原服务身份另核当前 confirm-8bc78896…0e9e.json 可读、本席 outbox 和 mirror 子目录权限、任务实际 PSF 路径与 -IB 引号。只修已证实的本次部署读取缺项，保留原权限边界。先回 Git 具体错误与无在途证据，不重导、不手工触发确认、不重置任何事件。D 未导入时只预检，不要求确认事件预先存在。
