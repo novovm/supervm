@@ -13,6 +13,33 @@ use novovm_network::{
 use novovm_protocol::native_query::IdentityStatusV1;
 use std::{net::UdpSocket, sync::Mutex};
 
+#[tokio::test]
+async fn observer_yields_to_login_and_reads_the_current_value() -> Result<()> {
+    let pipe = Arc::new(tokio::sync::Mutex::new(0));
+    let busy = pipe.lock().await;
+    let reader = idle_observer_pipe(pipe.clone());
+    tokio::pin!(reader);
+    tokio::select! {
+        biased;
+        _ = &mut reader => panic!("observer bypassed busy owner"),
+        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+    }
+    drop(busy);
+    // The observer must not have acquired a place ahead of a login.
+    *pipe.try_lock()? = 1;
+    assert_eq!(*reader.await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn observer_contention_is_bounded_and_does_not_grant() {
+    let pipe = Arc::new(tokio::sync::Mutex::new(()));
+    let busy = pipe.lock().await;
+    assert!(idle_observer_pipe(pipe.clone()).await.is_err());
+    drop(busy);
+    assert!(pipe.try_lock().is_ok());
+}
+
 struct FixtureReader {
     selector: ApplicationGrantSelectorV1,
     number: Option<&'static str>,

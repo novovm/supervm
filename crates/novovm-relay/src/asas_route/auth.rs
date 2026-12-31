@@ -99,6 +99,25 @@ impl SharedAuthority {
         }
     }
 }
+// Give a short, busy login read time to finish without joining the FIFO
+// ahead of the next login. No grant is reused or inferred from contention.
+async fn idle_observer_pipe<T>(
+    pipe: Arc<tokio::sync::Mutex<T>>,
+) -> Result<tokio::sync::OwnedMutexGuard<T>> {
+    timeout(Duration::from_secs(1), async move {
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if let Ok(owner) = pipe.clone().try_lock_owned() {
+                return owner;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(32));
+        }
+    })
+    .await
+    .context("authority busy")
+}
+
 impl PublishedGrants for SharedAuthority {
     fn domain(&self) -> (u64, [u8; 32]) {
         self.domain
@@ -124,7 +143,7 @@ impl PublishedGrants for SharedAuthority {
                 Box::pin(async move {
                     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
                     // Login owns priority. Never enqueue behind a business read.
-                    let mut owner = pipe.try_lock_owned().context("authority busy")?;
+                    let mut owner = idle_observer_pipe(pipe).await?;
                     // Finish a started exchange even if the probe caller times out.
                     // The single pipe stays locked until the reply is drained or
                     // retired. A dropped caller can never use a late grant.
