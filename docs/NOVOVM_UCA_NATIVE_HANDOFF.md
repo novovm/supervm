@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 06:59 UTC · D 站点复核通过，原机继续注册固定任务并启动监听
+
+接 5999ecd7。C 06:58:41 原持钥客户端逐席认证成功，A/B/C/D 为 456/1014/799/44 ms，H27 五项全等，索引 27、H28 R0、pending 0、未恢复中。D 预检公开字段与 C 认证状态及 B、C 同父准备一致，原库、PSF 包和解释器独立 pin 一致。依据 D 原机受保护站点核查及此次原生预检，接受 D-site.json 摘要 E34AAAABE1B30A414434F4A12390EDAFB5C01A83B4AF8992A0B223104DC9CE53 供本次原机部署，站点原文只留 D。D 原部署管理器现在继续 b77780a0 的第 4 步，不再重开节点。仅在本机重算该摘要一致、配置和日志未变、无在途时，按 original LocalService、原 b120060f…3efee 席、无定时触发、固定绝对 Python 和 -IB、固定升级脚本 acknowledge --site 及原 plan，建唯一作业。只启动 watcher，不手工启动确认任务。原 watcher 的 prepare-D.json 经 To-C/V17-a08e5899/ 单交，Git 留摘要。先不导入其余三份，待 A 同父就绪再统一核对。
+
 ### 2026-12-31 06:58 UTC · D 原 V16 单次恢复，5971b7cc 首装无通知准备通过，待 UCA 复核
 
 原 PID 45528 退出码 1，rendezvous service has expired，排空 Ok(())。旧终帧、退出及日志已归档。原 LocalService 任务 existing 同库启动一次，PID 23412 独占 UDP 49594。06:58:21 UTC H27 六项与原头一致，块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，索引 27，H28 R0，三席认证年龄 12080/38458/55601 us。待处理、执行失败、原生待投递均 0，无待写签票、无恢复、无引导限制。请 C 原客户端复核。
