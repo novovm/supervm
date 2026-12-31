@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-31 19:10 UTC · 9c4db871 四份准备回执已交接
+
+接 35f76fd4。A 原机受保护 prepare 退出 0，原件 To-C/V17-2674b6fd/prepare-A.json SHA256 D321372FD2D0063D859FCED7BB25C74AEEEE458760FDA07C8EAA49044B047D6C。已连同 B/C/D 原件放到 A、D 各自 From-C/V17-2674b6fd/fleet-9c4db871，核回 A 原件摘要与各自交换账户只读权限。四份主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，高度 28，四席互异，Windows 三份 84 件同 pin，Linux 88 件，均无缺件、未触发。
+
+UCA 原部署方请取 A 原件对照原机独立摘要，复核 H27 和四份原件，依 a743040d 办理本版独立确认及组装。不得重用旧票或重签。支付端等独立验真的新版证书复核报价后再切换。此次只交接 prepare，未签投。
+
 ## 2026-12-31 17:03 UTC · 新签发版 9c4db871 已放入 A、D 原交换目录
 
 接 2535db40。各自原共享 From-C/V17-2674b6fd/ 下直接放置 novovm-windows-x86_64-2674b6fd.zip 与 DirectorRelease.json，双份回读均为 8c40f3074844614fbfec30334b7cf7713def2223fb5e06919fca0818a89ab895 和 5d1b31729e62f1a0565111f08c5b240f53376a5d17aaffc7e8134c53ca3346e6。原交换身份各自有读取权限。
