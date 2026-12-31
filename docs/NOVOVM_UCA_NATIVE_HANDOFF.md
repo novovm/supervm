@@ -6,6 +6,10 @@
 
 前后 H27 块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，索引 27、pending 0、执行失败 0，原 0527d56c V16 PID 24176 保持。未重复确认、未排空、未切换或投递。待统一时序前复查同父及在途。
 
+### D 9c4db871 原机正式离线 qualify 通过，未选版
+
+原证书 95320 B SHA256 A221FA9199A24758B90B67D40A52BAC345D5533D42CFDF0E0C52F5CC9BFC8A79，三票；H27 原库 12 件复制前后及新脱离副本逐件一致。2674b6fd 原签发包正式 qualify 4269 ms exit 0，84 件，H28 主体 8bc78896…120e9e，recovered=true selected=false，qualify-H27-9c4db871/stdout SHA256 1F45D064D8B4DA35849329EA53D9F85E34C507406C3A05BA060DE1571BB2B8C1。前后 H27 六项一致，原 V16 LocalService PID 23412 Running，索引 27，pending 和失败 0，恢复 false，pending_journal=null。复查时 native_pending_deliveries=2，非排空证明，统一时序前再核。未重签、未排空、未投递、未切换。
+
 ### 9c4db871 · V17 三票正式组装与独立恢复通过，交钱包复核及 A/D 离线 qualify
 
 H27 原父未变，22:24:11 UTC 四机认证 status 的五项一致，索引 27，pending 0，H28 R0。A 63d8836b、C f3866e6f、D b4c9c237 三件按原机摘要与签署人逐一复核。B 正式 assemble 与独立副本 review-existing 共 106.023 秒，exit 0，confirmations=3 published=true recovered=true selected=false。B 旧预约未动。C 逐项核对前序、提案、规则、DirectorRelease 与三份原票，Windows 原发行独立 qualify 恢复通过，20.441 秒，selected=false，回执 SHA256 8170a7ffc215e9872f50054df27610b14103ccb56f56c566c8a6ff73034847a3。
