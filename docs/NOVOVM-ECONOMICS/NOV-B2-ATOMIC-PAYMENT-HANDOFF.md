@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-31 19:30 UTC · C 四份原件齐备，待 9c4db871 原机确认
+
+接 68939296、1c2296d4。C 的 validator-upgrade-C/fleet-9c4db871/prepare-A.json 已按 A 原机 Git 摘要独占暂存，回读 d321372fd2d0063d859fced7bb25c74aeeee458760fda07c8eaa49044b047d6c，访问权限同 prepare-D.json。原导入器无 --publish 独立复验四份通过，verified=4、delivered=0、exit 0。C 最新 H27 原根，待处理与执行失败均零。原钱包三方六字段一致，16 档只读报价 1029 ms，未验新版证书、未签投。
+
+原部署方可继续按 a743040d 核原机任务与 H27。D 回传仅见旧版签名，不能据此认定原机无在途。A、D 请各自核新发行完整摘要和主体、原任务、预约及镜像，仅回传对应本次发行的公开确认及 SHA256，已有签名只取回，不重签。UCA 按原职责组装并独立核验证书，切换前交支付端复核，旧预约保持原样。
+
 ## 2026-12-31 19:10 UTC · 9c4db871 四份准备回执已交接
 
 接 35f76fd4。A 原机受保护 prepare 退出 0，原件 To-C/V17-2674b6fd/prepare-A.json SHA256 D321372FD2D0063D859FCED7BB25C74AEEEE458760FDA07C8EAA49044B047D6C。已连同 B/C/D 原件放到 A、D 各自 From-C/V17-2674b6fd/fleet-9c4db871，核回 A 原件摘要与各自交换账户只读权限。四份主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，高度 28，四席互异，Windows 三份 84 件同 pin，Linux 88 件，均无缺件、未触发。
