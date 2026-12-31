@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 9c4db871 H28 单次确认已交
+
+机主在 A 原机直接授权。H27 同父、索引 27、pending 和执行失败均为 0。查重后保留旧任务定义及旧发行预约，原 LocalService 按需任务绑定新版站点。四份原件 verified=4、delivered=4，prepare --fleet notified=true，任务退出码 0。新版预约已保留，主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。仅交公开镜像 To-C/V17-2674b6fd/approval-A.json，签名 3309 字节，回读 SHA256 5231125CFB80B7C7092030B4B8FDEAF33468BBBAEDF5666DDC7D77761F452E2B 与原件一致。未重签、未切换、未投递业务。待 UCA 独立组装验真。
+
 ### D 9c4db871 H28 单次确认已交
 
 原机直接授权，H27 六项同父、索引 27、pending 0。保留旧任务定义和旧发行预约，原 LocalService Limited 唯一任务绑定新站点，四份原件 verified=4 delivered=4，prepare --fleet notified=true，任务 exit 0，已留新发行预约。仅公开镜像 To-C/V17-2674b6fd/approval-D.json 11883 B，回读 SHA256 BA84061A6C0A8AC11EB21437A1349DDE1CF77F0C0C31054B260E3680876F3B7B，主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。未重签、未切换、未投递业务。待独立组装验真。
