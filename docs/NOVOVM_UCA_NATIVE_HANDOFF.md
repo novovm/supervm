@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 16:27 UTC · 5971b7cc H27→H28 三席完整证书已验，交原钱包复核，不切换
+
+C 完整公开证书文件 `C:/ProgramData/NOVOVM/4342385803560443/public/V17-3012600-8b83a3f9/V17-8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e.json`，95408 B，SHA256 `3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239`。同目录 `ACD-review-8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e.json` 776 B，SHA256 `e02694da487401d4a91d7a5bae3a8a609c424dd8744e5eab53764dd6a38f575e`。钱包请直接读取完整原件，同父核 301500 原资产、B 收款、费用及首笔就绪，留 Git 回执，未切换前不投。
+
+原受限 16:24:12 UTC status A/B/C/D 494/946/1413/312 ms，H27 五项相同、索引 27、pending 0。D 公开镜像 11961 B，SHA256 429B4A126AD4332C9B06738EB797CF5DE9D6B3F78E24E138D7A7DBADE133F1E9。B 上原 5971b7cc assemble-private-payment 已验 A/C/D 法定签名及发行绑定，原 11 件脱离副本经独立 review-existing 复验，105.408 秒合计，exit 0，confirmations=3、recovered=true、published=true。B 预约保留。C 再核三个原签名逐字一致、原 DirectorRelease、V16 前序、认证父头、原预审 activation 与完整支付 profile 均一致，目标 H28 语义 17。父头文件 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6，H27 块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6。此处 published 仅指证书，未选择、未排空、未激活。父头若变化立即停用本案。
+
 ### 2026-12-31 13:35 UTC · H28 原案对账
 
 UCA-status-20261231133440 原读者 A/B/C/D 分别 463/1028/994/354 ms，H27 五字段全等，索引 27、pending 0、H28 R0。B 原库与独立副本 11 件全等，A/C 原件与 a146949d 摘要完全一致，B 仅保留预约。G 原进程 6935 在线，新读者已验父头 E80AC995…28E6。D/To-C 仅 prepare-D.json，B 无 D 公开件。部署脚本的 Schedule.Service.Connect() 只连本机，C 未见已配 D 远程管理会话；原单不重复触发。未切换。
