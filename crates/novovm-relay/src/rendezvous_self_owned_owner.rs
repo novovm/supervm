@@ -618,6 +618,46 @@ pub struct NativeListenerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes_per_minute: Option<u64>,
 }
+// The launcher creates a local, single-client, current-user pipe before
+// starting this process. Its only accepted input is a four-byte interface
+// address. Nothing received over NOVONET can initiate an interface change.
+#[cfg(windows)]
+fn follow_paired_address(
+    listener: &mut novovm_network::product_rendezvous_owned::NativeMailboxListenerV7,
+    mut settings: NativeListenerConfig,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(name) = std::env::var("NOVONET_ASAS_PAIRED_PIPE") else {
+        return Ok(());
+    };
+    ensure!(
+        name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid launcher pipe"
+    );
+    let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(format!(r"\\.\pipe\novonet-asas-{name}"))?;
+    let updates = listener.paired_address_updates()?;
+    tokio::spawn(async move {
+        let mut octets = [0; 4];
+        while pipe.read_exact(&mut octets).await.is_ok() {
+            let ip = std::net::Ipv4Addr::from(octets);
+            settings.paired_ipv4 = Some(ip);
+            let mut ok = false;
+            if settings.validate().is_ok() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if updates.send((ip, tx)).await.is_err() {
+                    return;
+                }
+                ok = matches!(rx.await, Ok(Ok(bound)) if bound.ip() == ip);
+            }
+            if pipe.write_all(&[u8::from(ok)]).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
 impl NativeListenerConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let value: Self = serde_json::from_slice(&read_bounded(path, 4096)?)?;
@@ -1460,6 +1500,14 @@ impl Owner {
                             match listener.enable_paired_ipv4(ip, ports.v4, handle) {
                                 Ok(local) => {
                                     dynamic_port = Some(local.port());
+                                    #[cfg(windows)]
+                                    if dual_selected && dynamic {
+                                        if let Err(error) =
+                                            follow_paired_address(&mut listener, settings.clone())
+                                        {
+                                            eprintln!("ASAS paired updates unavailable: {error}");
+                                        }
+                                    }
                                     novovm_network::native_application::timing::record(
                                         "locator",
                                         format_args!("startup=paired_ipv4_bound"),

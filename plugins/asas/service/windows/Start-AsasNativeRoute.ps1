@@ -210,10 +210,25 @@ function Get-RouteRecoveryReason([string]$ReportPath, [datetime]$StartedUtc, [st
     if ($phase -and (Test-RouteIdle)) { return $phase }
 }
 
+function Set-PairedAddress([IO.Pipes.NamedPipeServerStream]$Pipe,[IPAddress]$Address) {
+    $bytes = $Address.GetAddressBytes()
+    if ($bytes.Length -ne 4) { throw 'Expected IPv4 address' }
+    $reply = [byte[]]::new(1)
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(2))
+    try {
+        $null = $Pipe.WriteAsync($bytes,0,4,$deadline.Token).GetAwaiter().GetResult()
+        $read = $Pipe.ReadAsync($reply,0,1,$deadline.Token).GetAwaiter().GetResult()
+        if ($read -ne 1 -or $reply[0] -gt 1) { throw 'Missing paired listener acknowledgement' }
+        return $reply[0] -eq 1
+    } finally { $deadline.Dispose() }
+}
+
 $brokerLock = Join-Path $Root 'tasks/owner.lock'
 $restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
 $child = $null
+$pairPipe = $null
+$pairWait = $null
 $bound = $null
 $boundV4 = $null
 try {
@@ -246,13 +261,38 @@ try {
             # Keep the current owner and timed retry if the target vanished.
             if ((Get-RouteEndpoint) -eq $next -and $script:pairedIPv4 -eq $nextV4 -and
                 (Test-RouteIdle) -and !$child.HasExited) {
-                $child.Kill()
-                $child.WaitForExit()
-                Unregister-Event asas.exit
-                $child.Dispose()
-                $child = $null
-                $pending = $false
-                $files.EnableRaisingEvents = $false
+                # Only the private secondary IPv4 moved. The primary and
+                # authenticated relay must stay alive during the bind.
+                if ($bound -eq $next -and $boundV4 -and $nextV4 -and
+                    $pairPipe -and $pairWait.IsCompletedSuccessfully -and $pairPipe.IsConnected) {
+                    try {
+                        $changed = Set-PairedAddress $pairPipe $nextV4
+                        if ($changed) {
+                            $boundV4 = $nextV4
+                            $pending = $false
+                            $files.EnableRaisingEvents = $false
+                            "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) paired IPv4 rebound" |
+                                Add-Content (Join-Path $logs 'native-address.log')
+                        } else {
+                            # Keep the known listener and retry after a bind conflict.
+                            $retry = $true
+                        }
+                    } catch {
+                        # An incomplete ack cannot authorize another exchange
+                        # on this byte stream. Use normal idle recovery below.
+                        $pairPipe.Dispose()
+                        $pairPipe = $null
+                    }
+                }
+                if ($pending -and !$retry -and (Test-RouteIdle) -and !$child.HasExited) {
+                    $child.Kill()
+                    $child.WaitForExit()
+                    Unregister-Event asas.exit
+                    $child.Dispose()
+                    $child = $null
+                    $pending = $false
+                    $files.EnableRaisingEvents = $false
+                }
             }
         }
         # A locked task file or a dropped watcher event must not strand the
@@ -281,9 +321,22 @@ try {
             }
             $bound = $next
             $boundV4 = $nextV4
-            $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
-                -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
-                -RedirectStandardError (Join-Path $logs 'route.stderr.log')
+            if ($pairPipe) { $pairPipe.Dispose(); $pairPipe = $null }
+            $previousPipe = $env:NOVONET_ASAS_PAIRED_PIPE
+            try {
+                $env:NOVONET_ASAS_PAIRED_PIPE = $null
+                if ($nextV4 -and $IsWindows) {
+                    $name = [guid]::NewGuid().ToString('N')
+                    $options = [IO.Pipes.PipeOptions]::CurrentUserOnly -bor [IO.Pipes.PipeOptions]::Asynchronous
+                    $pairPipe = [IO.Pipes.NamedPipeServerStream]::new("novonet-asas-$name",
+                        [IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,$options)
+                    $pairWait = $pairPipe.WaitForConnectionAsync()
+                    $env:NOVONET_ASAS_PAIRED_PIPE = $name
+                }
+                $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
+                    -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
+                    -RedirectStandardError (Join-Path $logs 'route.stderr.log')
+            } finally { $env:NOVONET_ASAS_PAIRED_PIPE = $previousPipe }
             $startedUtc = try { $child.StartTime.ToUniversalTime() } catch { [datetime]::MaxValue }
             Register-ObjectEvent $child Exited -SourceIdentifier asas.exit
             $child.EnableRaisingEvents = $true
@@ -348,6 +401,7 @@ try {
     }
 } finally {
     Get-EventSubscriber | Where-Object SourceIdentifier -like 'asas.*' | Unregister-Event
+    if ($pairPipe) { $pairPipe.Dispose() }
     $files.Dispose()
     if ($guard) { $guard.Dispose() }
     if ($child) { $child.Dispose() }

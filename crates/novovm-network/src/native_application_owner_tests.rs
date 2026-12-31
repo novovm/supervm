@@ -262,16 +262,32 @@ impl NativeApplicationHandlerV1 for SlowApplication {
 #[tokio::test(flavor = "current_thread")]
 async fn application_and_mailbox_share_the_real_listener_without_blocking_each_other() -> Result<()>
 {
-    exercise_application_listener(false, false).await
+    exercise_application_listener(false, false, None).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn paired_ipv4_uses_the_same_authenticated_listener_and_keeps_ipv6() -> Result<()> {
-    exercise_application_listener(true, true).await?;
-    exercise_application_listener(true, false).await
+    exercise_application_listener(true, true, None).await?;
+    exercise_application_listener(true, false, None).await
 }
 
-async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()> {
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a local IPv6 address and two different local IPv4 interfaces"]
+async fn paired_rebind_on_selected_interfaces() -> Result<()> {
+    let addresses = (
+        std::env::var("ASAS_TEST_PRIMARY_V6")?.parse()?,
+        std::env::var("ASAS_TEST_WIRED_V4")?.parse()?,
+        std::env::var("ASAS_TEST_HOTSPOT_V4")?.parse()?,
+    );
+    exercise_application_listener(true, true, Some(addresses)).await?;
+    exercise_application_listener(true, false, Some(addresses)).await
+}
+
+async fn exercise_application_listener(
+    dual: bool,
+    use_ipv4: bool,
+    interfaces: Option<(std::net::Ipv6Addr, std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let server_key = crate::test_identity::key(87);
     let client_key = crate::test_identity::key(88);
@@ -288,10 +304,19 @@ async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()>
         domain: APP_DOMAIN,
         handler: Arc::new(SlowApplication(calls.clone(), gate.clone())),
     };
-    let primary = if dual { "[::1]:0" } else { "127.0.0.1:0" };
+    let (v6, local, other) = interfaces.unwrap_or((
+        std::net::Ipv6Addr::LOCALHOST,
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::new(127, 0, 0, 2),
+    ));
+    let primary = if dual {
+        std::net::SocketAddr::from((v6, 0))
+    } else {
+        std::net::SocketAddr::from((local, 0))
+    };
     let mut listener = NativeMailboxListenerV7::bind_adaptive_with_application(
-        primary.parse()?,
-        primary.parse()?,
+        primary,
+        primary,
         server_key.clone(),
         stop.clone(),
         (Some(4), Some(64 * 1024 * 1024)),
@@ -299,8 +324,8 @@ async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()>
         route.clone(),
     )?;
     let mut server_address = listener.route().address;
+    let mut live_update = None;
     if dual {
-        let local = std::net::Ipv4Addr::LOCALHOST;
         let occupied = UdpSocket::bind((local, 0))?;
         let paired = listener.enable_paired_ipv4(
             local,
@@ -312,14 +337,42 @@ async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()>
         assert!(listener
             .enable_paired_ipv4(local, None, Default::default())
             .is_err());
+        let updates = listener.paired_address_updates()?;
+        assert!(listener.paired_address_updates().is_err());
+        let mut change = async |ip| -> Result<std::io::Result<std::net::SocketAddr>> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            updates
+                .try_send((ip, tx))
+                .map_err(|_| anyhow::anyhow!("paired request lost"))?;
+            listener
+                .link
+                .poll_paired(listener.paired_readiness.as_mut().unwrap());
+            Ok(rx.await?)
+        };
+        assert!(change(std::net::Ipv4Addr::UNSPECIFIED).await?.is_err());
+        let conflict = UdpSocket::bind((other, paired.port()))?;
+        assert!(change(other).await?.is_err());
+        assert!(UdpSocket::bind(paired).is_err());
+        drop(conflict);
+        let replacement = change(other).await??;
+        assert_eq!(replacement.port(), paired.port());
+        assert_eq!(replacement.ip(), other);
+        assert_eq!(change(other).await??, replacement);
+        assert!(UdpSocket::bind(paired).is_ok());
+        assert_eq!(listener.route().address, server_address);
         if use_ipv4 {
-            server_address = paired;
+            server_address = replacement;
+        } else {
+            live_update = Some((updates, paired));
         }
     }
     let socket = UdpSocket::bind(if server_address.is_ipv4() {
-        "127.0.0.1:0"
+        // Exercise the replacement socket locally. Cross-interface delivery
+        // depends on host routing and is a separate A/C qualification.
+        let source = if interfaces.is_some() { other } else { local };
+        std::net::SocketAddr::from((source, 0))
     } else {
-        "[::1]:0"
+        std::net::SocketAddr::from((v6, 0))
     })?;
     let endpoint = NativeEndpoint::connect_clients(
         socket,
@@ -349,6 +402,14 @@ async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()>
         while client_link.session_id(0).is_none() {
             let _ = client_link.poll(now_ms()?, Instant::now(), 64)?;
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let session = client_link.session_id(0);
+        if let Some((updates, paired)) = live_update {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            updates
+                .try_send((local, tx))
+                .map_err(|_| anyhow::anyhow!("live paired request lost"))?;
+            assert_eq!(rx.await??, paired);
         }
         let mut app = NativeApplicationClientV1::attach(&mut client_link, 0, APP, APP_DOMAIN)?;
         app.begin(b"instruction from B", Instant::now())?;
@@ -389,6 +450,7 @@ async fn exercise_application_listener(dual: bool, use_ipv4: bool) -> Result<()>
                 }
             }
             if app_done && mailbox_done {
+                assert_eq!(client_link.session_id(0), session);
                 stop.store(true, Ordering::Release);
                 return Ok::<_, anyhow::Error>(());
             }

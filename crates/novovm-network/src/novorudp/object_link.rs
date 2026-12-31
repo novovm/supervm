@@ -274,7 +274,22 @@ fn eligible_return_hint(
         && crate::endpoint_observation::is_public_observed_endpoint_v2(addr)
 }
 
+#[cfg(feature = "iroh-transport")]
+struct PairedOwner {
+    primary: std::sync::Arc<dyn super::carrier::NativeDatagramIo>,
+    mapping: super::stun::Mapping,
+    updates: Option<tokio::sync::mpsc::Receiver<PairedUpdate>>,
+}
+
+#[cfg(feature = "iroh-transport")]
+pub type PairedUpdate = (
+    std::net::Ipv4Addr,
+    tokio::sync::oneshot::Sender<std::io::Result<std::net::SocketAddr>>,
+);
+
 pub struct NativeObjectLink {
+    #[cfg(feature = "iroh-transport")]
+    paired_owner: Option<Box<PairedOwner>>,
     pub(crate) return_updates: Option<ReturnUpdates>,
     paired_ipv4: bool,
     endpoint: NativeEndpoint,
@@ -307,9 +322,73 @@ impl NativeObjectLink {
         socket: std::net::UdpSocket,
         handle: super::stun::Mapping,
     ) -> Result<()> {
-        self.endpoint.attach_paired_ipv4(socket, handle)?;
+        let primary = self.endpoint.attach_paired_ipv4(socket, handle.clone())?;
+        self.paired_owner = Some(Box::new(PairedOwner {
+            primary,
+            mapping: handle,
+            updates: None,
+        }));
         self.paired_ipv4 = true;
         Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn watch_paired(
+        &mut self,
+        updates: tokio::sync::mpsc::Receiver<PairedUpdate>,
+    ) -> Result<()> {
+        let owner = self
+            .paired_owner
+            .as_mut()
+            .context("missing paired listener")?;
+        anyhow::ensure!(owner.updates.is_none(), "paired watcher already installed");
+        owner.updates = Some(updates);
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn poll_paired(&mut self, ready: &mut tokio::net::UdpSocket) {
+        use std::io;
+        let Some(owner) = self.paired_owner.as_mut() else {
+            return;
+        };
+        let Some(rx) = owner.updates.as_mut() else {
+            return;
+        };
+        if rx.is_empty() {
+            return;
+        }
+        let Ok((ip, ack)) = rx.try_recv() else { return };
+        if ack.is_closed() {
+            return;
+        }
+        let result = (|| -> io::Result<_> {
+            let current = ready.local_addr()?;
+            if ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_loopback() != current.ip().is_loopback()
+                || !(1..224).contains(&ip.octets()[0])
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if current.ip() == ip {
+                return Ok(current);
+            }
+            // Preserve the selected dynamic port. A conflict leaves the old
+            // socket, its readiness handle and all mappings untouched.
+            let socket = std::net::UdpSocket::bind((ip, current.port()))?;
+            socket.set_nonblocking(true)?;
+            let addr = socket.local_addr()?;
+            let new_ready = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
+            self.endpoint
+                .replace_paired_ipv4(&owner.primary, socket, &owner.mapping)
+                .map_err(io::Error::other)?;
+            *ready = new_ready;
+            Ok(addr)
+        })();
+        let _ = ack.send(result);
     }
     pub fn new(
         endpoint: NativeEndpoint,
@@ -374,6 +453,8 @@ impl NativeObjectLink {
         Ok(Self {
             ack_trace: super::diagnostics::ack_trace::Trace::open(&streams),
             return_updates: None,
+            #[cfg(feature = "iroh-transport")]
+            paired_owner: None,
             paired_ipv4: false,
             endpoint,
             lanes,

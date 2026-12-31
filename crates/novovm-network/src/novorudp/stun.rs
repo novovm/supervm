@@ -146,6 +146,20 @@ impl Mapping {
         self.candidate()
     }
 
+    // A mapping belongs to the bound socket, never to its replacement.
+    pub(crate) fn reset_for_rebind(&self) -> anyhow::Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mapping lock unavailable"))?;
+        // Keep request and punch rate limits across interface changes.
+        state.hint = None;
+        state.punch = None;
+        state.requested = true;
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     pub fn request(&self) {
         if let Ok(mut s) = self.0.lock() {
             s.requested = true;
@@ -527,6 +541,26 @@ mod tests {
         drop(old);
         let restored = bind_after_restart(local, Some(port), open)?;
         assert_eq!(restored.local_addr()?.port(), port);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_cannot_reuse_a_previous_mapping() -> anyhow::Result<()> {
+        let handle = Mapping::default();
+        let now = Instant::now();
+        let mapped = "8.8.8.8:40000".parse()?;
+        {
+            let mut state = handle.0.lock().unwrap();
+            state.hint = Some((mapped, now));
+            state.punch = Some(mapped);
+            state.last = Some(now);
+            state.fresh_request = Some(now);
+        }
+        handle.reset_for_rebind()?;
+        assert!(handle.candidate().is_none());
+        let state = handle.0.lock().unwrap();
+        assert!(state.punch.is_none() && state.requested);
+        assert_eq!((state.last, state.fresh_request), (Some(now), Some(now)));
         Ok(())
     }
 

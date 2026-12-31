@@ -16,7 +16,8 @@ function Get-CimInstance {
     }
     if ($ClassName -ne 'MSFT_NetIPAddress' -or $Filter -ne 'InterfaceIndex=1') { throw 'Unexpected address query' }
     if ($providerFailure) { throw 'Provider offline' }
-    foreach ($address in '169.254.1.1','10.1.1.2','192.168.1.8') {
+    $currentV4 = if ($pairCheck -and $pairCheck.moved) { '192.168.1.9' } else { '192.168.1.8' }
+    foreach ($address in '169.254.1.1','10.1.1.2',$currentV4) {
         [pscustomobject]@{AddressFamily=2;AddressState=4;IPAddress=$address;SuffixOrigin=3;SkipAsSource=($address -eq '10.1.1.2')}
     }
     [pscustomobject]@{AddressFamily=2;AddressState=3;SkipAsSource=$false;IPAddress='10.1.1.3';SuffixOrigin=3}
@@ -181,6 +182,57 @@ throw 'Finished route observation'
     'Paired IPv4 selected alongside public IPv6 for dynamic ASAS sockets'
     'Discovery-gated IPv4 fallback and IPv6 preference passed'
     'Missing adapter, link-local retry and recovery to absolute listener policy passed'
+
+    if ($IsWindows) {
+        $pairCheck = @{ moved=$false; calls=0; peer=$null }
+        [IO.File]::WriteAllText($probe,'exit 0')
+        $beforePipe = $env:NOVONET_ASAS_PAIRED_PIPE
+        function Start-Process {
+            if ($pairCheck.peer) { throw 'Replaced listener during paired update' }
+            $pairCheck.peer = [IO.Pipes.NamedPipeClientStream]::new('.', "novonet-asas-$env:NOVONET_ASAS_PAIRED_PIPE",[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous)
+            $pairCheck.peer.Connect(2000)
+            $pairCheck.wire = [byte[]]::new(8)
+            $pairCheck.read = $pairCheck.peer.ReadExactlyAsync([Memory[byte]]::new($pairCheck.wire)).AsTask()
+            $pairCheck.reply = $pairCheck.peer.WriteAsync([byte[]]@(0,1),0,2)
+            $pairCheck.process = Microsoft.PowerShell.Management\Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 20' -WindowStyle Hidden -PassThru
+            Get-Process -Id $pairCheck.process.Id
+        }
+        function Wait-Event {
+            param([int]$Timeout)
+            if ($child.HasExited) { throw 'Child stopped during paired update' }
+            $pairCheck.calls++
+            if ($pairCheck.calls -eq 1) {
+                if (!$pairWait.Wait(2000)) { throw 'No control pipe' }
+                $pairCheck.moved = $true
+                return New-Event -SourceIdentifier asas.ip
+            }
+            if ($pairCheck.calls -eq 2) {
+                if ($boundV4 -ne '192.168.1.8' -or !$pending) { throw 'Failed bind replaced the previous listener' }
+                return
+            }
+            if ($pending -or $boundV4 -ne '192.168.1.9') { throw 'Missing successful rebind' }
+            if (!$pairCheck.reply.Wait(2000)) { throw 'Reply not received' }
+            if (!$pairCheck.read.Wait(2000)) { throw 'Control frame not received' }
+            $wire = $pairCheck.wire
+            if (($wire -join '.') -ne '192.168.1.9.192.168.1.9') { throw 'Wrong paired address bytes' }
+            throw 'Paired update observed'
+        }
+        try {
+            & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter
+            throw 'Expected paired update'
+        } catch {
+            if ($_.Exception.Message -ne 'Paired update observed') { throw }
+        } finally {
+            if ($pairCheck.peer) { $pairCheck.peer.Dispose() }
+            if ($pairCheck.process) {
+                if (!$pairCheck.process.HasExited) { $pairCheck.process.Kill(); $pairCheck.process.WaitForExit() }
+                $pairCheck.process.Dispose()
+            }
+            $pairCheck = $null
+        }
+        if ($beforePipe -ne $env:NOVONET_ASAS_PAIRED_PIPE) { throw 'Launcher environment leaked' }
+        'Paired control pipe kept the same child through conflict and recovery'
+    }
 
     # Keep a real disposable process alive while suppressing task-file events.
     $switch = @{child=$null; waits=0; flap=0}

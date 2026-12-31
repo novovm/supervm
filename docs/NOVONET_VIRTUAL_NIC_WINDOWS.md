@@ -136,3 +136,48 @@ OS default route. This test does not simulate a complete ISP outage.
   cannot qualify live in-process migration, or the new desktop package.
   Retain the authenticated relay during a listener change and validate
   replacement UDP before switching. Existing session checks still apply.
+
+## Windows paired IPv4 replacement (source candidate, baseline f0f5e3d8)
+
+Previously a change to just the secondary IPv4 listener could recycle
+the entire ASAS child and tear down its carrier. On Windows with pwsh,
+a dynamic dual-stack owner now accepts one local address update at a time
+from its supervisor over a current-user named pipe. The supervisor checks
+task state and adapter selection again before requesting a change. The
+listener retains its primary IPv6 socket and session owner. It first binds
+the replacement IPv4 socket on the existing port, then swaps readiness
+and datagram I/O, invalidates the old mapping and asks for new observations.
+An acknowledgement means local bind only. A bind conflict keeps the old
+listener and schedules retry. Unknown pipe state uses idle-only recovery.
+
+Scope: the supervisor still selects its configured physical adapter.
+IPv4-only primary changes, loss of a family or a primary IPv6 change
+do not get this fast path. The optional local test accepts explicit
+ASAS_TEST_PRIMARY_V6, ASAS_TEST_WIRED_V4 and ASAS_TEST_HOTSPOT_V4 addresses
+with the ignored paired_rebind_on_selected_interfaces filter. It exercises
+the network owner on one host and does not measure WAN or 443 recovery.
+
+Git handoff for A and C: preserve the existing 3011000 and 3012400 profiles.
+Record both running hashes. Measure initial connect to authenticated ASAS
+ready, actual carrier on UDP loss, time from interface change to authenticated
+recovery, and UDP return with session continuity. Do not infer success from
+local bind, a directory acknowledgement or relay availability alone. Do not
+replay a task. Pending cross-host validation and the 1-3 s target must be
+reported separately from these component tests.
+
+C observation: the original physical test bound the client to Ethernet and
+sent to the local hotspot listener. It hit its deadline with zero application
+calls. Independent 12-byte local UDP checks (500 ms receive window) received
+0/5 Ethernet to WLAN, 5/5 WLAN to Ethernet and 5/5 for each same-interface
+direction, including primary IPv6. The local component test therefore binds
+its physical client on the destination interface. The asymmetric result
+remains open and does not establish the cause of a remote TLS failure.
+No network policy was modified.
+
+Windows evidence: both network binaries passed cargo check with virtual-nic
+and tls-transport. Test-AsasNativeRoute.ps1 passed eight checks including
+negative then positive acknowledgement with the same child. Four network
+tests passed. The selected-interface test also passed three separate reruns
+(0.87, 0.94, 0.86 seconds per test, not connection timings). This tests
+authenticated IPv6 continuity during paired IPv4 replacement and local
+IPv4 application delivery after replacement. No deployed A/C result yet.

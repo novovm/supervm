@@ -1067,7 +1067,7 @@ impl NativeEndpoint {
         &mut self,
         socket: std::net::UdpSocket,
         handle: super::stun::Mapping,
-    ) -> Result<()> {
+    ) -> Result<Arc<dyn NativeDatagramIo>> {
         anyhow::ensure!(
             self.accepts_clients()
                 && self.peer_count() == 0
@@ -1077,8 +1077,32 @@ impl NativeEndpoint {
             "paired IPv4 requires an unused IPv6 listener"
         );
         socket.set_nonblocking(true)?;
-        self.io = Arc::new(super::carrier::PairedIpv4Io::new(self.io.clone(), socket));
+        let primary = self.io.clone();
+        self.io = Arc::new(super::carrier::PairedIpv4Io::new(primary.clone(), socket));
         self.stun = Some(super::stun::Bindings::new(handle, true));
+        Ok(primary)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn replace_paired_ipv4(
+        &mut self,
+        primary: &Arc<dyn NativeDatagramIo>,
+        socket: std::net::UdpSocket,
+        mapping: &super::stun::Mapping,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.accepts_clients()
+                && self.local_addr()? == primary.local_udp_addr()?
+                && self.local_addr()?.is_ipv6()
+                && socket.local_addr()?.is_ipv4(),
+            "listener mismatch"
+        );
+        socket.set_nonblocking(true)?;
+        let next = Arc::new(super::carrier::PairedIpv4Io::new(primary.clone(), socket));
+        let bindings = super::stun::Bindings::new(mapping.clone(), true);
+        mapping.reset_for_rebind()?;
+        self.io = next;
+        self.stun = Some(bindings);
         Ok(())
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {

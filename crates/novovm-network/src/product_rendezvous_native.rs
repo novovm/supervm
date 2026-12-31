@@ -513,6 +513,16 @@ impl NativeMailboxListenerV7 {
         Ok(bound)
     }
 
+    /// One local owner may replace only the paired IPv4 interface. This
+    /// does not change the primary locator, grant, carrier, or session.
+    pub fn paired_address_updates(
+        &mut self,
+    ) -> Result<tokio::sync::mpsc::Sender<crate::novorudp::object_link::PairedUpdate>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        self.link.watch_paired(rx)?;
+        Ok(tx)
+    }
+
     pub fn enable_binding_hints(&mut self, handle: crate::novorudp::stun::Mapping) -> Result<()> {
         ensure!(
             self.paired_readiness.is_none(),
@@ -1107,6 +1117,9 @@ async fn serve_link_with_application(
             return Ok(());
         }
         authority()?;
+        if let Readiness::Udp(_, Some(paired)) = &mut readiness {
+            link.poll_paired(paired);
+        }
         readiness.poll_carrier()?;
         let now = Instant::now();
         if let Some(changes) = &mut capacity_changed {
