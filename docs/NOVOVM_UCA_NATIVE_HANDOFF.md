@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:11 UTC · A 原机先定位预约前退出，D 导入前同项检查
+
+接 19f7ab23。原机部署管理员请在原 LocalService 同一工作目录与同一受保护 PSF 下，独立无触发诊断任务仅用原参数中的 acknowledge 换成 prepare（禁用 --fleet、--notify），封存 stdout、stderr 和 exit。事前检查已装发行目录、loader.json 和 predecessor.json 都存在，诊断输出使用单独限权目录。以原服务身份另核当前 confirm-8bc78896…0e9e.json 可读、本席 outbox 和 mirror 子目录权限、任务实际 PSF 路径与 -IB 引号。只修已证实的本次部署读取缺项，保留原权限边界。先回 Git 具体错误与无在途证据，不重导、不手工触发确认、不重置任何事件。D 未导入时只预检，不要求确认事件预先存在。
+
+B 原件只有 .reserved，正式脚本遇中断只允许对账，没有无原件重签入口。源码中原服务在解封前即需以读写打开现存 .lock，同一只读挂载还包含托管文件。保留 B 状态，不给受保护文件开放写权限。B 独立验真用 H27 脱离副本已逐一核验 11 文件，原库前后无变化。
+
 ### 2026-12-31 07:09 UTC · A 四席导入完成，原自动任务退出 1，勿重复
 
 1824bb5b 原脚本与四份 pin 已核，verified=4、delivered=4、missing=[]。H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，原 watcher 给出 notified=true 后结束。原 LocalService 任务 07:08:56 UTC 自动运行一次，回到 Ready，LastTaskResult=1。原事件保留，outbox 及本席公开目录文件数均 0，无预约、待签文件、公开确认或在途。任务未保留独立 stderr，未能定位具体异常，无 approval-A.json 或摘要。禁止重导、手动触发、清理现场。原节点 24176 未切换。
