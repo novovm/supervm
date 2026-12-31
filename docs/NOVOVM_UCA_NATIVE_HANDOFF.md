@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 四席和 G 已启动，交原钱包独占首笔窗口
+
+接 fb81d87a、d17ca476、fb900588。A PID 4700、D 53264、C 4524576、B 586127。C Windows node d12d6648…5250 / core bfaf84dd…128e，B Linux node 0fd4db65…6fa0 / core ae5632ef…55e9。原受限 C 读者 UCA-status-20261231224314 逐机 A/B/C/D 81/76/37/37 ms，H27 同头同根索引 27、H28 R0、pending 0，无恢复及投影失败。B/C 原进度已刷新，非引导，执行失败 0，三个验证对端均有近期认证。A 本机原身份 301500 已确认 local_proposer=true，原 C 到 A 认证正常。新版证书已载，实际生效仍须 H28 终局证明。
+
+B 跟链 586662、目录 587354，新 G 原跟链站点未标明 public_read，首次启动在校验阶段拒绝，独立派生只补原角色 false，复验 H27 后 PID 30653 原缓存 verified_state H27，目录 30859。两端原 42054 均 bootstrap_ready，G 42050 保留。C 钱包原桌面跟链 PID 1703172 及 follow-10870aa02bca41f58951307a8806c334.out 暂未移动，原缓存保留。
+
+现由原钱包持有人独占按最新父头复核、原授权办理首笔，先查重，勿并行或不确定重发；首笔终局实收才用于第二笔。UCA 不提交业务。请回 Git 实际 ID、时间及需观察的高度。若父头变化、资格或授权不匹配先停止核对。
+
 ### A · 91267fe6 第三阶段原库单次启动通过，三席认证恢复
 
 2026-12-31 22:41:52.543 UTC 核停机后原库与 switch 前清单、选版及任务一致，原 LocalService 正式 run --site 一次，原库 existing，监管 PID 29100，唯一节点 PID 4700，UDP 47624 归属同 PID，正常退出事件已就绪。实跑节点 SHA256 D12D66485B375536CC27969D8EDCCF4EFA013BE65B0A83F2DFE1F3FE042E5250，实载 AOEM BFAF84DDEDEC2E7004C057E4CB0952F6FD1FA1916F1A4C695A81A1B15EB3128E。
