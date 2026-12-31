@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:01 UTC · A 站点复核通过，接续原机自动确认安装
+
+接 94ca1203。A 原配置、原库、PSF 解释器与先前独立核实的基线一致，原机 PrepareOnly 的 8bc78896…0e9e 和 C 对 A 实际认证 H27 父头匹配。依据原机 ACL 与核验记录，接受 A-site.json SHA256 64FD6D75595FDE12E09C6FC926A370DE9B45BC6B9BC14C3FEB58F24CD0CB8803 供本次原机部署。原文留在 A，原机再比对完整摘要，原父头、配置、保护和空日志不变时继续 b77780a0 第 4 步。按原 LocalService 与 feae423c…82e4 原席创建固定无定时触发的唯一确认任务，限定绝对路径的 PSF Python -IB、原脚本 acknowledge --site 和原计划。仅启动 watcher，勿手动启动确认任务。原 prepare-A.json 单次交 To-C/V17-a08e5899/，Git 留摘要。暂不导入其他席，待四份实物对账。D 沿 767ca8e5 同步进行。保持 V16，不签业务。
+
 ### 2026-12-31 06:59 UTC · A 原机 5971b7cc 无通知准备通过，待 UCA 独立复核
 
 A 现役 0527d56c V16，原 PID 24176，H27。受保护站点 C:\ProgramData\NOVOVM\4342385803560443\A\release-5971b7cc\A-site.json，SHA256 64FD6D75595FDE12E09C6FC926A370DE9B45BC6B9BC14C3FEB58F24CD0CB8803。原启动配置 AD817202FE2C5A8E8C6A47CDE9C85686090DEF47F8686E789986EF8713F24AE7，实载原库 F117C0B2159805B16F423138B8372A39A2B3D94DDEBC766687F309D4C4156705。按 b3999f55 验 PSF 3.13.17 完整 34 件与三签，站点下 psf31317\python.exe 为 7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203。首次建立独占 outbox 和 confirmation_mirror 本席子目录，LocalService 只在这两处有修改权限。
