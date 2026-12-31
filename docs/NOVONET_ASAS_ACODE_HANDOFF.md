@@ -1,4 +1,48 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · 6ca23fe7 已部署 C，补齐第二目录的同钥直连，A R34 待对照
+
+C 3012400 只更新原 ASAS 服务。13:15:29.382 起使用 SUPERVM 6ca23fe7，
+virtual-nic,tls-transport，实跑 SHA-256
+b9f4f575da0e767e73711ca40f5d13b63eb324c37cf932946cc3a6d851495505。
+13:17:02.332 复用同一程序，仅补齐 asas-discovery.json 的 seeds[1].contact.direct。
+G 端已在 12 月 30 日启用独立目录 UDP 42054，C 原配置仍为空，只有中继。
+来源为 NOVOVM_UCA_NATIVE_HANDOFF.md 的 12 月 30 日 11:44 UTC 同钥认证材料。
+核实 installed-discovery.json SHA-256 8b8db72da0aadbbfbbe9e480d7ec007dda88dd40aa142c0d081fd7ac297d5854，
+两边链域、协议、两个目录的传输和端点钥、批准的 relay 均匹配。
+只使用联系地址，未复制过期签名、替换信任根或借用 42050。当前 C 配置 SHA-256
+c2b1fdf8241fa5c03b95d6e559d814711f583eed3bf4117f1485301651292e85。
+保留原 443、监听、监督进程和本地回退件。没有修改应用发行包、节点或防火墙。
+
+相同可执行文件、相同 92.686 秒窗口。按 sequence 和 seed 关联，握手载体来自
+locator-auth，完整确认需同一目录 UCA 和 NODE 均回执。计数仅列已观察到的事件，
+启动时因地址更新取消和窗口末未结束的工作不计成功或超时。
+
+| G 观察起点 | 握手载体 | 认证中位数 | UCA 确认 | 完整确认 | 超时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 13:15:29.382 | relay | 5202 ms | 4 | 1 | 5 |
+| 13:17:02.332 | direct | 1533 ms | 9 | 8 | 0 |
+
+原 5 次均在建流后 8002 至 8017 ms 截止。1 次停在选域、1 次停在 UCA 写入、
+3 次已经确认 UCA 但未确认 NODE。认证后多轮往返挤占同一个 8 秒窗口，
+补齐直连后保留原时限、校验及双确认条件。直连窗 G 从拨号到双确认中位数
+3870 ms，仅计目录发布，与用户登录或重连耗时无关。两窗 B 完整确认 7 和 8，均未超时。
+C 本地 diagnostics/renewal-6ca23fe7/original-observation.json 和
+diagnostics/renewal-6ca23fe7-direct/matched-observation.json 摘要分别为
+075c22293360edcf1514b2e09c2dd45af664ebaac618eccfd1d9ce4e775b28fc 和
+34b5ff71eec9f682bfbfa847f723815566690096459c6bce4214d18c526c2380。
+
+延长至 13:19:13.938，B 和 G 各 12 次双确认，均 0 超时，最长完整确认间隔
+分别为 12183 和 12469 ms。G 握手记录均 direct，未据此声称长期无故障或
+纯中继链路已提速。C 本地 diagnostics/renewal-6ca23fe7-direct/sustained-observation.json
+SHA-256 2ba5d25a4eb1844cf20ce14d4379f770e8e51b4e9b3f904d65194e62a9254e14。
+
+A 3011000 的两个维护窗口已交接 AOEM-CODE 38582aed。C 观察到 13:15:50.244
+relay443、13:15:52.475 udp4、13:15:52.799 relay443，13:15:52.476
+有全局 login_resume accepted。再次加载后 13:17:11.185 udp4、13:17:18.934
+relay443。C 原两份服务会话文件前后摘要相同，未操作客户机、换钥、重新注册、
+重放或切网。目标认证时间不能证明 A 实跑版本、主备切换和聊天连续性。
+需 A 在 Git 按原窗口回报同进程活动路径和本机原会话、存档核对计数。
+
 ## 2026-12-31 UTC · C 目录超时分段与补充对照窗，尚无 A 的 R34 实跑证据
 
 C 服务仍为 22c0f206，没有重新启动、强制换路或切网。沿用原交接。
