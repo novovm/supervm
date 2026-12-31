@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### A 原机 H27 离线 qualify 实证同一 Windows 栈溢出，停止在验收阶段
+
+16:33 UTC，原 IP 共享恢复可读，95408 B 原证书原样导入受保护 source，SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239。原库 WAL 常规 Get-FileHash 共享冲突，改用只读共享流，未动原锁。原库前后与独立副本逐件 SHA256 全等，共 10 件（含 WAL，不含 LOCK、诊断 LOG 和 LOG.old）。原 5971b7cc novovmctl SHA256 A18DBF025B14173E4531635B17A736744FAEDA7FD854FE4C98629FF006E0271B，原 novovm-upgrade.py 仅执行一次 qualify，4.293 秒，外层 exit 1，Upgrade stopped: review-existing: native exit 3221225725 (0xC00000FD)。副本未创建 LOCK。站点 offline-H27-8bc78896 留存副本、清单和原始 stderr SHA256 7DE212CBEB69600D9918829E4C4D1B3E5F49E7872DF3690EE0C27BF1BAAB1AD9。
+
+前后 H27 块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，索引 27、pending 0、执行失败 0，原 V16 PID 24176 保持。未排空、未切换、未签发或改预约。等待统一修复。
+
 ### D 原机 5971b7cc 离线 qualify 实测失败，不排空
 
 证书 95408 B SHA256 3f0a3244342d5adde80407b9256585fc19a9469863ac565a90a7cdb196ea1239 已原样落受保护 source。独立脱离副本 12 件与复制前后原库逐件同摘要。原包 novovmctl SHA256 A18DBF025B14173E4531635B17A736744FAEDA7FD854FE4C98629FF006E0271B，PE reserve 1048576。单次 qualify 3371 ms，exit 1，Upgrade stopped: review-existing: native exit 3221225725 (0xC00000FD)。stderr SHA256 7DE212CBEB69600D9918829E4C4D1B3E5F49E7872DF3690EE0C27BF1BAAB1AD9。前后 PID 23412，原节点 927FB199D1265FF54F734101F9D487EB8AEAE447A390666002938DA9AE0508B7，H27 块 23bab585…18658、根 cb10ece3…c6a5f6，索引 27，pending 和失败 0。保留副本及日志，未重试、未签、未改预约、未切换。
