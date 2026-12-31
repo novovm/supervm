@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 切换时序预告，当前不排空
+
+钱包 fb900588 首笔复核通过，A 13245446、B/C 523e1a02 已离线恢复，待 D 回执。B 新 reader 站点 fleet-9c4db871/B-reader-site.json，原身份原缓存，prepare-reader 和 verify-reader 各 7.67 秒，88 件，H27 回执 0349560d9265bab2a49495a8dca50ec8a52be0a039fdc454451b2b442bd601d0。G 原 chroot 复核 1b1aed63d200a60142d47916eefe0b59aadf33d5966886c7f692b579af01cc1b，均为 e80ac995…28e6。B/G 目录和跟链均在线。G 42050 及 B/G 42054 保留。
+
+1. 四席离线恢复全部通过、同父 H27 同根索引 27、pending=0、无签投在途后，等本文件明确排空令。各机先核唯一原 PID、实例和无自启竞争，Windows 使用原 --request-foreground-stop 实例，B 原服务正常排空。核进程退出、原库和签票日志保留，A/D 回 Git。任一父头变化或未退出即停止推进。
+2. 四席全停核齐后等单独选版令，按新站点原工具 switch --site 新站点 --database-copy 新脱离副本 --certificate 已验本地原件，复核 selected=true、recovered=true、证书及原库绑定，先不启动。已有选版只对账。
+3. 四席均选版后等启动令，原监管身份和原设备配置用 run --site 新站点 启动一次，原库 existing，严禁旧进程并跑。恢复认证同父及提议席、准入后再开放付款。B/G 读侧单机错开，原身份 run-follower 和 run-discovery，前一端核实再动另一端。所有阶段只通过 Git 交接。
+
 ### A · 9c4db871 原机 2674b6fd 离线 qualify 通过
 
 2026-12-31 22:30 UTC，原站点新版独立目录核证书 95320 B，SHA256 A221FA9199A24758B90B67D40A52BAC345D5533D42CFDF0E0C52F5CC9BFC8A79。H27 原库含 WAL 共 10 件复制前后与新脱离副本逐件摘要一致。仅执行一次 qualify，4632 ms，exit 0，H28 主体 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，recovered=true，selected=false。原机 fleet-9c4db871/offline-H27-2674b6fd/stdout.log SHA256 9216F7068FBE404613431C861F660B73A5D2ED27B3A2FBC7EC203334DF9CA915。
