@@ -143,6 +143,31 @@ fn locator_failure(error: &anyhow::Error) -> &'static str {
     }
 }
 
+const PUBLICATION_PAUSE: Duration = Duration::from_secs(5);
+
+// Charge a failed UCA publication's transport wait to this round's pause.
+// A slow write left over from an earlier round must not erase the pacing of
+// a newer one. An optional observer timeout after PUT cannot undo the ACK.
+fn retry_publication<T>(
+    result: &std::result::Result<Result<T>, tokio::time::error::Elapsed>,
+    pending_uca: bool,
+) -> bool {
+    let interrupted = match result {
+        Err(_) => true,
+        Ok(Err(error)) => is_service_transport_failure(error),
+        Ok(Ok(_)) => false,
+    };
+    pending_uca && interrupted
+}
+
+fn publication_pause(retry: bool, elapsed: Duration) -> Duration {
+    if retry {
+        PUBLICATION_PAUSE.saturating_sub(elapsed)
+    } else {
+        PUBLICATION_PAUSE
+    }
+}
+
 // Watch both carriers throughout publication, including slow dials and
 // observer sampling. Extending the same mapping must not cancel an RPC.
 async fn publication_changed<T, A>(
@@ -1905,13 +1930,15 @@ impl NativeLocatorDiscoveryV1 {
                     let (observers, wake, last) = (&observers, &wake, &last);
                     writes.push(async move {
                         let indexed = address.zip(pinned.as_ref().map(|p| p.as_slice()));
+                        let acknowledged = std::sync::atomic::AtomicBool::new(false);
                         let ack = || {
+                            acknowledged.store(true, std::sync::atomic::Ordering::Relaxed);
                             if let Some(wake) = wake {
                                 notify_mapping(last, published, expires, wake);
                             }
                         };
                         let budget = DirectoryBudget::default();
-                        let outcome = match budget
+                        let result = budget
                             .run(self.exchange(
                                 scope,
                                 identity,
@@ -1923,10 +1950,11 @@ impl NativeLocatorDiscoveryV1 {
                                 Some(&ack),
                                 Some(&budget),
                             ))
-                            .await
-                        {
+                            .await;
+                        let pending_uca = address.is_some() && !acknowledged.into_inner();
+                        let outcome = match &result {
                             Ok(Ok(_)) => "acknowledged",
-                            Ok(Err(ref error)) => {
+                            Ok(Err(error)) => {
                                 let cause = match error.to_string().as_str() {
                                     "native locator exceeds original discovery budget" => {
                                         "wire-budget"
@@ -1956,20 +1984,24 @@ impl NativeLocatorDiscoveryV1 {
                                 index + 1
                             ),
                         );
-                        index
+                        (index, retry_publication(&result, pending_uca))
                     });
                 }
             }
             let renewal = async {
-                if let Some(index) = writes.next().await {
+                let started = tokio::time::Instant::now();
+                let pause = if let Some((index, retry)) = writes.next().await {
                     busy[index] = false;
-                }
-                let delay = tokio::time::sleep(Duration::from_secs(5));
+                    publication_pause(retry, started.elapsed())
+                } else {
+                    PUBLICATION_PAUSE
+                };
+                let delay = tokio::time::sleep(pause);
                 tokio::pin!(delay);
                 loop {
                     tokio::select! {
                         _ = &mut delay => break,
-                        Some(index) = writes.next(), if !writes.is_empty() => busy[index] = false,
+                        Some((index, _)) = writes.next(), if !writes.is_empty() => busy[index] = false,
                     }
                 }
             };
@@ -2591,6 +2623,28 @@ mod tests {
             );
         }
         assert_eq!(locator_failure(&anyhow::anyhow!("private")), "invalid");
+    }
+
+    #[tokio::test]
+    async fn publication_timeout_only_spends_the_unacknowledged_uca_pause() {
+        let timed_out =
+            tokio::time::timeout(Duration::ZERO, std::future::pending::<Result<()>>()).await;
+        let elapsed = Duration::from_millis(1200);
+        assert_eq!(
+            publication_pause(retry_publication(&timed_out, true), elapsed),
+            PUBLICATION_PAUSE - elapsed
+        );
+        assert_eq!(
+            publication_pause(retry_publication(&timed_out, true), Duration::from_secs(8)),
+            Duration::ZERO
+        );
+        // Confirmed UCA + optional read timeout, plain NODE, success and
+        // unclassified rejection all retain the full pause.
+        assert!(!retry_publication(&timed_out, false));
+        assert!(!retry_publication(&Ok(Ok(())), true));
+        let rejection = Ok(Err::<(), _>(anyhow::anyhow!("rejected")));
+        assert!(!retry_publication(&rejection, true));
+        assert_eq!(publication_pause(false, elapsed), PUBLICATION_PAUSE);
     }
 
     #[tokio::test]
