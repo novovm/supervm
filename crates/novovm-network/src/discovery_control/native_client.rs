@@ -1,7 +1,7 @@
 //! Shared client for the original NOVONET node-locator directory.
 use super::*;
 use crate::{
-    bound_session::authenticate_structured_bound_session_observed,
+    bound_session::authenticate_bound_session_inner,
     duplex::HandshakeReplayCacheV1,
     iroh_transport::{
         approved_read_relay, HttpsNameserverV1, IrohAddressV1, IrohConfigV1, IrohScopeV1,
@@ -105,11 +105,28 @@ struct PublicationExpired(&'static str);
 struct DirectoryBudget {
     connected_at: std::sync::OnceLock<tokio::time::Instant>,
     relay_verified_at: std::sync::OnceLock<tokio::time::Instant>,
+    awaiting_relay_response: std::sync::atomic::AtomicBool,
     lookup_start: Option<tokio::time::Instant>,
     path: std::sync::OnceLock<crate::iroh_transport::IrohPathObserverV1>,
 }
 
 impl DirectoryBudget {
+    const SLOT: Duration = Duration::from_secs(8);
+
+    // A lost first offer leaves no key hint for the usual read continuation.
+    // Allow one fresh authenticated read only on a local timeout, never on a
+    // received error. Both attempts must fit the original cold lookup budget.
+    fn silent_offer_end(&self, timed_out: bool) -> Option<tokio::time::Instant> {
+        let end = self.lookup_start? + Self::SLOT * 2;
+        (timed_out
+            && self
+                .awaiting_relay_response
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && self.relay_verified_at.get().is_none()
+            && tokio::time::Instant::now() < end)
+            .then_some(end)
+    }
+
     fn connected(&self) {
         let _ = self.connected_at.set(tokio::time::Instant::now());
     }
@@ -148,7 +165,7 @@ impl DirectoryBudget {
         &self,
         work: F,
     ) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
-        let slot = Duration::from_secs(8);
+        let slot = Self::SLOT;
         let dial_end = tokio::time::Instant::now() + slot;
         tokio::pin!(work);
         match tokio::time::timeout_at(dial_end, &mut work).await {
@@ -1170,13 +1187,34 @@ impl NativeLocatorDiscoveryV1 {
             .await
             .inspect_err(|e| failure("entry", e))?;
         phase("authenticating");
-        let mut channel = authenticate_structured_bound_session_observed(
+        let trace_tag = std::sync::OnceLock::new();
+        let tracing = if sequence.is_some() {
+            std::env::var_os("NOVOVM_ASAS_TIMING_DIRECTORY").is_some()
+        } else {
+            std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
+        };
+        let mut channel = authenticate_bound_session_inner(
             &mut stream,
             identity,
             seed.transport_key.clone(),
             true,
             &mut HandshakeReplayCacheV1::new(8),
             &mut |stage, path| {
+                if let Some(tag) = trace_tag
+                    .get()
+                    .filter(|_| stage == crate::bound_session::BoundSessionStage::OfferWritten)
+                {
+                    if let Some(sequence) = sequence {
+                        crate::native_application::timing::record(
+                            "locator-auth",
+                            format_args!(
+                                "publish sequence={sequence} seed={index} session={tag:016x}"
+                            ),
+                        );
+                    } else {
+                        eprintln!("ASAS directory-tag {index} session={tag:016x} path={path}");
+                    }
+                }
                 // Record progress before the next await: a deadline drops this future.
                 // Keep high-frequency diagnostics out of the renewal history.
                 if let Some(sequence) = sequence {
@@ -1192,8 +1230,12 @@ impl NativeLocatorDiscoveryV1 {
                             stage.as_str()
                         ),
                     );
-                } else if budget.is_some() {
+                } else if let Some(budget) = budget {
                     use crate::bound_session::BoundSessionStage::*;
+                    budget.awaiting_relay_response.store(
+                        stage == OfferWritten && path == "relay",
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     // Record completed local steps even when the next await times out.
                     let step = match stage {
                         OfferWritten => "uca-offer-written",
@@ -1206,6 +1248,7 @@ impl NativeLocatorDiscoveryV1 {
                 }
                 Ok(())
             },
+            tracing.then_some(&trace_tag),
         )
         .await
         .inspect_err(|e| {
@@ -1840,6 +1883,7 @@ impl NativeLocatorDiscoveryV1 {
                 let mut pending = None;
                 let mut after = [0; 32];
                 let mut resumed = false;
+                let mut cold_end = None;
                 loop {
                     let budget = DirectoryBudget {
                         lookup_start: Some(started),
@@ -1942,7 +1986,10 @@ impl NativeLocatorDiscoveryV1 {
                             finish_verified_locator_lookup(client.close()).await?;
                         }
                     };
-                    let result = budget.run(read).await.inspect_err(|_| trace("uca-timeout"));
+                    let result = match cold_end {
+                        Some(end) => tokio::time::timeout_at(end, budget.run(read)).await.unwrap_or_else(Err),
+                        None => budget.run(read).await,
+                    }.inspect_err(|_| trace("uca-timeout"));
                     budget.trace_io(index + 1, "end");
                     let interrupted = match &result {
                         Err(_) => true,
@@ -1954,11 +2001,18 @@ impl NativeLocatorDiscoveryV1 {
                     if resumed
                         || !interrupted
                         || signed.load(std::sync::atomic::Ordering::Relaxed)
-                        || (pending.is_none() && hint.get().is_none())
                     {
                         return result;
                     }
-                    trace("uca-resume-read");
+                    if pending.is_none() && hint.get().is_none() {
+                        let Some(end) = budget.silent_offer_end(result.is_err()) else {
+                            return result;
+                        };
+                        cold_end = Some(end);
+                        trace("uca-reopen-silent-offer");
+                    } else {
+                        trace("uca-resume-read");
+                    }
                     resumed = true;
                 }
             });
@@ -3533,6 +3587,27 @@ mod tests {
         let (discovery, application) = tokio::join!(discovery, application);
         application?;
         discovery
+    }
+
+    #[test]
+    fn silent_offer_recovery_requires_relay_timeout_and_keeps_original_end() {
+        let start = tokio::time::Instant::now();
+        let mut budget = DirectoryBudget {
+            lookup_start: Some(start),
+            ..Default::default()
+        };
+        assert_eq!(budget.silent_offer_end(true), None);
+        *budget.awaiting_relay_response.get_mut() = true;
+        assert_eq!(budget.silent_offer_end(false), None);
+        assert_eq!(
+            budget.silent_offer_end(true),
+            Some(start + Duration::from_secs(16))
+        );
+        budget.lookup_start = None;
+        assert_eq!(budget.silent_offer_end(true), None);
+        budget.lookup_start = Some(start);
+        budget.relay_verified_at.set(start).unwrap();
+        assert_eq!(budget.silent_offer_end(true), None);
     }
 
     #[test]

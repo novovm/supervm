@@ -1786,17 +1786,25 @@ async fn serve_directory_stream(
     let auth_end = tokio::time::Instant::now() + slot;
     let mut verified_ms = None;
     let mut verified_path = "unknown";
+    let tag = std::sync::OnceLock::new();
+    let mut response_ms = None;
     let result = {
         let authenticate = async {
-            authenticate_structured_service_client_observed(
+            novovm_network::bound_session::authenticate_structured_service_client_tagged(
                 &mut stream,
                 &identity,
                 policy,
                 &mut HandshakeReplayCacheV1::new(8),
                 &mut |step, _| {
                     stage = step.as_str();
+                    if trace
+                        && step == novovm_network::bound_session::BoundSessionStage::ResponseWritten
+                    {
+                        response_ms = Some(started.elapsed().as_millis());
+                    }
                     Ok(())
                 },
+                trace.then_some(&tag),
             )
             .await
         };
@@ -1839,8 +1847,11 @@ async fn serve_directory_stream(
             Ok(Err(_)) => "failed",
             Err(_) => "deadline",
         };
+        let session = tag
+            .get()
+            .map_or_else(|| "none".to_owned(), |v| format!("{v:016x}"));
         eprintln!(
-            "directory inbound {outcome} last={stage} elapsed_ms={} verified_ms={verified_ms:?} path={verified_path}",
+            "directory inbound {outcome} last={stage} elapsed_ms={} verified_ms={verified_ms:?} path={verified_path} session={session} response_ms={response_ms:?}",
             started.elapsed().as_millis()
         );
     }
@@ -2041,7 +2052,10 @@ mod tests {
         let end = start + slot;
         let verified = start + Duration::from_secs(6);
         assert_eq!(directory_rpc_end(end, verified, slot, false), end);
-        assert_eq!(directory_rpc_end(end, verified, slot, true), verified + slot);
+        assert_eq!(
+            directory_rpc_end(end, verified, slot, true),
+            verified + slot
+        );
         assert_eq!(directory_rpc_end(end, end, slot, true), end + slot);
         assert_eq!(directory_rpc_end(end, end + slot, slot, true), end);
     }

@@ -113,8 +113,16 @@ pub async fn authenticate_structured_bound_session_observed<O>(
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
-    authenticate_bound_session_inner(stream, identity, expected_peer, initiator, replay, observer)
-        .await
+    authenticate_bound_session_inner(
+        stream,
+        identity,
+        expected_peer,
+        initiator,
+        replay,
+        observer,
+        None,
+    )
+    .await
 }
 
 /// Complete both identity proofs and the encrypted, role-separated Finished
@@ -329,17 +337,26 @@ pub async fn authenticate_bound_session_observed<O>(
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
-    authenticate_bound_session_inner(stream, identity, expected_peer, initiator, replay, observer)
-        .await
+    authenticate_bound_session_inner(
+        stream,
+        identity,
+        expected_peer,
+        initiator,
+        replay,
+        observer,
+        None,
+    )
+    .await
 }
 
-async fn authenticate_bound_session_inner<O>(
+pub(crate) async fn authenticate_bound_session_inner<O>(
     stream: &mut CarrierStreamV1<'_>,
     identity: &TransportIdentity,
     expected_peer: Vec<u8>,
     initiator: bool,
     replay: &mut HandshakeReplayCacheV1,
     observer: &mut O,
+    trace_tag: Option<&std::sync::OnceLock<u64>>,
 ) -> Result<BoundSecureChannelV1, BoundSessionError>
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
@@ -356,6 +373,9 @@ where
             BOUND_HANDSHAKE_MAX_TTL_MS_V1,
         )
         .map_err(authentication)?;
+        if let Some(tag) = trace_tag {
+            let _ = tag.set((u128::from_be_bytes(start.offer().e2e.session_id) >> 64) as u64);
+        }
         let offer = wire::encode_offer(start.offer()).map_err(local)?;
         stream
             .write_frame(&offer)
@@ -459,7 +479,8 @@ pub async fn authenticate_service_client_observed<O>(
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
-    authenticate_service_client_inner(stream, identity, policy, replay, observer).await
+    authenticate_structured_service_client_tagged(stream, identity, policy, replay, observer, None)
+        .await
 }
 
 /// Open or pinned provider policy on the explicit native structured entry.
@@ -475,15 +496,20 @@ pub async fn authenticate_structured_service_client_observed<O>(
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
 {
-    authenticate_service_client_inner(stream, identity, policy, replay, observer).await
+    authenticate_structured_service_client_tagged(stream, identity, policy, replay, observer, None)
+        .await
 }
 
-async fn authenticate_service_client_inner<O>(
+/// Same structured admission path. Optional diagnostics expose only the first
+/// half of the per-offer random ID after proof verification. This tag is never
+/// a credential, an admission decision, or evidence of completed Finished.
+pub async fn authenticate_structured_service_client_tagged<O>(
     stream: &mut CarrierStreamV1<'_>,
     identity: &TransportIdentity,
     policy: ServicePeerPolicyV1<'_>,
     replay: &mut HandshakeReplayCacheV1,
     observer: &mut O,
+    trace_tag: Option<&std::sync::OnceLock<u64>>,
 ) -> Result<(BoundSecureChannelV1, Vec<u8>), BoundSessionError>
 where
     O: FnMut(BoundSessionStage, &'static str) -> anyhow::Result<()> + Send + ?Sized,
@@ -517,6 +543,9 @@ where
         replay,
     )
     .map_err(authentication)?;
+    if let Some(tag) = trace_tag {
+        let _ = tag.set((u128::from_be_bytes(offer.e2e.session_id) >> 64) as u64);
+    }
     observe(stream, observer, BoundSessionStage::OfferVerified)?;
     stream
         .write_frame(&wire::encode_response(response.response()).map_err(local)?)
@@ -631,10 +660,28 @@ mod tests {
                 .await
             }
             Entry::StructuredApfl => {
-                authenticate_structured_bound_session_observed(
-                    stream, identity, peer, initiator, replay, observer,
+                if !initiator {
+                    return authenticate_structured_bound_session_observed(
+                        stream, identity, peer, initiator, replay, observer,
+                    )
+                    .await;
+                }
+                let tag = std::sync::OnceLock::new();
+                let channel = authenticate_bound_session_inner(
+                    stream,
+                    identity,
+                    peer,
+                    initiator,
+                    replay,
+                    observer,
+                    Some(&tag),
                 )
-                .await
+                .await?;
+                assert_eq!(
+                    tag.get().copied(),
+                    Some((u128::from_be_bytes(channel.session_id()) >> 64) as u64)
+                );
+                Ok(channel)
             }
         }
     }
@@ -655,10 +702,21 @@ mod tests {
                     .await
             }
             Entry::StructuredApfl => {
-                authenticate_structured_service_client_observed(
-                    stream, identity, policy, replay, observer,
+                let tag = std::sync::OnceLock::new();
+                let result = authenticate_structured_service_client_tagged(
+                    stream,
+                    identity,
+                    policy,
+                    replay,
+                    observer,
+                    Some(&tag),
                 )
-                .await
+                .await?;
+                assert_eq!(
+                    tag.get().copied(),
+                    Some((u128::from_be_bytes(result.0.session_id()) >> 64) as u64)
+                );
+                Ok(result)
             }
         }
     }
