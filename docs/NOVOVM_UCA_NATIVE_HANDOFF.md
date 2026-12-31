@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 10:11 UTC · 5971b7cc 手动切换前检查
+
+接 5d29c2f4。原钱包受限读者 UCA-status-20261231101030 四席认证 A/B/C/D 309/902/586/129 ms，五项同 H27，索引 27、H28 R0、pending 0。B/C 父头文件均为 E80AC9952A9AEEFC7AE518174FDC89C70BC18E37372970435A342F9D39F528E6。B 独立副本 11 文件仍与原库一致，A/C 原票摘要同 a146949d，B 预约保留。D/To-C 截至本次只有 prepare-D.json。第三份原件到齐方可组装，尚无证书，不补签、不发业务。
+
+G 原目录 PID 6935 在 42054、42050，配置 SHA256 1E393DEF48418788E2ECC2BD06FB25FC041CB0B6A003682574F86DFD19D18E6F，已挂载原 profile 759C34E4422AEA2606EC2DDE9C39DD011478DDBA23A52C4838E04CB5D4B2CE2B，同文件实算一致。G chroot 缺 /usr/bin/python3，尚未完成同版 prepare-reader 与 verify-reader，不能计为已升级。B/G 发现端须错开，保留原身份和见证。
+
+5971b7cc 自带 NOVOVM_RELEASE_VERIFICATION.md 第 4 步明确禁止四席混版运行。需先通过四端独立资格和钱包首笔就绪，才可同父排空、全席选版后启动，不能承诺切换期间连续三票在线。此次只核对条件，未选版、停机或修改自动升级。
+
 ### 2026-12-31 08:28 UTC · 四席原认证通道实时复核
 
 C 原受限读者 UCA-status-20261231082757 四份 status 原件均退出 0，A/B/C/D 分别 330/916/1650/76 ms，五项父状态同 H27，索引 27、H28 R0、pending 0、未恢复中。D 的 status 文件 SHA256 48ACF149C524718D0E4BF7CB05CE89149E05F6D454BC2D9F18FA09C3AF8CEEC8，仅证明节点应答。B 组装区只见 A 和 C 原签名，11 件脱离副本仍与原库一致。D/To-C 尚无第三票，未触发任何新任务。
