@@ -1,5 +1,13 @@
 # NOVOVM 原生 UCA 节点交接
 
+### D 原机 5971b7cc 首装预检：原节点已退出，未启动确认
+
+D 最后进度 UTC 2026-12-30 17:35:14 为 H27，块 23bab585929ecdaf922be252a910b3723783fdf3c185362314727f1061318658，根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6。H28 R0、索引 27、pending 和执行失败 0 仅为历史值。17:39:26 原节点退出码 1，原日志 NOVONET stopped; original node drained: Ok(())，首因 rendezvous service has expired。原任务 Ready，无运行节点。需原运维端恢复后复核实时父头，不能用历史进度触发。
+
+b77780a0 两脚本从 Git 原件放入本地受保护独立目录，解析和 blob 比对通过。cb4dfbfd 原包 58716950…FCC56 及四成员、原签发件和 Windows ZIP、H26 父、H27 证明与 profile 按公开摘要核对通过。B/C 回执仅单独保留，未导入。未生成 D-site.json 或 prepare-D.json，无 waiting_for、无确认任务或监听在途，无签投、启停或切换。
+
+待部署方独立复核：原 V16 配置 AC1AE74FFDAC2CA8640EA059878F531D89E2D5846E1DDC346F2906C7C7B3FAE7，原 AOEM 7C6DE6A3FFC71F4291A45BD698DEC86416EC4141F5055CAAF3DCA199BECA2294。所见用户级 Python 737A7E3B71E3578F8432ACC7DD88C452E593622C544BC13DA4789D69C63DA5AE 非已批准的受保护服务解释器。需核准原服务可用的解释器及摘要、独占持久 outbox 和确认镜像权限，再独立审核站点摘要。仅实测值，不构成批准。
+
 ### 2026-12-30 17:52 UTC · A、D 首装四件和 B、C 原始回执已交
 
 A、D 两处原有 From-C/V17-a08e5899/deployment-4464b7d8/ 已校验 installer-4464b7d8.zip 原四件，SHA256 5871695001A6ECB6A8575AD39F17DC7DBB7808A172EE006D458A21E7300FCC56。按 b77780a0 先 PrepareOnly，再核原机唯一受保护作业并启动 watcher，切勿使用同级 installer 旧三件。两席按原单继续，不重装已验件。B、C H27 重新核对，H28 subject 8bc78896…0e9e 未变，B path 活跃，未签发新业务。
