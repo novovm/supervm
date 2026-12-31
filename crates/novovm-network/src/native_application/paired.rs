@@ -850,9 +850,13 @@ impl SessionWatch {
                 {
                     self.armed = Some(at);
                 }
-                if (quiet || standby.is_none())
-                    && age >= PULSE_INTERVAL * 2
+                // A fresh pinned reverse Finished is stronger than a second
+                // missed pulse. A healthy carrier need not be silent too.
+                // take_reverse still requires the complete handshake and
+                // only authorizes a new login, never a business operation.
+                if age >= PULSE_INTERVAL
                     && self.armed == Some(at)
+                    && link.reverse_offer_received(now)
                     && client.take_reverse(link, now)?
                 {
                     self.changed_path();

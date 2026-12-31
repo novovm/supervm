@@ -141,11 +141,14 @@ async fn receive(
     })
     .await?
 }
-#[tokio::test]
-async fn expired_first_offer_does_not_steal_authenticated_reply_slot() -> Result<()> {
+fn reconnect_pair() -> Result<(
+    NativeObjectLink,
+    crate::product_overlay::TransportIdentity,
+    impl Fn(UdpSocket) -> Result<NativeObjectLink>,
+    impl Fn() -> NativeHandshakeBudget,
+)> {
     let service = crate::test_identity::key(125);
     let user = crate::test_identity::key(126);
-    let id = peer_id_from_mldsa65_public_key_v1(user.public_key());
     let budget = || NativeHandshakeBudget {
         lifetime: Duration::from_secs(2),
         retry: Duration::from_millis(10),
@@ -161,32 +164,36 @@ async fn expired_first_offer_does_not_steal_authenticated_reply_slot() -> Result
             },
         )
     };
-    let mut endpoint = NativeEndpoint::listen_clients(
-        UdpSocket::bind("127.0.0.1:0")?,
-        service.clone(),
-        1,
-        vec![STREAM],
-        budget(),
-    )?;
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let mut endpoint =
+        NativeEndpoint::listen_clients(socket, service.clone(), 1, vec![STREAM], budget())?;
     endpoint.enable_client_reconnect_v1()?;
     let remote = NativePeer {
         key: service.public_key().to_vec(),
         address: endpoint.local_addr()?,
     };
-    let mut server = link(endpoint)?;
-    let open = || {
+    let server = link(endpoint)?;
+    let key = user.clone();
+    let open = move |socket| {
         link(NativeEndpoint::connect_client(
-            UdpSocket::bind("127.0.0.1:0")?,
-            user.clone(),
+            socket,
+            key.clone(),
             remote.clone(),
             budget(),
             1000,
             Instant::now(),
         )?)
     };
+
+    Ok((server, user, open, budget))
+}
+#[tokio::test]
+async fn expired_first_offer_does_not_steal_authenticated_reply_slot() -> Result<()> {
+    let (mut server, user, open, budget) = reconnect_pair()?;
+    let id = peer_id_from_mldsa65_public_key_v1(user.public_key());
     let start = Instant::now();
     server.retire_idle_clients(start, DEADLINE, &Default::default(), 1)?;
-    let mut first = open()?;
+    let mut first = open(UdpSocket::bind("127.0.0.1:0")?)?;
     while server.peer_count() == 0 {
         ensure!(start.elapsed() < budget().lifetime, "offer not seen");
         let _ = first.poll(1000, Instant::now(), 64)?;
@@ -198,7 +205,7 @@ async fn expired_first_offer_does_not_steal_authenticated_reply_slot() -> Result
     tokio::time::sleep(budget().lifetime + budget().retry).await;
     let _ = server.poll(1000, Instant::now(), 64)?;
     assert_eq!(server.peer_count(), 0);
-    let mut next = open()?;
+    let mut next = open(UdpSocket::bind("127.0.0.1:0")?)?;
     let begin = Instant::now();
     while next.session_id(0).is_none() {
         ensure!(begin.elapsed() < budget().lifetime, "replacement handshake");
@@ -651,4 +658,88 @@ fn virtual_nic_isolated_authenticated_delivery() -> Result<()> {
     drop(client);
     ensure!(!peer.is_current());
     Ok(())
+}
+
+#[tokio::test]
+async fn paired_finished_reauthorizes_before_second_miss_with_live_standby() -> Result<()> {
+    let (mut server, user, open, budget) = reconnect_pair()?;
+    let id = peer_id_from_mldsa65_public_key_v1(user.public_key());
+
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let mut client = open(socket.try_clone()?)?;
+    let start = Instant::now();
+    while client.session_id(0).is_none() {
+        ensure!(start.elapsed() < budget().lifetime, "initial handshake");
+        let _ = client.poll(1000, Instant::now(), 64)?;
+        let _ = server.poll(1000, Instant::now(), 64)?;
+        tokio::task::yield_now().await;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut route = dispatcher(id, calls.clone());
+    let mut app = NativeApplicationClientV1::attach(&mut client, 0, STREAM, DOMAIN)?;
+    app.begin(b"subscribe", Instant::now())?;
+    assert_eq!(
+        receive(&mut server, &mut client, &mut route, &mut app).await?,
+        b"subscribe"
+    );
+    app.authenticated_peer()?.enable_idle_pulse();
+    let old = client.session_id(0);
+    let last = client.peer_last_authenticated(0).unwrap();
+    let mut watch = paired::SessionWatch::default();
+    let armed = last + PULSE_INTERVAL;
+    assert_eq!(
+        watch.native(
+            &mut app,
+            &mut client,
+            Some(&user),
+            DEADLINE,
+            false,
+            Some((IDLE_PULSE, Some(armed))),
+            armed
+        )?,
+        paired::NativeDecision::Healthy
+    );
+    assert_eq!(old, client.session_id(0));
+    let dial = armed + PULSE_INTERVAL / 2;
+    server.reverse_application(0, None, dial)?;
+    for tick in 0..70 {
+        let now = dial + Duration::from_millis(tick * 10);
+        // Drop old-session application traffic on the return path.
+        // Otherwise a real UDP ACK correctly cancels the silence watch.
+        let _ = server.poll(3250 + tick * 10, now, 64)?;
+        let _ = client.poll_with_receiver(3250 + tick * 10, now, 64, |wire| {
+            match socket.recv_from(wire) {
+                Ok((len, source))
+                    if wire[..len].starts_with(b"NVHCONT1")
+                        || wire[..len].starts_with(b"NVHSHK") =>
+                {
+                    Ok(Some((len, source)))
+                }
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            }
+        })?;
+
+        if let paired::NativeDecision::AuthorizeReverse(at) = watch.native(
+            &mut app,
+            &mut client,
+            Some(&user),
+            DEADLINE,
+            false,
+            Some((IDLE_PULSE, Some(now))),
+            now,
+        )? {
+            assert_eq!(at, last);
+            assert_ne!(old, client.session_id(0));
+            assert_eq!(server.session_id(0), old);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "reverse flight incomplete: last unchanged={} offer={}",
+        client.peer_last_authenticated(0) == Some(last),
+        client.reverse_offer_received(dial)
+    )
 }

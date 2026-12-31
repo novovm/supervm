@@ -574,8 +574,8 @@ impl Refresh {
                 return;
             };
             // Overlap the two independent handshakes on this listener's
-            // original socket and wire budget. Keep one round and challenge
-            // the second peer only after rechecking both approved sources.
+            // original socket and wire budget. Each challenge stays bound
+            // to its own session and both approvals are checked again.
             let partner = if self.retry.is_none()
                 && !self.is_configured()
                 && endpoint.observation_peer == Some(attempt.peer)
@@ -603,6 +603,47 @@ impl Refresh {
         }
 
         let mut round = self.round.take().expect("active observation round");
+        // A ready second session used to spend its reply budget waiting for
+        // the first witness. Consume either reply first, even in one poll.
+        if let Some(other) = round.partner.as_mut() {
+            let session = endpoint.session_id(other.peer);
+            if now < other.deadline
+                && session.is_some()
+                && (other.sent.is_none() || frames.iter().any(|frame| frame.peer() == other.peer))
+                && eligible_sources(&self.source, self.local, wall_ms).is_some_and(
+                    |(peers, leases)| {
+                        leases == round.leases && same_witness_pair(&peers, &round.peers)
+                    },
+                )
+            {
+                other.send_challenge(endpoint);
+                if endpoint.endpoint_observer && endpoint.observation_partner == Some(other.peer) {
+                    other.answer_reverse(endpoint, frames);
+                }
+                if let Some(id) = other.sent.filter(|id| Some(*id) == session) {
+                    let mut observed = None;
+                    frames.retain(|frame| {
+                        if frame.peer() != other.peer {
+                            return true;
+                        }
+                        observed = other.probe.observed(frame, other.peer, id).or(observed);
+                        false
+                    });
+                    if let Some(address) = observed {
+                        // Retire just the completed temporary handle. The
+                        // other flight retains its original absolute deadline.
+                        let current = endpoint.observation_peer.take();
+                        endpoint.observation_peer = endpoint.observation_partner.take();
+                        endpoint.end_observation_peer(other.peer);
+                        endpoint.observation_peer = current;
+                        round.partner = None;
+                        round.first = Some(address);
+                        round.peers.swap(0, 1);
+                        self.trace_listener(0, "observed");
+                    }
+                }
+            }
+        }
         let attempt = &mut round.attempt;
         let index = usize::from(round.first.is_some());
         let expected = &round.peers[index];
@@ -708,6 +749,18 @@ impl Refresh {
             } else if endpoint.session_id(attempt.peer).is_some() {
                 "send_timeout"
             } else {
+                #[cfg(feature = "iroh-transport")]
+                if !self.is_configured() {
+                    let wait = endpoint
+                        .peers
+                        .get(&attempt.peer)
+                        .and_then(|peer| peer.handshake.as_ref())
+                        .map_or("retired", NativeHandshake::observation_wait);
+                    crate::native_application::timing::record(
+                        "observer",
+                        format_args!("listener_wait={wait} slot={index}"),
+                    );
+                }
                 "handshake_timeout"
             };
             self.trace_listener(index, stage);
@@ -1056,6 +1109,7 @@ mod tests {
         for round in 0..2 {
             let clock = Instant::now();
             let mut sampled = [0; 2];
+            let mut held = None;
             let mut sent = false;
             let mut received = false;
             while clock.elapsed() < 3 * ATTEMPT {
@@ -1096,9 +1150,27 @@ mod tests {
                         let (observed_addr, reply) = observation_reply_v2(observer, &frame)
                             .context("authenticated listener observation")?;
                         assert_eq!(observed_addr, local_addr);
+                        // After the serial retry round, hold witness zero
+                        // until the second real reply has been consumed.
+                        if round == 1 && index == 0 {
+                            held = Some((frame.peer(), reply));
+                            continue;
+                        }
                         if observer.try_send(frame.peer(), &reply)? {
                             sampled[index] += 1;
                         }
+                    }
+                }
+                if sampled == [0, 1]
+                    && listener
+                        .observer_refresh
+                        .as_ref()
+                        .and_then(|refresh| refresh.round.as_ref())
+                        .is_some_and(|active| active.first.is_some())
+                {
+                    if let Some((peer, reply)) = held.take() {
+                        assert!(observers[0].try_send(peer, &reply)?);
+                        sampled[0] += 1;
                     }
                 }
                 if received && sampled == [1, 1] && listener.observation_peer.is_none() {

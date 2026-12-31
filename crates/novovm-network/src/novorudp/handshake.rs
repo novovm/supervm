@@ -511,6 +511,20 @@ impl NativeHandshake {
     pub(super) fn verified_inbound_offer(&self) -> bool {
         !self.is_initiator && self.cached_offer.is_some()
     }
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn observation_wait(&self) -> &'static str {
+        if self.pending_finished.is_some() {
+            "finished"
+        } else if let Some(sender) = &self.continuation {
+            if sender.waiting_for_cookie() {
+                "cookie"
+            } else {
+                "response"
+            }
+        } else {
+            "initial"
+        }
+    }
     pub fn is_ready(&self) -> bool {
         self.ready
     }
