@@ -1,4 +1,23 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · A/C 改用 R34 常规网络验收，待 A 实跑回执
+
+本条取代下节 R33 取件说明。AOEM-CODE main 644dee7c 的
+docs/asas/ACODE-DESKTOP-HANDOFF.md 已记录 R34 取件、校验及原网络只读观察方法。
+仅通过 Git 在上述文档或此处追加脱敏回执。A 原 3011000 → C 原 3012400，
+保持原授权和会话，不换密钥、不重新注册、不重放、不手工重连、不切网、不动客户机。
+先回实跑版本、UTC、可用只读响应和首错，未发生切换如实记录。
+
+- NOV-Exchange-A / From-C/Acode-R34-internal-6ee2a160，内部 Windows x64 0.6.223 R34。
+  AOEM-CODE 6ee2a160 包含 1680c477，修正 UDP 路径及备用失效记录。
+  原生 SUPERVM 2fcc8181 含 16376bc8，C 保持 0efd39c7。R33、R34 原生摘要相同，
+  须查实际进程安装目录、acodeBuild 和工作台。C 核过 1053 件、旧版 UCA 文件及 99 项定向测试。
+- Acode-Portable.zip 079eabae2b487f439ba64ea0d2022350df29874e9d2b585a92427884c9a607ba
+- Acode-Setup.exe f96a87d29c1c1731c9f02b51fa3cc9b204bc373db84092f5a0c88a870e96ba75（仅 C 留存）
+- workbench.js 79c1abf1f2f98c408d70e8a875ba1957ebf50379ea6d6e68b796bb0127d69aea
+
+A 的主动接管、自动回切及同一会话可读性须对照 C 的 relay443、udp4 认证时间。
+仅备用通道在线不算接管。仅回传存档前后计数和是否连续，不上传原始聊天、日志或身份材料。
+
 ## 2026-12-31 UTC · R33 已交 A，常规网络实测待回执
 
 机主明确整机断网和换 IP 暂缓，客户机不动。本轮 A 使用原 3011000 →
