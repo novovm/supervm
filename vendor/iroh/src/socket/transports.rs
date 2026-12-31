@@ -477,6 +477,8 @@ impl Transports {
         let max_transmit_segments = self.max_transmit_segments();
 
         TransportsSender {
+            #[cfg(windows)]
+            initial_v4: None,
             #[cfg(not(wasm_browser))]
             ip,
             relay,
@@ -959,6 +961,8 @@ impl fmt::Display for FourTuple {
 /// A sender that sends to all our transports.
 #[derive(Debug, Clone)]
 pub(crate) struct TransportsSender {
+    #[cfg(windows)]
+    initial_v4: Option<(std::net::Ipv4Addr, Arc<[SocketAddr]>)>,
     #[cfg(not(wasm_browser))]
     ip: IpTransportsSender,
     relay: Vec<RelaySender>,
@@ -985,6 +989,11 @@ impl TransportsSender {
                 local: src,
             } => match dst_addr {
                 SocketAddr::V4(_) => {
+                    #[cfg(windows)]
+                    let src = &src.or_else(|| {
+                        let (ip, targets) = self.initial_v4.as_ref()?;
+                        targets.contains(dst_addr).then_some(IpAddr::V4(*ip))
+                    });
                     if let Some(sender) = self
                         .ip
                         .v4_iter_mut()
@@ -1199,10 +1208,26 @@ impl noq::UdpSender for Sender {
                         "oops, flub didn't think this would happen");
                 }
 
+                let sender = self.sender.clone();
+                #[cfg(windows)]
+                let sender = {
+                    let mut sender = sender;
+                    if let Some(hint) = self.sock.initial_v4.get()
+                        && let Some(targets) = hint.peers.get(&endpoint_id)
+                    {
+                        let ip = std::net::Ipv4Addr::from(
+                            hint.source.load(std::sync::atomic::Ordering::Acquire),
+                        );
+                        if !ip.is_unspecified() {
+                            sender.initial_v4 = Some((ip, targets.clone()));
+                        }
+                    }
+                    sender
+                };
                 match self.sock.try_send_remote_state_msg(
                     endpoint_id,
                     super::RemoteStateMessage::SendDatagram(
-                        Box::new(self.sender.clone()),
+                        Box::new(sender),
                         OwnedTransmit::from(noq_transmit),
                     ),
                 ) {
@@ -1332,6 +1357,8 @@ mod tests {
             use futures_util::StreamExt;
             let (sender, receiver) = RelaySender::bounded_for_test(capacity);
             let sender = TransportsSender {
+                #[cfg(windows)]
+                initial_v4: None,
                 #[cfg(not(wasm_browser))]
                 ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
                     .expect("test transports must bind")

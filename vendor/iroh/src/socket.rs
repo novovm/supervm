@@ -95,6 +95,13 @@ pub(crate) mod remote_map;
 pub(crate) mod transports;
 
 use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr};
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct InitialV4 {
+    pub(crate) source: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) peers: std::collections::BTreeMap<EndpointId, Arc<[SocketAddr]>>,
+}
 pub use self::metrics::Metrics;
 
 // TODO: Use this
@@ -378,6 +385,8 @@ pub(crate) struct Socket {
     address_lookup_user_data: RwLock<Option<UserData>>,
     /// Explicitly configured external addresses to advertise.
     configured_addrs: RwLock<BTreeSet<SocketAddr>>,
+    #[cfg(windows)]
+    pub(crate) initial_v4: std::sync::OnceLock<InitialV4>,
 
     pub(crate) tls_config: rustls::ClientConfig,
 
@@ -1001,6 +1010,8 @@ impl EndpointInner {
             relay_map: relay_map.clone(),
             address_lookup_user_data: RwLock::new(address_lookup_user_data),
             configured_addrs: RwLock::new(configured_addrs),
+            #[cfg(windows)]
+            initial_v4: Default::default(),
             direct_addrs,
             net_report: Watchable::new((None, UpdateReason::None)),
             #[cfg(not(wasm_browser))]

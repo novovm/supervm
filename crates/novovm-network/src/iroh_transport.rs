@@ -929,6 +929,44 @@ pub struct IrohEndpointOwnerV1 {
 }
 
 impl IrohEndpointOwnerV1 {
+    #[cfg(windows)]
+    pub(crate) fn follow_directory_source(
+        &self,
+        source: Arc<std::sync::atomic::AtomicU32>,
+        discovery: &crate::discovery_control::NativeLocatorDiscoveryV1,
+    ) -> Result<()> {
+        if self.relay_only || self.bind_address.is_some() {
+            return Ok(());
+        }
+        discovery.validate()?;
+        let mut peers = std::collections::BTreeMap::new();
+        for seed in &discovery.seeds {
+            let targets: Vec<_> = seed
+                .contact
+                .direct
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    addr.is_ipv4()
+                        && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr)
+                })
+                .collect();
+            if !targets.is_empty() {
+                peers.insert(
+                    EndpointId::from_bytes(&seed.contact.endpoint_key)?,
+                    targets.into(),
+                );
+            }
+        }
+        if !peers.is_empty() {
+            ensure!(
+                self.endpoint.set_initial_ipv4_source(source, peers),
+                "directory source already set"
+            );
+        }
+        Ok(())
+    }
+
     pub fn service_concurrency(&self) -> Option<Arc<ServiceConcurrencyV1>> {
         self.service_concurrency.clone()
     }
@@ -3394,6 +3432,81 @@ mod tests {
             assert_final_result(&result.unwrap_err(), reject);
             assert_eq!(ENDPOINT_LIMIT.get().unwrap().available_permits(), 4);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn paired_initial_source_is_live_and_scoped_to_pinned_peer_and_destination() -> Result<()>
+    {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::AtomicU32;
+
+        let _permit = SERIAL.acquire().await.unwrap();
+        let config = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+            .with_bind_address("0.0.0.0:0".parse()?)?;
+        let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
+        let source = Arc::new(AtomicU32::new(0));
+        let mut peers = std::collections::BTreeMap::new();
+        let mut probes = Vec::new();
+        // Observe only the QUIC Initial. Neither a dial nor an authorization
+        // can complete against a passive local UDP receiver.
+        // Windows accepts bind on an arbitrary 127/8 alias, but IP_PKTINFO
+        // source selection needs an address actually assigned to an adapter.
+        for index in 1..=4 {
+            let variable = match index {
+                1 => "ASAS_TEST_WIRED_V4",
+                2 => "ASAS_TEST_HOTSPOT_V4",
+                _ => "",
+            };
+            let local: Ipv4Addr = match std::env::var(variable) {
+                Ok(v) => v.parse()?,
+                Err(_) => Ipv4Addr::LOCALHOST,
+            };
+            let receiver = tokio::net::UdpSocket::bind((local, 0)).await?;
+            let address = receiver.local_addr()?;
+            let id = iroh::SecretKey::from_bytes(&[index; 32]).public();
+            if index != 3 {
+                let mut target = address;
+                if index == 4 {
+                    target.set_port(1);
+                }
+                peers.insert(id, Arc::from([target]));
+            }
+            probes.push((
+                index,
+                receiver,
+                IrohAddressV1 {
+                    endpoint_key: *id.as_bytes(),
+                    direct: vec![address],
+                    relays: vec![],
+                },
+            ));
+        }
+        assert!(owner
+            .endpoint
+            .set_initial_ipv4_source(source.clone(), peers));
+        let check = owner.with_operation(control(), move |scope| {
+            Box::pin(async move {
+                for (index, receiver, peer) in probes {
+                    let IpAddr::V4(local) = receiver.local_addr()?.ip() else { unreachable!() };
+                    // A non-local hint would prevent a valid send if either
+                    // the endpoint or the exact destination check were dropped.
+                    let ip = if index <= 2 { local } else { Ipv4Addr::new(192, 0, 2, 1) };
+                    source.store(ip.into(), Ordering::Release);
+                    let mut buf = [0; 2048];
+                    tokio::select! {
+                        _ = scope.connect(&peer) => anyhow::bail!("unexpected dial completion"),
+                        result = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf)) => {
+                            let (_, from) = result.with_context(|| format!("initial probe {index}"))??;
+                            assert_eq!(from.ip(), IpAddr::V4(local), "probe {index}");
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }).await;
+        owner.close().await?;
+        check
     }
 
     #[tokio::test]

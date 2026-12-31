@@ -276,6 +276,8 @@ fn eligible_return_hint(
 
 #[cfg(feature = "iroh-transport")]
 struct PairedOwner {
+    #[cfg(windows)]
+    source: std::sync::Arc<std::sync::atomic::AtomicU32>,
     primary: std::sync::Arc<dyn super::carrier::NativeDatagramIo>,
     mapping: super::stun::Mapping,
     updates: Option<tokio::sync::mpsc::Receiver<PairedUpdate>>,
@@ -322,14 +324,25 @@ impl NativeObjectLink {
         socket: std::net::UdpSocket,
         handle: super::stun::Mapping,
     ) -> Result<()> {
+        #[cfg(windows)]
+        let std::net::IpAddr::V4(local) = socket.local_addr()?.ip() else {
+            anyhow::bail!("expected a paired IPv4 socket");
+        };
         let primary = self.endpoint.attach_paired_ipv4(socket, handle.clone())?;
         self.paired_owner = Some(Box::new(PairedOwner {
+            #[cfg(windows)]
+            source: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(local.into())),
             primary,
             mapping: handle,
             updates: None,
         }));
         self.paired_ipv4 = true;
         Ok(())
+    }
+
+    #[cfg(all(windows, feature = "iroh-transport"))]
+    pub(crate) fn paired_source(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        self.paired_owner.as_ref().map(|owner| owner.source.clone())
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -386,6 +399,10 @@ impl NativeObjectLink {
                 .replace_paired_ipv4(&owner.primary, socket, &owner.mapping)
                 .map_err(io::Error::other)?;
             *ready = new_ready;
+            #[cfg(windows)]
+            owner
+                .source
+                .store(ip.into(), std::sync::atomic::Ordering::Release);
             Ok(addr)
         })();
         let _ = ack.send(result);

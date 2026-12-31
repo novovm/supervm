@@ -955,6 +955,11 @@ impl NativeMailboxListenerV7 {
             .as_mut()
             .map(NativeApplicationDispatcherV1::share_route)
     }
+    #[cfg(windows)]
+    pub(super) fn paired_source(&self) -> Option<Arc<std::sync::atomic::AtomicU32>> {
+        self.link.paired_source()
+    }
+
     pub(super) fn discovery(
         &self,
     ) -> Option<(

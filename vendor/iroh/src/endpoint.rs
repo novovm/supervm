@@ -1682,6 +1682,22 @@ impl Endpoint {
 
     // # Methods to update internal state.
 
+    /// Select a local IPv4 source for QUIC Initial packets to explicitly
+    /// configured peer/address pairs only. The owner updates the source
+    /// (network octets interpreted as a big-endian u32) after a successful
+    /// local rebind. Does not add destinations or change established paths.
+    #[cfg(windows)]
+    pub fn set_initial_ipv4_source(
+        &self,
+        source: Arc<std::sync::atomic::AtomicU32>,
+        peers: std::collections::BTreeMap<EndpointId, Arc<[SocketAddr]>>,
+    ) -> bool {
+        self.inner
+            .initial_v4
+            .set(crate::socket::InitialV4 { source, peers })
+            .is_ok()
+    }
+
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.
     ///
     /// If the user-defined data passed to this function is different to the previous one,

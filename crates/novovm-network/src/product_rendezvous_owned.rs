@@ -610,6 +610,17 @@ impl Node {
             .native
             .as_ref()
             .and_then(NativeMailboxListenerV7::discovery);
+        // Only the original, successfully bound paired listener can supply
+        // a local source. Keep the relay and all other destinations unchanged.
+        #[cfg(windows)]
+        if let (Some((approved, _)), Some(source)) = (
+            discovery.as_ref(),
+            self.native
+                .as_ref()
+                .and_then(NativeMailboxListenerV7::paired_source),
+        ) {
+            endpoint.follow_directory_source(source, approved)?;
+        }
         let observers = self
             .native
             .as_ref()
