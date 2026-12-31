@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 08:28 UTC · 四席原认证通道实时复核
+
+C 原受限读者 UCA-status-20261231082757 四份 status 原件均退出 0，A/B/C/D 分别 330/916/1650/76 ms，五项父状态同 H27，索引 27、H28 R0、pending 0、未恢复中。D 的 status 文件 SHA256 48ACF149C524718D0E4BF7CB05CE89149E05F6D454BC2D9F18FA09C3AF8CEEC8，仅证明节点应答。B 组装区只见 A 和 C 原签名，11 件脱离副本仍与原库一致。D/To-C 尚无第三票，未触发任何新任务。
+
 ### 2026-12-31 08:22 UTC · D 既有受信入口对账，原单不变
 
 C 复核 D 的 From-C/V17-a08e5899/deployment-4464b7d8，四原件和导入脚本与 1824bb5b 全摘要一致。安装器使用本机 Schedule.Service.Connect()，Watch-NovovmRelease.ps1 只监听受保护站点下 receipts，Import-NovovmReceipts.py 只在原机通过发行、配置、父头及四份实物检查后才写入。交换目录未直接连到 D 任务。C 未找到已配置的 D 部署管理会话，不能把文件送达视为已触发。
