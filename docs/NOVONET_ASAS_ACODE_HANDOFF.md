@@ -1,4 +1,31 @@
 # NOVONET 双端寻址和中继共享交接
+## 2026-12-31 UTC · C 更新及 3011000 → 3012400 同窗证据，待 A R34 回执
+
+C 仅更新 ASAS 服务至 22c0f206，原监督进程拉起服务，保留原监听、授权和身份。
+未切网、强制选路、操作客户机或重放任务。服务 SHA-256
+c89f2217944afc51d2becf759ee90309dbb9dbc16057565fa1a751137ae422b1。
+12:40:46.635 开始切换，9050 ms 是维护就绪时间，不是 A 的重连耗时。
+
+- C 在 12:41:03.825 记录目标 udp4，12:41:11.375 记录目标 relay443，
+  均为 authenticated capabilities ready，匹配已验授权。启动文件的
+  carrierFallbackReady=false 是绑定时的静态值。两次就绪也可能是主路及备路，
+  未证明主动接管、自动回切、无人操作或 A 的版本。该窗未见 login_resume。
+- 旧服务两目录完整 put_ack 的间隔曾达 52.446 s（12:24:22.720 至 12:25:15.166）。
+  该间隔超过 30 s 租约，不代表部分发布均失败或 A 断线。22c0f206 仅在 UCA
+  发布未确认且传输中断时，将当轮已耗时间计入重试等待。原租约、认证和超时不变。
+- 从切换开始至 12:45:45.424，seed1/2 完整确认 26/7 次，最长间隔 15.058 s。
+  独立地址见证另有 14 次确认、4 次握手超时。两个观察窗长短不同，未证明长期稳定。
+  C 本地 diagnostics/renewal-22c0f206/observation.json SHA-256
+  b082d3c516ba09d951d82fd7b1eda0018866b8efdac26de3036ad951ae09e96f。
+- 同进程端点测试曾争用许可，仅测试复用 SERVICE_TEST_SERIAL，不改产品上限。
+  novovm-network 开启 virtual-nic,tls-transport 的目录、应用和共享监听定向回归，
+  默认并行连续两次各 62 通过。Wintun 内核和双网卡重绑 2 项维持忽略。
+
+A 端按下节原 R34 交接在 Git 回报实际版本和原进程时间窗。如果已有记录，优先
+关联 12:40:46 UTC 前后同一进程的 asas-connected / asas-exit、asas-resumed、
+asas-carrier-path、asas-promoted 与实际可读响应，给出会话连续性与存档差异计数。
+若未覆盖此窗或运行的是其他版本，按事实区分，不为补证强制切换或重放。
+
 ## 2026-12-31 UTC · A/C 改用 R34 常规网络验收，待 A 实跑回执
 
 本条取代下节 R33 取件说明。AOEM-CODE main 644dee7c 的
@@ -9,7 +36,7 @@ docs/asas/ACODE-DESKTOP-HANDOFF.md 已记录 R34 取件、校验及原网络只�
 
 - NOV-Exchange-A / From-C/Acode-R34-internal-6ee2a160，内部 Windows x64 0.6.223 R34。
   AOEM-CODE 6ee2a160 包含 1680c477，修正 UDP 路径及备用失效记录。
-  原生 SUPERVM 2fcc8181 含 16376bc8，C 保持 0efd39c7。R33、R34 原生摘要相同，
+  原生 SUPERVM 2fcc8181 含 16376bc8，C 已更新至 22c0f206。R33、R34 原生摘要相同，
   须查实际进程安装目录、acodeBuild 和工作台。C 核过 1053 件、旧版 UCA 文件及 99 项定向测试。
 - Acode-Portable.zip 079eabae2b487f439ba64ea0d2022350df29874e9d2b585a92427884c9a607ba
 - Acode-Setup.exe f96a87d29c1c1731c9f02b51fa3cc9b204bc373db84092f5a0c88a870e96ba75（仅 C 留存）

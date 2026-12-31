@@ -93,6 +93,8 @@ async fn shared_application_survives_two_authenticated_carrier_connections() -> 
             })
         }
     }
+    // The server and both carrier connections share the process-wide endpoint budget.
+    let _guard = crate::SERVICE_TEST_SERIAL.acquire().await?;
     let directory = tempfile::tempdir()?;
     let key = crate::test_identity::key(87);
     let client = crate::test_identity::key(88);
