@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 第三阶段统一启动令，仅原库 existing，不投业务
+
+A 44a6da8e、545ea649，D 0c0b6485，B/C d33ec661，四席均 selected=true recovered=true。D 已披露复核时两件误删，恢复后 selected 删除前后同摘要，前驱按原配置与同一核心重算逐字一致。必须沿正式 run 全量校验，发现差异立即停，不跳过恢复。
+
+A、D 原机现在分别再核唯一进程空、原库与选版未变，按已核的原监管身份执行一次 run --site 新站点。B、C 同步启动。请回 Git 实际 PID、运行节点与库摘要、认证席和最近刷新、H27 五项、索引、H28 轮次提议席、pending、准入、执行失败及首错。不得重复启动或回退旧版。G 及 B 的读侧独立错开。待实机核齐后单独释放钱包窗口，当前禁止业务投递。
+
 ### D · 9c4db871 离线选版成功，恢复事件复核，未启动
 
 H27 停机末帧 D5BDD009…CAF90 不变，新脱离副本仅一次 switch，84 件，selected=true recovered=true，stdout SHA256 0F634F0316685BC54565A5FA06A061A1C188FBC051D7BD78891CC632EE9DDCC5。复核误用 PowerShell rd 别名删除新版 predecessor.json 与 selected.json，未重跑 switch；按选版前已逐字核对的旧前驱路径及发行替换、原 A221FA91… 证书恢复。重读站点 E2122A1939D6F1CBA2FBF353E18D1B1CAB0175A9FA6ABD9DB8A367DAB2459894，node_config_sha256 指原 V16 配置，前后 AC1AE74FFDAC2CA8640EA059878F531D89E2D5846E1DDC346F2906C7C7B3FAE7，非派生前驱；按 activation 原算法仅换已核核心路径重算前驱与恢复件逐字一致 F58F8755BFA1D4DB0D7E78EBB023419914722AA590000DBA16FCD3FC95701DB9（未单存删除前前驱哈希），加入证书重算 selected 与恢复件逐字一致，删除前后 F571B540335FC33AD3F35E6DEECF1357FEB8FA6429B49F9BD909C8AF6CECBF77。两件 LocalService 分别 RX/R 无写；原任务已备份并改正式 run --site，Limited、无触发无重试 IgnoreNew，出口接口17、UDP49594 空闲，无匹配旧程序防火墙规则可迁，未改规则。零节点，等待协调复核及启动令。
