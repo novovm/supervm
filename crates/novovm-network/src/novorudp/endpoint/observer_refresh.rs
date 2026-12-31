@@ -463,10 +463,13 @@ impl Refresh {
         &mut self,
         endpoint: &NativeEndpoint,
         now: Instant,
-        peers: [NativePeer; 2],
+        mut peers: [NativePeer; 2],
         index: usize,
     ) {
         if !self.is_configured() {
+            // Remember the failed identity and address, not its rank in the
+            // directory. Never save a partial observation between rounds.
+            peers.swap(0, index);
             if let Some(open) = &endpoint.open {
                 let cadence = open.budget.retry.min(INTERVAL);
                 let delay = self
@@ -539,7 +542,8 @@ impl Refresh {
                 return;
             }
             self.next = now + INTERVAL;
-            let Some((peers, leases)) = eligible_sources(&self.source, self.local, wall_ms) else {
+            let Some((mut peers, leases)) = eligible_sources(&self.source, self.local, wall_ms)
+            else {
                 // Nothing was sent. Recheck the in-memory listener pool on the
                 // existing handshake cadence instead of waiting a full renewal.
                 if !self.is_configured() {
@@ -558,6 +562,10 @@ impl Refresh {
                         self.next = last.due.min(now + open.budget.retry);
                     }
                     return;
+                } else if peers[0].key != last.peers[0].key {
+                    // Both key/address pairs were just revalidated. Probe the
+                    // last failure first so an outage costs only one flight.
+                    peers.swap(0, 1);
                 }
             }
             let Ok(attempt) = endpoint.start_observation_peer(&peers[0], wall_ms, now) else {
@@ -568,20 +576,22 @@ impl Refresh {
             // Overlap the two independent handshakes on this listener's
             // original socket and wire budget. Keep one round and challenge
             // the second peer only after rechecking both approved sources.
-            let partner =
-                if !self.is_configured() && endpoint.observation_peer == Some(attempt.peer) {
-                    match endpoint.start_witness(&peers[1], wall_ms, now, Some(attempt.peer)) {
-                        Ok(other) => Some(other),
-                        Err(_) => {
-                            endpoint.end_observation_peer(attempt.peer);
-                            self.trace_listener(1, "start_failed");
-                            self.failed(endpoint, now, peers, 1);
-                            return;
-                        }
+            let partner = if self.retry.is_none()
+                && !self.is_configured()
+                && endpoint.observation_peer == Some(attempt.peer)
+            {
+                match endpoint.start_witness(&peers[1], wall_ms, now, Some(attempt.peer)) {
+                    Ok(other) => Some(other),
+                    Err(_) => {
+                        endpoint.end_observation_peer(attempt.peer);
+                        self.trace_listener(1, "start_failed");
+                        self.failed(endpoint, now, peers, 1);
+                        return;
                     }
-                } else {
-                    None
-                };
+                }
+            } else {
+                None
+            };
             self.round = Some(Round {
                 leases,
                 peers,
@@ -812,6 +822,62 @@ mod tests {
         other[0].key = pair[0].key.clone();
         other[1].key = pair[1].key.clone();
         assert!(!same_witness_pair(&pair, &other));
+    }
+
+    #[test]
+    fn listener_retry_targets_last_failure_before_spending_another_flight() -> Result<()> {
+        let x = UdpSocket::bind("127.0.0.2:0")?;
+        let y = UdpSocket::bind("127.0.0.3:0")?;
+        let peers = [
+            NativePeer {
+                key: key(102).public_key().to_vec(),
+                address: x.local_addr()?,
+            },
+            NativePeer {
+                key: key(103).public_key().to_vec(),
+                address: y.local_addr()?,
+            },
+        ];
+        let fresh = peers.clone();
+        let tick = Duration::from_millis(50);
+        let mut listener = NativeEndpoint::listen_clients(
+            UdpSocket::bind("127.0.0.1:0")?,
+            key(101),
+            1,
+            vec![7],
+            NativeHandshakeBudget {
+                lifetime: ATTEMPT,
+                retry: tick,
+            },
+        )?;
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        listener.observe_listener_mapping(Arc::new(move || fresh.to_vec()), start)?;
+        let mut refresh = listener.observer_refresh.take().unwrap();
+        refresh.failed(&listener, start, peers, 1);
+        listener.observer_refresh = Some(refresh);
+        listener.poll(wall, start, 16)?;
+        assert!(listener.observation_peer.is_none());
+        listener.poll(wall + 50, start + tick, 16)?;
+        assert!(listener.observation_partner.is_none());
+        assert_eq!(listener.peers.len(), 1);
+        assert_eq!(
+            listener
+                .sources
+                .get(&NativeRoute::Udp(y.local_addr()?))
+                .copied(),
+            listener.observation_peer
+        );
+        let round = listener
+            .observer_refresh
+            .as_ref()
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap();
+        assert!(round.first.is_none());
+        assert_eq!(round.peers[1].address, x.local_addr()?);
+        Ok(())
     }
 
     #[test]
