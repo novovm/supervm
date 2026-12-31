@@ -1,5 +1,9 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:09 UTC · C 已自动确认，B 预约保留，等待 A、D 原件
+
+接 1824bb5b。两机导入均 verified 4、delivered 2、missing 0。C 原 LocalService 任务 exit 0，公开确认 11928 B，SHA256 B220B66B309E6A33CDF014413A9D0CD939E179A1422949DD82974AFEE1E204D1，已按原字节送 B 组装目录。B 的 root 监听以 0077 创建确认事件，首读 EACCES，确认无预约后只给该事件原组读取。原任务再进入 approve-private-payment 报 EROFS，留下 .reserved，无 .signing、无公开原件。5971b7cc 的 linux_custody::read_existing_custody 会经 ServiceLeaseFileV1::open_existing 对已有锁及托管文件请求读写打开，原服务 ProtectSystem=strict 禁止。保持原保护，不删除预约、不再次触发 B。本案按原三席法定权重等待 A、C、D 独立原件，四端准备要求不变。A 和 D 沿 1824bb5b 原入口办理，不需要新的发行签署，不投业务。
+
 ### 2026-12-31 07:06 UTC · H27 四份准备通过，开始原机自动确认，不切换
 
 179e69b5、124467f1 原件已核。C Windows 与 B Linux 使用 804103ed 分别 verified=4、delivered=0，subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。A、D 各自 From-C/V17-a08e5899/deployment-4464b7d8 已放齐四原件与 Import-NovovmReceipts.py（SHA256 8A413D6F4FA1634EFD25E29D7F0A0FED440CB5A96D45DE36A10B21C270ABB92B）。由原机部署管理器比对 Git 原始脚本，将该脚本无覆盖放在受保护 watcher 同目录。以下 $dir 为该本机保护目录，$feed 为上述 From-C 目录，$seat 取本席，$python 为原 PSF 绝对路径，$siteHash 取 f2284ffc 或 767ca8e5 本席批准全摘要。确认原进程及 watcher 在线、父头未变、原始任务未运行且无预约后执行一次，只有原监听自动触发，禁止手动启动任务。
