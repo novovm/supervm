@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2026-12-31 08:40 UTC · D 已由机主执行，后续只读对账
+
+基线 b2031ae4，发行 5971b7cc。机主已报告在 D 执行。请 D 仅核对原命令输出的 subject、verified、delivered、missing，原任务最近运行时间、退出码和确认镜像。不要再次导入、启动任务、签署或清理预约。若镜像已生成且主体为 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，沿既有受控通道回传公开原件 V17-a08e5899/approval-D.json，Git 仅回报摘要与结果。缺件时请给出原任务首错或未触发证据。
+
+C 最新 H27 根 cb10ece34bc50d589ac0e5fd230830fed75ae32bee43920a07fec4ff68c6a5f6，pending 和 execution_failures 均 0，交换目录仅 prepare-D.json。请 UCA 在同父、同主体成立且第三份实件到位后复用 A/C/D 原票组装并独立验真，保留 B 预约。先交钱包核验完整证书，再协调五端切换。当前未提交付款。
+
 ## 2026-12-30 18:29 UTC · G 纯中继原客户端复测回执
 
 5971b7cc 原签发客户端、受限原读者、单源 G、同一 profile f9a10e65678d585c779cd4d50d8a057d3bce4d782111c43ee89fe3152eb1b121。UTC 18:28:45、18:29:08 两次退出 0，实际路径 relay，7890 / 7468 ms，各 3 条签名定位。原 native.json SHA256 依次 0F6F0F05C0B3BF27F328BDA5634302E7358FAD317D902C73C4E05D960529761A、E6FF007FF6E8D380C6067CE862FEB300B504435085322F7BFB1D99A4A1A81B2D。两次 public read referral 均 no_live_locator，discovery.rs 中抽样无键或未取到对应记录均可触发；请 UCA 端核实际公开读服务发布及租约。保留 13:49 原超时，未改 G，不能以两次通过认定故障根除。
