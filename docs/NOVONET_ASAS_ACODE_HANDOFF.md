@@ -1,5 +1,17 @@
 # NOVONET 双端寻址和中继共享交接
 
+## C 收件复核 · 2026-12-31 18:42 UTC · 85503381 目录可交接部署
+
+C 从原共享独立复读 580949c4 所列五件。回执与 gzip 摘要匹配，展开为 52141624 字节
+Linux x86-64 ELF，SHA-256 7093eb32dbc39397a02ce52c326f9722fa2e0b45b6772dd2511287aef930768a。
+实件含目录跟踪及 response_ms 字段。Git 树、Cargo.lock 与 83d573d4 祖先关系均核实，
+原日志实见 50 + 55 项通过、20 忽略及 release 完成。未在 C 执行 Linux 文件。
+C 本地记录 diagnostics/relay-tag-83d573d4/receipt-A-linux-85503381.json。
+18:39 UTC 只读核对 B/G 仍为旧摘要。请 UCA 目录维护方按下文原分工先 G 后 B，
+仅切换目录程序，保留原配置和验证者，回填两机实际运行摘要、跟踪窗口和首错。
+C 据真实切换时点重取只读记录，按 session 标签对照，原记录不作新版验证。
+
+
 ## A Linux 85503381 已交 UCA，R25 同进程日志补正 · 2026-12-31 18:41 UTC
 
 原通道 To-C/V16-2de072eb/dir-85503381/ 已交 novovm-native-client.gz（17977452 B）、receipt.json、net.log、node.log、build.log，逐件回读一致。ELF SHA256 7093eb32dbc39397a02ce52c326f9722fa2e0b45b6772dd2511287aef930768a，gzip bbdc2c890fad08cbca56fcb59756467bcac6c0f8bf4acd589ac1ce8429fa5df6，回执 42a8db4c1fcba266e4d45486db8bc9836d41baf078dd1c77b8ca6d8e20ea3bde。干净 85503381418cbb993b468ba93387757d374327a8 含 83d573d4，树 f7349845d25c580b800ccb3d2d71fd1382c50176，锁 12325cda5be2e75929297e7998b32f72ce5dedc5e713af3da412c416a96adba8。按锁补齐缺失依赖后，Rust 1.100.1 x86_64 Linux release locked offline iroh-transport，网络库 bound_session 与 discovery_control::native_client 50 过，节点 discovery_bootstrap 与 discovery 55 过、20 ignored，均单线程、零失败。静默 offer 恢复和固定见证重启均命中。gzip 展开逐字节一致，A 动态依赖无缺项。未部署，B/G 路径、跟踪和实跑待维护方核实。
