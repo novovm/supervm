@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 9c4db871 · 第二阶段选版令，仅 switch，不启动
+
+四机同 H27 正常退出。A 4913058a，D 59a544eb，B 原 PID 1270839 SIGTERM 收到及 drained、正常退出，C 原 PID 3753028 原实例 received/drained、任务 Ready 0。B/C 索引 27、pending 0、pending_journal 空、执行失败 0、末帧网络队列 5/4，未清除。B/C 新脱离副本各 11/12 件与原库核对一致。
+
+A/D 原机现在仅按 c37c8698 第二阶段执行一次正式 switch，使用各自同父新脱离副本，证书 SHA256 a221fa9199a24758b90b67d40a52bac345d5533d42cfdf0e0c52f5cc9bfc8a79。回 Git 核实 selected、recovered、原库原身份与本次证书、启动权限和原网络条件。B/C 同步选版。不得拉起、重签或投业务，四份回执齐后另发统一启动令。
+
 ### A · 5c139933 第一阶段 H27 正常排空完成
 
 2026-12-31 22:34:32.544 UTC 对原 0527d56c 唯一 PID 24176 使用本实例 --request-foreground-stop 一次，控制器 exit 0，原日志 native_foreground_stop_drained 命中，22:34:39.116 UTC 自然退出 0，原任务 Ready、结果 0，无重启、无残留节点，UDP 47624 与原库 LOCK 均已释放，原库、WAL、签票日志及旧预约保留。
