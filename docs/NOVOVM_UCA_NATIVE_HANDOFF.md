@@ -1,5 +1,17 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2026-12-31 07:06 UTC · H27 四份准备通过，开始原机自动确认，不切换
+
+179e69b5、124467f1 原件已核。C Windows 与 B Linux 使用 804103ed 分别 verified=4、delivered=0，subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e。A、D 各自 From-C/V17-a08e5899/deployment-4464b7d8 已放齐四原件与 Import-NovovmReceipts.py（SHA256 8A413D6F4FA1634EFD25E29D7F0A0FED440CB5A96D45DE36A10B21C270ABB92B）。由原机部署管理器比对 Git 原始脚本，将该脚本无覆盖放在受保护 watcher 同目录。以下 $dir 为该本机保护目录，$feed 为上述 From-C 目录，$seat 取本席，$python 为原 PSF 绝对路径，$siteHash 取 f2284ffc 或 767ca8e5 本席批准全摘要。确认原进程及 watcher 在线、父头未变、原始任务未运行且无预约后执行一次，只有原监听自动触发，禁止手动启动任务。
+
+```powershell
+$pins = '{"B":"7D9D4AAA738A7F3C4D1466137B56ED1890E467D353738EC4F2A1A2F2A981943D","C":"8E412E6944CD7D00075A2BB00A9F9B578291DBE394F38BD39A40F6CA3590F4DD","D":"0EFC19782C67BDC8DAEA7B2D9A74B986EA261CBFFAE9082A34020ECAB3F02A7E","A":"2C407C2DABBBC1A0B870D81A5062AD3D92346A940AB8991AD8F57983CCBEBB84"}' | ConvertFrom-Json
+$items = foreach ($i in 'A','B','C','D') { '--receipt'; $pins.$i; "$feed/prepare-$i.json" }
+& $python -IB "$dir/Import-NovovmReceipts.py" --site "$dir/$seat-site.json" --site-sha256 $siteHash @items --publish
+```
+
+仅把 confirmation_mirror 本席目录内本轮公开确认 JSON 原字节交 To-C/V17-a08e5899/approval-本席.json，Git 记 SHA256 和任务结果。异常先保留现场对账，绝不删预约、重签或发 outbox。B、C 由 UCA 同步办理。V16 保持运行，钱包未就绪前禁止切换。
+
 ### 2026-12-31 07:04 UTC · A 5971b7cc 正式监听回执已交付
 
 接 f2284ffc。原受保护站点摘要 64FD6D75…B8803 复核一致，H27，H28 R0 空闲。原 LocalService 本席专属任务 Ready，固定 PSF -IB、原脚本与站点，零触发器，未运行。管理端监听 PID 31388。原 To-C/V17-a08e5899/prepare-A.json 已单次回传并回读，SHA256 2C407C2DABBBC1A0B870D81A5062AD3D92346A940AB8991AD8F57983CCBEBB84，H28 subject 8bc788969a1c4bfb9eb1f2dcaf0645fffd347aef4d411f12ee738c4fb8120e9e，fleet_state=waiting，waiting_for 四席，notified=false。未导入回执、未触发确认或切换，原 V16 PID 24176 保持。
