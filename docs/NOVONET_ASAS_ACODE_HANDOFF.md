@@ -1,5 +1,9 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 07:51 UTC · A R35 原授权手动恢复成功，随后同进程切 UDP
+
+接 9ea323ef，保留原断流接管失败结论。07:51:17.562 仍显示断开，无原生客户端、在途任务或自动重试。07:51:22.733 原桌面 26636 在 3011000 → Y 301200 原测试会话仅手动点击一次状态连接入口，未新增授权。新原生 PID 23704 于 22.998 开始发现，28.144–36.315 carrier login_begin 8.171 s，36.316–37.341 login_complete。37.353 path=relay，37.354 authenticated + ready，原生 14.356 s、点击至就绪 14.621 s。39.021–39.467 UDP login_resume，39.938 同 PID authenticated native-udp promoted，中继就绪至提升 2.584 s。该进程 TCP 443 Established。原会话 Remote connected、1081 仍可读，六份存档 SHA256 与原测试前一致。未发问、未重放、未再次阻断。此次是手动恢复后自动转 UDP，不能计为断流时自动接管。
+
 ## 2027-01-01 07:47 UTC · A R35 → Y 单流验收未通过，已清理，未重试
 
 接 74bc3b8b。本轮仅 A 测试 UDP 一条应用层五元组。原桌面 26636、原生 31852，Y 会话空闲，native-udp authenticated ready，07:31:05.709 已认证备用且测试前 TCP 443 Established。核独占套接字、唯一匹配的已认证记录和系统实际选路。WFP 动态 DATAGRAM_DATA_V4 单条，15 s 上限，目标 PID 退出提前解除，未干扰下层接口或 TCP。
