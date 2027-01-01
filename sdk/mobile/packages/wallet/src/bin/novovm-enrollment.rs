@@ -26,6 +26,7 @@ fn main() {
             for cause in error.chain() {
                 let detail = cause.to_string().to_ascii_lowercase();
                 let class = [
+                    "recovered nov note already spent",
                     "timeout",
                     "timed out",
                     "unavailable",
