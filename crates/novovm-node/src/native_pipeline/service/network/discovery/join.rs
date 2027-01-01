@@ -79,6 +79,10 @@ struct Profile {
     relays: Vec<String>,
     /// Independently operated entry points for the original signed locator service.
     seeds: [SeedPin; 2],
+    // Additional independently operated peers may introduce signed records.
+    // They cannot add validator pins or turn a public reader into a submitter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discovery_peers: Vec<PeerContact>,
     /// Release-pinned read services. Their signatures authenticate coordinates,
     /// while the validator set certifies the blocks supplied by those services.
     lookup_transport_keys: Vec<Vec<u8>>,
@@ -137,6 +141,13 @@ impl MinimumFinalizedCheckpoint {
         );
         Ok(())
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PeerContact {
+    transport_key: Vec<u8>,
+    contact: IrohAddressV1,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,6 +214,29 @@ impl Profile {
             }
         }
         let mut endpoint_keys = BTreeSet::new();
+        let mut keys = self
+            .seeds
+            .iter()
+            .map(|s| &s.transport_key)
+            .collect::<BTreeSet<_>>();
+        for peer in &self.discovery_peers {
+            IrohServiceEndpointV1::validate_address(&peer.contact)?;
+            ensure!(
+                is_transport_key(&peer.transport_key)
+                    && keys.insert(&peer.transport_key)
+                    && self.verification.as_ref().is_none_or(|v| v
+                        .validators
+                        .iter()
+                        .all(|member| member.public_key != peer.transport_key))
+                    && endpoint_keys.insert(peer.contact.endpoint_key)
+                    && peer
+                        .contact
+                        .relays
+                        .iter()
+                        .all(|relay| self.relays.contains(relay)),
+                "invalid or duplicate discovery peer"
+            );
+        }
         for seed in &self.seeds {
             ensure!(
                 seed.locator
@@ -579,7 +613,9 @@ fn validate_release_bootstraps_with(
                 "future installed bootstrap locator"
             );
             let route = IrohServiceEndpointV1::from_record(&record)?.address;
-            if record.expires_at_ms > now {
+            // An authenticated historical address can only start a new handshake.
+            // If an endpoint rotated, do not resurrect it over the installed contact.
+            if record.expires_at_ms > now || seed.contact.is_none() {
                 ensure!(
                     route
                         .relays
@@ -588,11 +624,6 @@ fn validate_release_bootstraps_with(
                     "installed bootstrap locator uses an unapproved relay"
                 );
                 keys.insert(route.endpoint_key);
-            } else {
-                ensure!(
-                    seed.contact.is_some(),
-                    "expired installed bootstrap locator without fixed contact"
-                );
             }
         }
     }
@@ -918,6 +949,27 @@ pub async fn discover_uca_command_routes(
         profile_sha256,
         owner,
         identity,
+        None,
+        &mut DiscoveryReport::default(),
+    )
+    .await
+}
+
+/// A device can rediscover validators through previously authenticated peers.
+/// The state directory belongs to this installed application, not a node database.
+pub async fn discover_uca_command_routes_in(
+    profile_path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<Vec<crate::native_pipeline::service::client::operator::ClientConfig>> {
+    discover_command_routes(
+        profile_path,
+        profile_sha256,
+        owner,
+        identity,
+        Some(state_dir),
         &mut DiscoveryReport::default(),
     )
     .await
@@ -930,6 +982,7 @@ async fn discover_command_routes(
     profile_sha256: &str,
     owner: &IrohEndpointOwnerV1,
     identity: TransportIdentity,
+    state_dir: Option<&Path>,
     report: &mut DiscoveryReport,
 ) -> Result<Vec<crate::native_pipeline::service::client::operator::ClientConfig>> {
     use crate::native_pipeline::service::{client::operator::ClientConfig, NativePeerConfig};
@@ -968,11 +1021,10 @@ async fn discover_command_routes(
         ensure!(
             record.record_id == native_locator_id_v1(profile.pins())
                 && record.issued_at_ms <= now
-                && now < record.expires_at_ms
                 && profile
                     .lookup_transport_keys
                     .contains(&record.relay_public_key),
-            "invalid or expired signed validator locator"
+            "invalid signed validator locator"
         );
         verify_relay_record_authenticity_v1(&record, &identity)?;
         let address =
@@ -986,14 +1038,17 @@ async fn discover_command_routes(
                 ),
             "validator locator differs from pinned query peer"
         );
-        Some(record)
+        (now < record.expires_at_ms).then_some(record)
     } else {
         None
     };
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(base, &profile);
-    *report = match collect_routes(owner, identity, &profile, seeds, true).await {
+    let peers = state_dir
+        .map(|data| chain_sync::application_peers(data, &mut profile, &identity))
+        .transpose()?;
+    *report = match collect_routes(owner, identity.clone(), &profile, seeds, true).await {
         Ok(report) => report,
         Err(_) if local.is_some() => DiscoveryReport::default(),
         Err(error) => return Err(error),
@@ -1002,6 +1057,9 @@ async fn discover_command_routes(
         let public_id =
             novovm_network::discovery_control::public_read_locator_id_v1(profile.pins());
         report.record_locator("signed validator locator", record, &public_id);
+    }
+    if let Some(peers) = peers {
+        peers.refresh(&profile, identity.public_key(), report)?;
     }
     let now = wall_ms()?;
     let mut routes = Vec::new();
@@ -1101,6 +1159,7 @@ fn run_installed_uca_command(
                 profile_sha256,
                 &owner,
                 identity.clone(),
+                None,
                 &mut command_report,
             )
             .await;
@@ -1473,11 +1532,30 @@ fn prepare_directory_sources(
                     record.relay_public_key == seed.transport_key,
                     "bootstrap locator signer differs from installed pin"
                 );
-                ensure!(
-                    seed.contact.is_none() || record.expires_at_ms > wall,
-                    "use the installed contact to renew an expired bootstrap locator"
-                );
+                let expired = record.expires_at_ms <= wall;
                 let mut preferred = seed_candidate(record, pins, identity, wall)?;
+                ensure!(
+                    preferred
+                        .route
+                        .relays
+                        .iter()
+                        .all(|r| profile.relays.contains(r)),
+                    "bootstrap locator uses an unapproved relay"
+                );
+                if expired {
+                    if let Some(contact) = &seed.contact {
+                        // Keep the installed endpoint and prefer its coordinates.
+                        // Never renew a service lease or dial a superseded endpoint key.
+                        let mut current = installed(contact);
+                        if let Some(merged) = merge_installed_contact(contact, &preferred.route) {
+                            current.route = merged;
+                        }
+                        return Ok(SeedCandidates {
+                            preferred: current,
+                            fallback: None,
+                        });
+                    }
+                }
                 let fallback = seed.contact.as_ref().and_then(|contact| {
                     if let Some(route) = merge_installed_contact(&preferred.route, contact) {
                         preferred.route = route;
@@ -1575,6 +1653,7 @@ struct InstalledLookups {
     fixed: Vec<Vec<u8>>,
     approved_relays: Vec<String>,
     voting_keys: BTreeSet<Vec<u8>>,
+    peers: Vec<DialCandidate>,
 }
 
 impl InstalledLookups {
@@ -1582,6 +1661,16 @@ impl InstalledLookups {
         Self {
             pins: profile.pins(),
             fixed: profile.lookup_transport_keys.clone(),
+            peers: profile
+                .discovery_peers
+                .iter()
+                .map(|p| DialCandidate {
+                    key: p.transport_key.clone(),
+                    route: p.contact.clone(),
+                    source: "installed_peer",
+                    sequence: 0,
+                })
+                .collect(),
             approved_relays: if profile.public_read_referrals() {
                 profile.relays.clone()
             } else {
@@ -1696,7 +1785,50 @@ async fn lookup_sources(
         chain_sync::recovery::mark(name);
         result
     };
-    let (primary, secondary) = tokio::join!(
+    // An independent peer can answer even when neither original source is
+    // reachable. Share the existing deadline, without multiplying timeouts.
+    let neighbors = async {
+        let deadline = Instant::now() + source_budget;
+        let mut replies = Vec::new();
+        for (index, peer) in plan.peers.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if peer.key == client_key {
+                continue;
+            }
+            let budget = remaining / (plan.peers.len() - index) as u32;
+            let attempt = lookup(
+                Ok(SeedCandidates {
+                    preferred: peer.clone(),
+                    fallback: None,
+                }),
+                identity.clone(),
+                plan.fixed.clone(),
+                failures.clone(),
+            );
+            if let Ok(result) = tokio::time::timeout(budget, attempt).await {
+                let complete = result.as_ref().is_ok_and(|(_, r)| {
+                    r.records.iter().any(|record| {
+                        record.record_id == native_locator_id_v1(pins)
+                            && plan.fixed.contains(&record.relay_public_key)
+                            && (sample
+                                || novovm_network::discovery_control::native_chain_query_address(
+                                    record,
+                                )
+                                .is_ok_and(|address| address.is_some()))
+                    })
+                });
+                replies.push(result);
+                if complete {
+                    break;
+                }
+            }
+        }
+        replies
+    };
+    let (primary, secondary, additional) = tokio::join!(
         observed(
             "primary_end",
             lookup(
@@ -1708,14 +1840,20 @@ async fn lookup_sources(
         ),
         observed(
             "secondary_end",
-            lookup(second, identity, plan.fixed.clone(), failures)
+            lookup(
+                second,
+                identity.clone(),
+                plan.fixed.clone(),
+                failures.clone()
+            )
         ),
+        neighbors,
     );
     let mut report = DiscoveryReport::default();
     let mut errors = Vec::new();
     let public_id = novovm_network::discovery_control::public_read_locator_id_v1(pins);
     let wall = wall_ms()?;
-    for result in [primary, secondary] {
+    for result in [primary, secondary].into_iter().chain(additional) {
         let (source, records) = match result {
             Ok(found) => found,
             Err(error) => {

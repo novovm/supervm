@@ -456,6 +456,7 @@ mod tests {
                             |scope| {
                                 Box::pin(async move {
                                     let plan = InstalledLookups {
+                                        peers: Vec::new(),
                                         pins,
                                         fixed: Vec::new(),
                                         approved_relays: vec![relay],

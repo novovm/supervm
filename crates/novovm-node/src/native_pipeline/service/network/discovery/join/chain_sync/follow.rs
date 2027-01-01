@@ -13,6 +13,7 @@ mod native_round;
 use execution::{BodySourceUnavailable, ExecutionFollower};
 #[cfg(test)]
 mod successor_tests;
+pub(in super::super) use locators::application_peers;
 #[cfg(test)]
 pub(in super::super) use locators::check_locator_role_transition;
 use locators::Locators;

@@ -82,6 +82,7 @@ fn run_first_contact(route: LocatorRoute) -> Result<()> {
                 transport_key: responsive.public_key().to_vec(),
             },
         ],
+        discovery_peers: Vec::new(),
         lookup_transport_keys: vec![responsive.public_key().to_vec()],
         native_query_peers: Vec::new(),
         verification: None,
@@ -417,6 +418,7 @@ fn release_preflight_verifies_signed_bootstrap_locators_offline() -> Result<()> 
                 transport_key: second.public_key().to_vec(),
             },
         ],
+        discovery_peers: Vec::new(),
         lookup_transport_keys: vec![first.public_key().to_vec()],
         native_query_peers: Vec::new(),
         verification: Some(VerificationPins {
@@ -534,7 +536,20 @@ fn release_preflight_verifies_signed_bootstrap_locators_offline() -> Result<()> 
 
     let expired = make_record(&first, pins, &secondary, now - 1)?;
     write_locator("primary.json", &expired)?;
-    assert!(check(&profile).unwrap_err().to_string().contains("expired"));
+    // Expiry does not excuse endpoint overlap. Distinct verified historical
+    // coordinates are valid only as inputs to a fresh handshake.
+    assert!(check(&profile)
+        .unwrap_err()
+        .to_string()
+        .contains("distinct"));
+    write_locator(
+        "primary.json",
+        &make_record(&first, pins, &primary, now - 1)?,
+    )?;
+    assert_eq!(check(&profile)?["trusted_height"], 0);
+    let [hint, _] = prepare_seed_candidates(&profile, &validator, read_seeds(&root, &profile))?;
+    assert_eq!(hint?.preferred.route, primary);
+    write_locator("primary.json", &expired)?;
     profile.seeds[0].contact = Some(primary.clone());
     assert_eq!(check(&profile)?["trusted_height"], 0);
 
@@ -571,6 +586,6 @@ fn release_preflight_verifies_signed_bootstrap_locators_offline() -> Result<()> 
         .unwrap_err()
         .to_string()
         .contains("distinct source"));
-    println!("approved AOEM verified current and historical locators, and rejected expiry without contact, bad signature, wrong signer/domain and overlapping endpoints");
+    println!("approved AOEM verified current and historical locators, and rejected bad signature, wrong signer/domain and overlapping endpoints");
     Ok(())
 }

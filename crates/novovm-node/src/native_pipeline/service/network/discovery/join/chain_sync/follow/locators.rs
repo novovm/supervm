@@ -24,7 +24,7 @@ fn keeps_public_floor(record: &PeerSignedRelayRecordV1, now: u64) -> bool {
 
 /// Retain independent signed sequence floors for each authorized purpose.
 /// Public floors become dialable only when returned by a current discovery round.
-pub(super) struct Locators {
+pub(in super::super::super) struct Locators {
     path: PathBuf,
     fixed: Records,
     public: Records,
@@ -280,5 +280,111 @@ impl Locators {
         }
         self.observations = observations;
         Ok(accepted)
+    }
+}
+
+// Use the same authenticated sequence floors as the continuous follower.
+// Old validator addresses may locate a directory, never authorize a command.
+pub(in super::super::super) fn application_peers(
+    data: &Path,
+    profile: &mut Profile,
+    identity: &TransportIdentity,
+) -> Result<Locators> {
+    let (_, anchor) = profile.verification_domain()?;
+    let root = checkpoint_root_in(data, profile, anchor)?;
+    fs::create_dir_all(&root)?;
+    let peers = Locators::open(root.join("peer-locators.json"), profile, identity)?;
+    for record in peers
+        .fixed
+        .values()
+        .filter(|r| profile.lookup_transport_keys.contains(&r.relay_public_key))
+    {
+        if profile
+            .seeds
+            .iter()
+            .any(|s| s.transport_key == record.relay_public_key)
+            || record.relay_public_key == identity.public_key()
+        {
+            continue;
+        }
+        let Ok(endpoint) = IrohServiceEndpointV1::from_record(record) else {
+            continue;
+        };
+        let contact = endpoint.address;
+        if !contact.relays.iter().all(|r| profile.relays.contains(r)) {
+            continue;
+        }
+        if profile.discovery_peers.iter().any(|p| {
+            p.transport_key != record.relay_public_key
+                && p.contact.endpoint_key == contact.endpoint_key
+        }) || profile
+            .seeds
+            .iter()
+            .filter_map(|s| s.contact.as_ref())
+            .any(|s| s.endpoint_key == contact.endpoint_key)
+        {
+            continue;
+        }
+        if let Some(peer) = profile
+            .discovery_peers
+            .iter_mut()
+            .find(|p| p.transport_key == record.relay_public_key)
+        {
+            // Prefer the latest signed NAT mapping. Never transfer old coordinates
+            // across different endpoint keys.
+            peer.contact = merge_installed_contact(&contact, &peer.contact).unwrap_or(contact);
+            continue;
+        }
+        profile.discovery_peers.push(PeerContact {
+            transport_key: record.relay_public_key.clone(),
+            contact,
+        });
+    }
+    Ok(peers)
+}
+
+impl Locators {
+    pub(in super::super::super) fn refresh(
+        mut self,
+        profile: &Profile,
+        local_key: &[u8],
+        report: &mut DiscoveryReport,
+    ) -> Result<()> {
+        // Never allow a retained record to break a tie or undo a newer sequence.
+        for old in self.fixed(profile) {
+            if let Some(new) = report.records.get(&old.relay_public_key) {
+                if new.sequence == old.sequence && new != old {
+                    report
+                        .conflicting_locator_keys
+                        .insert(old.relay_public_key.clone(), old.sequence);
+                    report.records.remove(&old.relay_public_key);
+                }
+            }
+        }
+        // Only this round's authenticated, non-conflicting observations
+        // can become command routes, never a cached record by itself.
+        let observed = report.records.clone();
+        self.observe(
+            DiscoveryReport {
+                records: std::mem::take(&mut report.records),
+                ..Default::default()
+            },
+            profile,
+            local_key,
+        )?;
+        let now = wall_ms()?;
+        for record in self.fixed(profile) {
+            if observed.get(&record.relay_public_key) == Some(record)
+                && record.expires_at_ms > now
+                && !report
+                    .conflicting_locator_keys
+                    .contains_key(&record.relay_public_key)
+            {
+                report
+                    .records
+                    .insert(record.relay_public_key.clone(), record.clone());
+            }
+        }
+        Ok(())
     }
 }

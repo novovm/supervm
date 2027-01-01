@@ -48,6 +48,7 @@ pub(super) async fn lookup_worker_route(
     );
     let seeds = prepare_seed_candidates(profile, identity, read_seeds(base, profile))?;
     let plan = InstalledLookups {
+        peers: Vec::new(),
         pins: profile.pins(),
         fixed: vec![key.to_vec()],
         approved_relays: Vec::new(),

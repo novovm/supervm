@@ -7,6 +7,7 @@ use crate::native_pipeline::{
 };
 use novovm_protocol::native_query::{Answer, Query};
 mod follow;
+pub(super) use follow::application_peers;
 pub(in crate::native_pipeline::service::network::discovery) mod recovery;
 #[cfg(test)]
 pub(super) use follow::check_locator_role_transition;
@@ -295,7 +296,7 @@ async fn sync_installed_in(
     with_state: bool,
     validator_fingerprint: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let profile = Arc::new(read_installed_profile(path, profile_sha256)?);
+    let mut profile = Arc::new(read_installed_profile(path, profile_sha256)?);
     let pinned_source = validator_fingerprint
         .map(|source| {
             profile
@@ -418,7 +419,13 @@ async fn sync_installed_in(
             }
         }
         recovery::mark("discovery_start");
-        let (report, early) = if let Some(key) = context {
+        let peers = if borrow_only {
+            let local = Arc::get_mut(&mut profile).context("shared discovery profile")?;
+            Some(application_peers(state_dir, local, &identity)?)
+        } else {
+            None
+        };
+        let (mut report, early) = if let Some(key) = context {
             let probe_identity = identity.clone();
             let probe_domain = domain.clone();
             let probe_profile = profile.clone();
@@ -448,6 +455,20 @@ async fn sync_installed_in(
                 None,
             )
         };
+        if let Some(peers) = peers {
+            // Read referrals stay read-only and never enter the command inventory.
+            let mut fixed = DiscoveryReport {
+                conflicting_locator_keys: report.conflicting_locator_keys.clone(),
+                ..DiscoveryReport::default()
+            };
+            for key in &profile.lookup_transport_keys {
+                if let Some(record) = report.records.remove(key) {
+                    fixed.records.insert(key.clone(), record);
+                }
+            }
+            peers.refresh(&profile, identity.public_key(), &mut fixed)?;
+            report.records.extend(fixed.records);
+        }
         recovery::mark("discovery_end");
         owner
             .with_continuous_service_v4(
@@ -661,7 +682,14 @@ async fn sync_session(
     cap: u64,
     cache: Option<&mut StateCache>,
 ) -> Result<(u64, Option<StateProgress>)> {
-    let advertised = peer_status(&mut session, chain.tip).await?;
+    // Bound only the initial handshake/status. A dead UDP address must
+    // leave time for discovery. Do not shorten verified state downloads.
+    let advertised = tokio::time::timeout(
+        INSTALLED_SOURCE_BUDGET,
+        peer_status(&mut session, chain.tip),
+    )
+    .await
+    .context("initial query status deadline")??;
     recovery::mark("status_received");
     sync_headers(&mut session, chain, cap, &advertised).await?;
     recovery::mark("finality_checked");

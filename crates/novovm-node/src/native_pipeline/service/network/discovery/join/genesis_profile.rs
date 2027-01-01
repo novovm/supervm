@@ -23,6 +23,8 @@ struct GenesisDiscoveryInput {
     https_nameservers: Vec<HttpsNameserverV1>,
     relays: Vec<String>,
     seeds: [SeedPin; 2],
+    #[serde(default)]
+    discovery_peers: Vec<PeerContact>,
     lookup_transport_keys: Vec<Vec<u8>>,
     #[serde(default)]
     native_query_peers: Vec<NativeQueryPeer>,
@@ -65,6 +67,7 @@ pub fn write_economic_genesis_discovery_profile(
         https_nameservers: routes.https_nameservers,
         relays: routes.relays,
         seeds: routes.seeds,
+        discovery_peers: routes.discovery_peers,
         lookup_transport_keys: routes.lookup_transport_keys,
         native_query_peers: routes.native_query_peers,
         verification: Some(VerificationPins {
