@@ -41,6 +41,7 @@ async fn observer_contention_is_bounded_and_does_not_grant() {
 }
 
 struct FixtureReader {
+    syncing: Arc<std::sync::atomic::AtomicBool>,
     selector: ApplicationGrantSelectorV1,
     number: Option<&'static str>,
     view: Arc<Mutex<ApplicationGrantViewV1>>,
@@ -59,6 +60,9 @@ impl PublishedGrants for FixtureReader {
     > {
         Box::pin(async move {
             ensure!(number == self.number, "fixture number mismatch");
+            if self.syncing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::asas_sync::AuthoritySyncing.into());
+            }
             if let Some((replacement_selector, replacement_view)) = &self.replacement {
                 if selector == replacement_selector {
                     let observed = *self.view.lock().unwrap();
@@ -220,6 +224,7 @@ async fn native_login_returns_full_worker_catalog_on_the_first_ipc_frame() -> Re
                 not_before_height: 1,
                 expires_at_height: 100,
             })),
+            syncing: Default::default(),
             replacement: None,
         }),
         pending: BTreeMap::new(),
@@ -304,11 +309,13 @@ async fn exercise(
         ..selector.clone()
     };
     let replacement_view = *view.lock().unwrap();
+    let syncing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut gate = LoginGate {
         authority: Box::new(FixtureReader {
             selector,
             number,
             view: view.clone(),
+            syncing: syncing.clone(),
             replacement: Some((replacement_selector, replacement_view)),
         }),
         identity: a,
@@ -357,8 +364,22 @@ async fn exercise(
     assert!(gate.request(&peer, "login_begin", &by_ref).await.is_err());
     assert!(gate.request(&peer, "events", &Value::Null).await?.is_none());
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
+    // An unavailable grant path retires the old binding. A client needs a
+    // fresh proof even when the original grant remains unchanged.
+    syncing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let wait = gate.request(&peer, "capabilities", &Value::Null).await.unwrap_err();
+    assert!(wait.is::<crate::asas_sync::AuthoritySyncing>());
+    assert!(gate.sessions.is_empty());
+    assert!(begin(&mut gate, &peer, &b, number).await.is_err());
+    assert!(gate.pending.is_empty());
+    syncing.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(gate.request(&peer, "login_complete", &compact).await.is_err());
+    let fresh = begin(&mut gate, &peer, &b, number).await?;
+    gate.request(&peer, "login_complete", &serde_json::to_value(fresh)?).await?;
+    assert!(gate.request(&peer, "capabilities", &Value::Null).await?.is_none());
     view.lock().unwrap().revision += 1;
-    assert!(gate.request(&peer, "events", &Value::Null).await.is_err());
+    let revoked = gate.request(&peer, "events", &Value::Null).await.unwrap_err();
+    assert!(!revoked.is::<crate::asas_sync::AuthoritySyncing>());
     assert!(gate.sessions.is_empty());
     let replacement = begin(&mut gate, &peer, &b, number).await?;
     gate.request(&peer, "login_complete", &serde_json::to_value(replacement)?)

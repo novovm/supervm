@@ -337,6 +337,11 @@ impl Authority {
             timing("authority", "pipe", "retired");
         }
         let reply = result?;
+        // The one-use request id was checked above. Only this exact negative
+        // response from the pinned authority is retryable, never an empty view.
+        if reply == json!({"id":self.next,"error":"authority_state_syncing"}) {
+            return Err(crate::asas_sync::AuthoritySyncing.into());
+        }
         ensure!(
             reply.get("error").is_none(),
             "published authority unavailable"

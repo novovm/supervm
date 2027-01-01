@@ -203,6 +203,9 @@ impl NativeApplicationHandlerV1 for Handler {
                 .context("ASAS worker disconnected; inspect original task")??;
             #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
             if let Some(peer) = nic {
+                if crate::asas_sync::check_reply("network_attach", &response).is_err() {
+                    return Ok(response);
+                }
                 if let Err(error) = peer.local_nic_ready(false).await {
                     peer.retire_local_nic();
                     return Err(error);
@@ -720,12 +723,20 @@ impl RouteDriverV1 {
                 Ok(bytes)
             }
             .await;
+            let waiting = crate::asas_sync::waiting_reply(&operation, stage, &result);
             if result.is_err() {
                 #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
                 if stage == "authorization" {
                     work.peer.retire_local_nic();
                 }
-                timing("reject_at", &operation, stage);
+                if waiting.is_none() {
+                    timing("reject_at", &operation, stage);
+                }
+            }
+            if let Some(status) = waiting {
+                timing("finish", &operation, "authority_syncing");
+                let _ = work.reply.send(Ok(status));
+                continue;
             }
             timing(
                 "finish",

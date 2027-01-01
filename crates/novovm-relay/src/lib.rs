@@ -14,5 +14,7 @@ pub mod windows_owner_files;
 pub mod asas_client;
 #[cfg(feature = "iroh-transport")]
 pub mod asas_route;
+#[cfg(feature = "iroh-transport")]
+mod asas_sync;
 pub mod purpose_keys;
 pub mod transport_identity;

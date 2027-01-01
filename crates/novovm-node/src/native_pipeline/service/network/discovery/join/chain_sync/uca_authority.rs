@@ -8,6 +8,7 @@ use crate::native_pipeline::{
     consensus::statement::finalized_header,
     proof::uca_authority::{UcaAuthorityClaimV1, UcaAuthorityStatementV1},
     service::rpc::hex,
+    state::tree::{NodeHash, StateNodeReader},
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_authority::{UcaProofSession, MAX_RECEIPT_BYTES, RECEIPT_MAGIC};
@@ -25,7 +26,48 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::read_snapshot::{read_cache_file, SnapshotNodes};
+use super::read_snapshot::{plain_directory, read_cache_file, SnapshotNodes};
+
+#[derive(Debug)]
+struct MissingGrantStateNode;
+
+impl std::fmt::Display for MissingGrantStateNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("required finalized grant state node missing")
+    }
+}
+
+// The follower can publish the certified header before its node files arrive.
+// Only a missing content-addressed file in an intact cache is retryable. A
+// proven absent grant is a completed tree read and never passes this branch.
+struct GrantNodes {
+    source: SnapshotNodes,
+    followed_directory: Option<PathBuf>,
+}
+
+impl GrantNodes {
+    fn open(directory: PathBuf, followed: bool) -> Result<Self> {
+        Ok(Self {
+            source: SnapshotNodes::proof_source(directory.clone())?,
+            followed_directory: followed.then_some(directory),
+        })
+    }
+}
+
+impl StateNodeReader for GrantNodes {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        let node = self.source.read_node(hash)?;
+        if node.is_none()
+            && self
+                .followed_directory
+                .as_deref()
+                .is_some_and(plain_directory)
+        {
+            return Err(anyhow::Error::msg(MissingGrantStateNode));
+        }
+        Ok(node)
+    }
+}
 
 #[path = "uca_first_enrollment.rs"]
 mod uca_first_enrollment;
@@ -650,19 +692,40 @@ impl InstalledUcaAuthority {
         &mut self,
         selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
     ) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
+        self.read_local_device_grant(selector, false)
+    }
+
+    pub(crate) fn read_followed_device_grant(
+        &mut self,
+        selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
+    ) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
+        self.read_local_device_grant(selector, true)
+    }
+
+    pub(crate) fn grant_state_syncing(error: &anyhow::Error) -> bool {
+        error.is::<MissingGrantStateNode>()
+    }
+
+    fn read_local_device_grant(
+        &mut self,
+        selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
+        followed: bool,
+    ) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
         let height = self.latest_cached_height()?;
         let header = self.local_header(height)?;
         let policy = EvidencePolicy::Current(None);
         let certified =
             self.certified_grant_head((selector.chain_id, selector.genesis), height, &header)?;
-        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let source = GrantNodes::open(self.cache.join("state-nodes"), followed)?;
         let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
             &source,
             certified.point.state_root,
             height.get(),
             selector,
-        )?;
+        );
+        // Never signal synchronization for a head that moved during capture.
         self.confirm_fresh_head(certified, policy, &header)?;
+        let grant = grant?;
         self.last_accepted = Some(certified);
         Ok(grant)
     }
@@ -943,6 +1006,60 @@ mod tests {
     use super::*;
     use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn followed_grant_syncing_only_for_missing_required_state_node() -> Result<()> {
+        use crate::native_pipeline::{
+            proof::uca_authority::current_device_grant,
+            state::tree::{empty_root, stage_state_update, StateChange},
+        };
+        use novovm_protocol::{
+            native_query::UcaIdentityIdV1, uca_application::ApplicationGrantSelectorV1,
+        };
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let followed = GrantNodes::open(path.to_owned(), true)?;
+        let ordinary = GrantNodes::open(path.to_owned(), false)?;
+        let selector = ApplicationGrantSelectorV1 {
+            chain_id: 7,
+            genesis: [2; 32],
+            identity: UcaIdentityIdV1::new("uca-owner").map_err(anyhow::Error::msg)?,
+            application: [3; 32],
+            service: [4; 32],
+            device: [5; 32],
+        };
+        let tree = stage_state_update(
+            &ordinary,
+            empty_root(),
+            &[StateChange::Put {
+                key: b"unrelated".to_vec(),
+                value: vec![1],
+            }],
+        )?;
+        let root = tree.root();
+        let node = path.join(format!("{}.node", hex(&root)));
+        let syncing = |reader: &GrantNodes| {
+            let error = current_device_grant(reader, root, 31, selector.clone()).unwrap_err();
+            InstalledUcaAuthority::grant_state_syncing(&error)
+        };
+        assert!(syncing(&followed));
+        assert!(!syncing(&ordinary));
+        let mut invalid = selector.clone();
+        invalid.device = [0; 32];
+        let error = current_device_grant(&followed, root, 31, invalid).unwrap_err();
+        assert!(!InstalledUcaAuthority::grant_state_syncing(&error));
+
+        // Invalid file, content mismatch, then a complete tree proving absence.
+        std::fs::write(&node, [])?;
+        assert!(!syncing(&followed));
+        std::fs::write(&node, b"corrupt")?;
+        assert!(!syncing(&followed));
+        std::fs::write(&node, &tree.nodes()[&root])?;
+        assert!(!syncing(&followed));
+        directory.close()?;
+        assert!(!syncing(&followed));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an installed profile and its independently synchronized finalized history"]

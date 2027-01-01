@@ -661,7 +661,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     Some(
                         local
                             .borrow_mut()
-                            .read_current_device_grant(request.selector.clone())?,
+                            .read_followed_device_grant(request.selector.clone())?,
                     )
                 }
                 (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
@@ -750,7 +750,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                         .as_ref()
                         .context("missing followed authority")?;
                     let mut local = local.borrow_mut();
-                    let latest = local.read_current_device_grant(selector)?;
+                    let latest = local.read_followed_device_grant(selector)?;
                     ensure!(
                         proof.height == view.height
                             && proof.state_root == view.state_root
@@ -823,6 +823,13 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 }
                 trace("success");
                 json!({"id":request.id,"result":view})
+            }
+            #[cfg(feature = "iroh-transport")]
+            Err(error)
+                if background_follow && InstalledUcaAuthority::grant_state_syncing(&error) =>
+            {
+                trace("authority_state_syncing");
+                json!({"id":request.id,"error":"authority_state_syncing"})
             }
             Err(_) => {
                 trace("rejected");

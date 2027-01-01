@@ -84,6 +84,9 @@ impl std::fmt::Display for ClientFailureStage {
 impl std::error::Error for ClientFailureStage {}
 
 pub fn public_failure_stage(error: &anyhow::Error) -> String {
+    if error.is::<crate::asas_sync::AuthoritySyncing>() {
+        return "authority_syncing".into();
+    }
     error
         .downcast_ref::<ClientFailureStage>()
         .map(ToString::to_string)
@@ -93,6 +96,9 @@ pub fn public_failure_stage(error: &anyhow::Error) -> String {
 // Only classify typed errors. A peer or child process cannot choose the
 // diagnostic by supplying matching text. The original error still propagates.
 fn connection_outcome(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::asas_sync::AuthoritySyncing>() {
+        return "authority_syncing";
+    }
     use novovm_network::bound_session::BoundSessionError;
     use novovm_network::iroh_transport::{
         iroh_stream_failure_kind_v1, IrohConnectionFailureKindV1 as Cause,
@@ -2625,6 +2631,7 @@ impl<'a> ClientOwnerV1<'a> {
                 if trace_auth {
                     eprintln!("ASAS auth {path} {operation} reply");
                 }
+                crate::asas_sync::check_reply(operation, &bytes)?;
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     if matches!(self.readiness, Readiness::Carrier(_)) {
@@ -3953,6 +3960,9 @@ impl<'a> ClientOwnerV1<'a> {
             let failed = value.is_err();
             let value = match value {
                 Ok(result) => json!({"id":request.id,"result":result}),
+                // Preserve the typed stage on process exit. A generic IPC
+                // failure here would win the race with automatic revalidation.
+                Err(e) if e.is::<crate::asas_sync::AuthoritySyncing>() => return Err(e),
                 Err(_) => {
                     json!({"id":request.id,"error":"ASAS request failed; inspect original task; no replay"})
                 }
