@@ -27,11 +27,7 @@ use novovm_wallet::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    io::{BufRead, BufReader, Write},
-    path::PathBuf,
-    time::Instant,
-};
+use std::{fmt::Write, path::PathBuf, time::Instant};
 type Hash = [u8; 32];
 
 #[derive(Deserialize)]
@@ -145,26 +141,47 @@ impl Received {
 // Interactive local approval. Never accept a confirmation over JSON stdin.
 fn confirm(sender: &str, plan: &EnrolledPayment<'_>, intent: &AssetSpendIntentV3) -> Result<()> {
     let number = plan.number;
-    let mut out = std::fs::OpenOptions::new().write(true).open("CONOUT$")?;
-    let mut console = BufReader::new(std::fs::File::open("CONIN$")?);
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            owner: *mut std::ffi::c_void,
+            text: *const u16,
+            title: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    // Retain the interactive console requirement. Never read approval from stdin.
+    let _console = std::fs::File::open("CONIN$")?;
+    ensure!(
+        !sender.is_empty()
+            && !number.is_empty()
+            && sender
+                .bytes()
+                .chain(number.bytes())
+                .all(|b| b.is_ascii_digit())
+            && intent.amount == plan.amount
+            && intent.max_fee <= plan.max_fee,
+        "invalid payment review"
+    );
+    let mut out = String::new();
     let show = |n: u128| format!("{}.{:09}", n / 1_000_000_000, n % 1_000_000_000);
     writeln!(
         out,
-        "PAY | chain {} | UCA {sender} -> {number} | {} NOV | fee cap {} NOV | height {} | epoch {}",
-        intent.chain_id,
+        "付款账户 UCA {sender}\n收款号 {number}\n支付 {} NOV\n手续费上限 {} NOV\n链 {chain} · 高度 {} · 授权版本 {}",
         show(intent.amount),
         show(intent.max_fee),
         intent.not_before_height,
-        intent.authorization_epoch
+        intent.authorization_epoch,
+        chain = intent.chain_id
     )?;
     // Use the source already opened by EnrolledPayment::review. Never show
     // a path or add this local input information to the public transaction.
     match &plan.source {
-        SpendSource::Reward { .. } => writeln!(out, "From enrollment reward")?,
+        SpendSource::Reward { .. } => writeln!(out, "资金来源：开户奖励")?,
         SpendSource::Received(row) => {
             let source = match row.output {
-                0 => "received payment",
-                1 => "payment change",
+                0 => "实际收款",
+                1 => "付款找零",
                 _ => anyhow::bail!("unexpected payment source"),
             };
             let height = row
@@ -174,20 +191,22 @@ fn confirm(sender: &str, plan: &EnrolledPayment<'_>, intent: &AssetSpendIntentV3
                 .context("invalid payment height")?;
             writeln!(
                 out,
-                "From {source} | {} NOV | H{height} | row {} | output {}",
+                "资金来源：{source} {} NOV · H{height} · 交易序号 {} · 输出 {}",
                 show(row.expected_atoms),
                 row.transaction,
                 row.output
             )?;
         }
     }
-    writeln!(out, "This payment reveals your asset public key. Payments using it can be linked to each other and, for a default account, to your UCA.")?;
-    let expected = format!("PAY {number} {}", show(intent.amount));
-    writeln!(out, "Type {expected} to confirm, or Enter to cancel.")?;
-    out.flush()?;
-    let mut response = String::new();
-    console.read_line(&mut response)?;
-    ensure!(response.trim_end() == expected, "approval rejected");
+    out.push_str("\n本次付款公开资产公钥。同一公钥的付款可关联，默认账户可关联到 UCA。\n\n确认向上述收款号付款吗？");
+    let text: Vec<u16> = out.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "NOV 钱包 · 确认付款".encode_utf16().chain([0]).collect();
+    // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. Enter defaults to No.
+    // SAFETY: both NUL-terminated buffers live until the modal call returns.
+    let decision =
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x124) };
+    ensure!(decision != 0, "payment confirmation unavailable");
+    ensure!(decision == 6, "approval rejected");
     Ok(())
 }
 
