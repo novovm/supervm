@@ -1,5 +1,14 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 19:27 UTC · A 至 C 无历史直连提示，R39 工作台搭配 5c3c9570 候选
+
+原 R39 1053 项复验，独立副本仅替换 Windows runtime 三件，实核客户端 7088ff74375f0792451d0743924e8e5085b75ba28fc4cd22c9e00a495a21ff42，清单 44daf9c5，许可 ddd802a9。原 3011000→3012400 配对，逐轮独占隔离本服务 addr 和 previous，未输入地址。保留失败样本。
+
+- 19:26:13.430 UTC PID 4300 首轮两次目录 opened，工作台约 6.516 秒后返回 ASAS native client failed; stage=discovery; no automatic replay [record]。未见登录成功。
+- 首轮退出后 19:26:40.861 PID 25160 第二轮，49.850 relay，49.851 authenticated ready，原生 8966 ms，工作台 8995 ms。49.852 UDP challenge，50.081 至 50.152 UDP login_resume，51.328 已认证 native-udp promoted，距中继就绪 1477 ms。19:26:55.225 同 PID 有已建立 TCP 443，采样在提升之后。
+- 新生成提示独立保留，匹配 C 的 LAN 监听。提升后连续 31 次 refreshMetadata 成功，56–131 ms。工作台日志未收录原生 stderr 的 on-link hint received 和 on-link probe started 两行，不能给出其单独时点。未注入故障，不能据此确认断流后的回切。首次就绪仍超 3 秒。
+- 19:27:26.820 正常结束。两轮原提示均已逐件恢复且哈希相同，六份会话 ID、消息、回执摘要未变，未发送模型任务。仅候选模块联调。
+
 ## 2027-01-01 19:14 UTC · A R39 单流中断一次，443 接管通过，UDP 回切未通过
 
 承接 422054aa，原配置、同一已授权会话，R39 整包复核 1053/1053。工作台模块实测，原生 PID 1056，均为 A 端 UTC。
