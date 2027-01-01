@@ -1,5 +1,9 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2027-01-01 · D 原库追齐 H29，单席冷启完成
+
+D 原 PID 53264 末帧 04:03:23 UTC H27，stderr 首因 rendezvous service has expired，original node drained: Ok(())，rc 文件空，未据此推断退出码。核无进程、原库锁及 49594 释放，原 LocalService 9c4db871 run --site existing 仅分开日志，PID 72856 自动追至 H29；三席认证、空闲、无待写后原控制器 received/drained，自然退出释放锁及端口，冷启一次 PID 77376。06:17:05 UTC 冷启前后六项相等：29 / block 36c018782801ba5b685237352e3c06b579d46d1df379941d32a1016eca387dbd / root d7a024b8780d27120fdfaead3c4cc0f85436de4518fb5441ea2ba5d0f22d288c / receipt 84e5219ba41ddf984b95d5350c36c97bc42ceda109af9605bb393c8824a4db54 / version 30 / decision be651e7f5becf271165949cb02347c5a26395067486bcb17c4dc7cc208623935。索引、持久决议、归档投影均29，A/B/C 已认证 72929/46540/9455 us，pending/失败/待投递均0，H30 R0，正常准入。D 未单独采到 H28 六项，未独立导出两高度证明或逐笔已花标记；上游 H28.proof 与钱包已花拒绝见下，不以同根代替独立查验。无重投、代签、回退。原发现租约失效原因仍需跟进。
+
 ## 2027-01-01 · H29 再支付已终局，D 原机恢复与冷启交接
 
 H29 块 36c018782801ba5b685237352e3c06b579d46d1df379941d32a1016eca387dbd，根 d7a024b8780d27120fdfaead3c4cc0f85436de4518fb5441ea2ba5d0f22d288c，终局证明 SHA256 932898decf9ae9d9f80f7757503a44f272cb5b5a544a3347821eb929142f2d31。原第一笔保留原件行 0 输出 0 为唯一输入。确认至封包 24138 ms，传输 118 ms。独立钱包按 H29 原根与保留原件核收款及找零，分别 17617/19187 ms。H28、H29 均已验 R0 的 B/C/A 非空预提交，三席原认证 status 的高度、块、根、回执批次、状态版本逐一相同，索引 29。不得重投。
