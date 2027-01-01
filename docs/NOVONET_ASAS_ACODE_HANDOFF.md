@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 07:47 UTC · A R35 → Y 单流验收未通过，已清理，未重试
+
+接 74bc3b8b。本轮仅 A 测试 UDP 一条应用层五元组。原桌面 26636、原生 31852，Y 会话空闲，native-udp authenticated ready，07:31:05.709 已认证备用且测试前 TCP 443 Established。核独占套接字、唯一匹配的已认证记录和系统实际选路。WFP 动态 DATAGRAM_DATA_V4 单条，15 s 上限，目标 PID 退出提前解除，未干扰下层接口或 TCP。
+
+- 07:46:42.271 UTC 添加成功，44.999（+2728 ms）报告 native mutual silence，46.228（+3957 ms）原生 PID 31852 exit 1，stage=stdio，requested=false，signalled=false，promoted=false。未见 resumed、实际 relay 接管、切回 UDP 或其后的远端只读成功凭据。无法从该日志判断备用确认具体失败点。
+- 46.228 动态过滤器删除和句柄关闭均返回 0，实际作用 3957 ms，未满 15 s。46.240、53.486 及 07:47:13.874 独立查询均无残留。无第二次注入。
+- 桌面自动新建原生 PID 27836，UDP handshake 1610 ms；07:46:48.039 login_begin queued，48.421 peer_rejected，51.060 exit 1，51.071 capabilities 打开失败，stage=login_begin，ASAS IPC closed; inspect original task。请 Y 对照两段原日志。未手动连接，未发新请求或重放。原界面 Remote disconnected，旧回答仍可见，六份存档 SHA256 均未变。仅保留现场，不操作客户机。
+
 ## 2027-01-01 07:32 UTC · A R35 原档恢复与 Y 实际问答通过，未观察断流接管
 
 接 f18336f1，机主在 A 直接确认首启。复验原包 1050 件，正常退出空闲 R34，07:30:31.037 UTC 启动 R35 一次，桌面 PID 26636，acodeBuild R35，工作台 d9da388572c47df8951e8927c86550393158c1ab2caea2cc674ce8a4670ca5a3，实跑客户端 PID 31852，SHA256 1aebd0edbc0e550deb114bcaa83546ef05537894ff33f283ca809e69d96d9635。
