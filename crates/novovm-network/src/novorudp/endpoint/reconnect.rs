@@ -142,6 +142,42 @@ impl NativeEndpoint {
             .any(|p| p.reconnect.as_ref().is_some_and(|r| r.source == source))
     }
 
+    // Restricted to a single outbound application dial. No inbound admission,
+    // routing authority, new peer slot or extra handshake lifetime.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn listen_for_crossed_dial(&mut self, now: Instant) -> Result<()> {
+        ensure!(
+            self.open.is_none() && self.configured.is_none() && self.peers.len() == 1,
+            "startup listener requires one pinned client"
+        );
+        let source = self
+            .sources
+            .iter()
+            .find_map(|(&route, &index)| (index == 0).then_some(route))
+            .context("missing pinned application route")?;
+        let peer = self.peers.get_mut(&0).context("missing application peer")?;
+        ensure!(
+            matches!(source, NativeRoute::Udp(_))
+                && peer.session.is_none()
+                && peer.reconnect.is_none()
+                && peer.streams.is_none(),
+            "startup listener requires a fresh UDP dial"
+        );
+        let (handshake, deadline) = peer
+            .handshake
+            .as_ref()
+            .context("missing outbound flight")?
+            .startup_listener(now)?;
+        peer.reconnect = Some(PendingReconnect {
+            source,
+            handshake,
+            deadline,
+            session: None,
+            recovery_locator: None,
+        });
+        Ok(())
+    }
+
     // One in-flight exchange on the last authenticated tuple. No address
     // input, routing authority, replay cache or peer quota is created here.
     #[cfg(feature = "iroh-transport")]
@@ -249,6 +285,7 @@ impl NativeEndpoint {
         // Handles remain monotonic; established/configured peers are untouched.
         self.peers.retain(|_, peer| {
             !(peer.configured_key.is_none()
+                && peer.handshake.is_none()
                 && peer.session.is_none()
                 && peer.reconnect.as_ref().is_some_and(|p| now >= p.deadline))
         });
@@ -281,6 +318,32 @@ impl NativeEndpoint {
         wall_ms: u64,
         now: Instant,
     ) -> Result<()> {
+        // A cold client and a service's reverse recovery may both initiate.
+        // Keep the outbound attempt alive even after a signed reverse offer:
+        // neither an offer nor a replay may displace it. Only a mutually
+        // Finished channel wins. Established and configured peers never enter.
+        #[cfg(feature = "iroh-transport")]
+        if self.open.is_none() && self.configured.is_none() && self.sources.get(&source) == Some(&0)
+        {
+            let peer = self.peers.get_mut(&0).context("missing application peer")?;
+            if peer.session.is_none() {
+                if let (Some(dial), Some(reverse)) = (&mut peer.handshake, &mut peer.reconnect) {
+                    ensure!(
+                        reverse.source == source && now < reverse.deadline,
+                        "startup dial expired"
+                    );
+                    if let Err(original) =
+                        dial.receive_route(source, wire, wall_ms, now, &mut self.replay)
+                    {
+                        reverse
+                            .handshake
+                            .receive_route(source, wire, wall_ms, now, &mut self.replay)
+                            .map_err(|_| original)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         // A pending responder must receive Finished before exposing any channel.
         // Match the original source/slot first; never allocate for a Finished.
         if let Some(pending) = self

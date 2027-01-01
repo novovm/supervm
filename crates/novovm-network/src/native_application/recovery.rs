@@ -223,6 +223,7 @@ pub async fn connect_pinned(
         wall_ms()?,
         Instant::now(),
     )?;
+    endpoint.listen_for_crossed_dial(Instant::now())?;
     if let Some(handoff) = recovery
         .as_deref_mut()
         .filter(|_| handoff)

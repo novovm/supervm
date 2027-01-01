@@ -662,3 +662,133 @@ fn node_wire_budget_blocks_data_and_object_cursor_but_keeps_authenticated_sessio
     assert_eq!(poll.frames[0].frame().sequence, 0);
     Ok(())
 }
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+fn pinned_restart_crosses_service_reverse_offer_without_replacing_live_session() -> Result<()> {
+    let now = Instant::now();
+    let server = crate::test_identity::key(61);
+    let client = crate::test_identity::key(62);
+    let mut y = NativeEndpoint::listen_clients(
+        UdpSocket::bind("127.0.0.1:0")?,
+        server.clone(),
+        1,
+        vec![17],
+        budget(),
+    )?;
+    y.enable_client_reconnect_v1()?;
+    assert!(y.listen_for_crossed_dial(now).is_err());
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let remote = NativePeer {
+        key: server.public_key().to_vec(),
+        address: y.local_addr()?,
+    };
+    let dial = |at| {
+        NativeEndpoint::connect_client(
+            socket.try_clone()?,
+            client.clone(),
+            remote.clone(),
+            budget(),
+            1000,
+            at,
+        )
+    };
+    let frame = |id| {
+        NovoRudpTransportFrameV0::new(
+            NovoRudpTransportFrameKindV0::Data,
+            id,
+            17,
+            3,
+            4,
+            0,
+            vec![9; 10],
+        )
+    };
+    let mut original = dial(now)?;
+    original.listen_for_crossed_dial(now)?;
+    drive_handshake(&mut original, &mut y, 1000, now, false)?;
+    let old = original.session_id(0).unwrap();
+    assert!(original.peers[&0].reconnect.is_none());
+    original.try_send(0, &frame(old))?;
+    y.poll(1010, now + Duration::from_millis(10), 64)?;
+    assert_eq!(y.session_id(0), Some(old));
+    drop(original);
+
+    let start = now + Duration::from_secs(4);
+    let mut restarted = dial(start)?;
+    restarted.listen_for_crossed_dial(start)?;
+    assert!(restarted.listen_for_crossed_dial(start).is_err());
+    y.reverse_application(0, None, start, Duration::from_secs(3))?;
+    for tick in 0..90 {
+        let at = start + Duration::from_millis(tick * 10);
+        restarted.poll(5000 + tick * 10, at, 64)?;
+        y.poll(5000 + tick * 10, at, 64)?;
+        assert_eq!(y.session_id(0), Some(old));
+        if let Some(fresh) = restarted.session_id(0) {
+            assert_ne!(fresh, old);
+            assert!(restarted.peers[&0].reconnect.is_none());
+            assert!(restarted.listen_for_crossed_dial(at).is_err());
+            restarted.try_send(0, &frame(fresh))?;
+            y.poll(5000 + tick * 10, at, 64)?;
+            assert_eq!(y.session_id(0), Some(fresh));
+            return Ok(());
+        }
+    }
+    anyhow::bail!("crossed handshake stalled")
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+fn unsolicited_or_unfinished_offer_cannot_cancel_pinned_forward_dial() -> Result<()> {
+    let now = Instant::now();
+    let server = crate::test_identity::key(61);
+    let client = crate::test_identity::key(62);
+    let mut y = NativeEndpoint::listen_clients(
+        UdpSocket::bind("127.0.0.1:0")?,
+        server.clone(),
+        1,
+        vec![17],
+        budget(),
+    )?;
+    let remote = NativePeer {
+        key: server.public_key().to_vec(),
+        address: y.local_addr()?,
+    };
+    let mut c = NativeEndpoint::connect_client(
+        UdpSocket::bind("127.0.0.1:0")?,
+        client.clone(),
+        remote.clone(),
+        budget(),
+        1000,
+        now,
+    )?;
+    c.listen_for_crossed_dial(now)?;
+    let pinned = NativeRoute::Udp(remote.address);
+    let offer = |key| -> Result<Vec<u8>> {
+        let h = NativeHandshake::start_role(
+            key,
+            client.public_key().to_vec(),
+            c.local_addr()?,
+            1000,
+            now,
+            budget().lifetime,
+            budget().retry,
+            Some(true),
+        )?;
+        Ok(h.outgoing_wire_for_test().unwrap().to_vec())
+    };
+    let wrong = offer(crate::test_identity::key(63))?;
+    let stale = offer(server)?;
+    assert!(c.receive_handshake(pinned, &wrong, 1000, now).is_err());
+    let other = NativeRoute::Udp("127.0.0.1:1".parse()?);
+    assert!(c.receive_handshake(other, &stale, 1000, now).is_err());
+    let limit = c.peers[&0].reconnect.as_ref().unwrap().deadline;
+    c.receive_handshake(pinned, &stale, 1000, now)?;
+    c.receive_handshake(pinned, &stale, 1001, now + Duration::from_millis(1))?;
+    assert_eq!(c.peers[&0].reconnect.as_ref().unwrap().deadline, limit);
+    assert!(c.session_id(0).is_none());
+    drive_handshake(&mut c, &mut y, 1002, now + Duration::from_millis(2), false)?;
+    assert!(c.session_id(0).is_some());
+    assert!(c.peers[&0].reconnect.is_none());
+    Ok(())
+}

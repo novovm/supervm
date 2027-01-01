@@ -320,6 +320,28 @@ impl NativeHandshake {
         Ok(())
     }
 
+    // A paired service can still be dialing the previous occupant of this
+    // same socket. Listen on the exact pinned route for the remaining flight
+    // only. This role is silent until an authenticated offer arrives.
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn startup_listener(&self, now: Instant) -> Result<(Self, Instant)> {
+        ensure!(
+            self.initiator.is_some() && !self.ready,
+            "not a starting dial"
+        );
+        let remaining = self.deadline.saturating_duration_since(now);
+        let listener = Self::for_peer(
+            self.identity.clone(),
+            self.remote_peer.clone(),
+            self.remote,
+            now,
+            remaining,
+            self.retry.min(remaining / 2),
+            Some(false),
+        )?;
+        Ok((listener, self.deadline))
+    }
+
     pub(super) fn retain_replaced_flight(&mut self, previous: &mut Self) {
         if self.remote == previous.remote && self.remote_peer == previous.remote_peer {
             // One previous flight, not a transcript/session history. A later

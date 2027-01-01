@@ -1616,8 +1616,8 @@ impl NativeEndpoint {
                 .filter(|_| recovery)
                 .map(|observer| (observer, index));
             let peer = self.peers.get_mut(&index).expect("known native peer");
-            if let Some(pending) = &mut peer.reconnect {
-                match pending.handshake.try_send_observed(
+            let mut send = |flight: &mut NativeHandshake| {
+                match flight.try_send_observed(
                     self.io.as_ref(),
                     wall_ms,
                     now,
@@ -1628,7 +1628,40 @@ impl NativeEndpoint {
                     Ok(false) => {}
                     Err(error) => result.handshake_send_failed(&error),
                 }
-                result.observe_send(&pending.handshake, now);
+                result.observe_send(flight, now);
+            };
+            #[cfg(feature = "iroh-transport")]
+            if self.open.is_none() && self.configured.is_none() && peer.session.is_none() {
+                if let (Some(dial), Some(reverse)) = (&mut peer.handshake, &mut peer.reconnect) {
+                    // Prioritize our original flight. An incomplete reverse
+                    // offer must not occupy the listener's single untrusted
+                    // fragment assembly ahead of the real outbound request.
+                    send(dial);
+                    if let Some(session) = dial.take_session() {
+                        peer.session = Some(session);
+                        peer.reconnect = None;
+                    } else {
+                        send(&mut reverse.handshake);
+                        if let Some(session) = reverse.handshake.take_session() {
+                            crate::native_application::timing::record(
+                                "application",
+                                format_args!("startup-reverse-confirmed"),
+                            );
+                            let mut winner =
+                                peer.reconnect.take().expect("completed startup listener");
+                            winner.handshake.retain_replaced_flight(dial);
+                            peer.session = Some(session);
+                            peer.handshake = Some(winner.handshake);
+                        }
+                    }
+                    if peer.session.is_some() {
+                        peer.last_authenticated = now;
+                    }
+                    continue;
+                }
+            }
+            if let Some(pending) = &mut peer.reconnect {
+                send(&mut pending.handshake);
                 if pending.session.is_none() {
                     pending.session = pending.handshake.take_session();
                 }
@@ -1642,18 +1675,7 @@ impl NativeEndpoint {
                 }
                 continue;
             }
-            match handshake.try_send_observed(
-                self.io.as_ref(),
-                wall_ms,
-                now,
-                self.wire_budget.as_mut(),
-                observer,
-            ) {
-                Ok(true) => result.handshakes_sent += 1,
-                Ok(false) => {}
-                Err(error) => result.handshake_send_failed(&error),
-            }
-            result.observe_send(handshake, now);
+            send(handshake);
             if peer.session.is_none() {
                 peer.session = handshake.take_session();
             }
