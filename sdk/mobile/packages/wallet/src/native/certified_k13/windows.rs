@@ -889,7 +889,8 @@ impl RetainedPayment {
 /// forbids a second handoff. Publish a synced file without replacing a peer.
 fn reserve_once(path: &Path, message: &[u8]) -> Result<()> {
     use std::io::Write;
-    check_private_path(path)?;
+    let target = crate::enrollment_reward::private_publication_path(path)?;
+    let path = target.as_path();
     let sealed = novovm_exec::windows_custody::protect(message)?;
     let mut stage = tempfile::Builder::new()
         .prefix(".b2-")
@@ -1067,9 +1068,15 @@ mod interruption_tests {
     #[test]
     fn b2_interrupted_attempt_preserves_exclusion_and_original() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        // Exercise the same long owner directory for reservation and sealed output.
+        let owner = dir.path().join("x".repeat(187));
+        std::fs::create_dir(&owner)?;
         let id = [7; 32];
-        let first = local_slot(dir.path(), attempt_id(id, 12)).with_extension("statement");
-        let later = local_slot(dir.path(), attempt_id(id, 13)).with_extension("statement");
+        let first = local_slot(&owner, attempt_id(id, 12)).with_extension("statement");
+        let later = local_slot(&owner, attempt_id(id, 13)).with_extension("statement");
+        let output = first.with_extension("payment");
+        ensure!(&*store_windows(&output, b"original")? == b"original");
+        ensure!(&*store_windows(&output, b"other")? == b"original");
         reserve_once(&first, b"approved")?;
         ensure!(reserve_once(&first, b"approved").is_err());
         ensure!(reserve_once(&first, b"different").is_err());

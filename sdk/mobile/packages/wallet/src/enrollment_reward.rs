@@ -178,11 +178,29 @@ impl EnrollmentRewardPacket<'_> {
 }
 
 #[cfg(windows)]
+pub(crate) fn private_publication_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    // Check the original components before canonicalization can resolve a junction.
+    check_private_path(path)?;
+    // tempfile passes paths directly to MoveFileExW. Canonicalize only the
+    // existing directory so Windows supplies its extended-length spelling.
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing private directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing private filename"))?;
+    let target = dir.canonicalize()?.join(name);
+    check_private_path(&target)?;
+    Ok(target)
+}
+
+#[cfg(windows)]
 pub(crate) fn store_windows(path: &std::path::Path, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     use novovm_exec::windows_custody::protect;
     use std::io::Write;
 
-    check_private_path(path)?;
+    let target = private_publication_path(path)?;
+    let path = target.as_path();
     if !path.try_exists()? {
         let sealed = protect(raw)?;
         let mut stage = tempfile::Builder::new()
