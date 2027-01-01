@@ -718,6 +718,8 @@ pub struct ClientOwnerV1<'a> {
     readiness: Readiness<'a>,
     pulse_timeout: Option<Duration>,
     native_continuation: bool,
+    // Session-local dial hint. Never part of login identity or desktop IPC.
+    on_link: Option<SocketAddr>,
     // Moves with the actual owner, including replacement standbys. Never
     // sample an old connection after it has become idle or been retired.
     carrier_observer: Option<novovm_network::iroh_transport::IrohPathObserverV1>,
@@ -1154,6 +1156,30 @@ fn listener_probe_order(previous: SocketAddr, login: &Value) -> (SocketAddr, Opt
     }
 }
 
+fn local_recovery_target(
+    paired: bool,
+    bind: SocketAddr,
+    manual: Option<SocketAddr>,
+    offered: Option<SocketAddr>,
+    last: Option<SocketAddr>,
+    eligible: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    if !paired || !bind.ip().is_unspecified() || bind.port() != 0 {
+        return None;
+    }
+    offered.into_iter().chain(last)
+        .find(|&addr| manual.is_none_or(|fixed| fixed == addr) && eligible(addr))
+}
+
+fn bind_lan_udp(peer: SocketAddr) -> std::io::Result<UdpSocket> {
+    #[cfg(windows)]
+    if std::env::var_os("ACODE_PHYSICAL_UDP").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return bind_physical_ipv4_for(Some(peer), |ip| UdpSocket::bind((ip, 0)));
+    }
+    let _ = peer;
+    UdpSocket::bind(SocketAddr::from(([0; 4], 0)))
+}
+
 // A reverse IPv4 probe can race a known-working dial tuple. Keep that
 // tuple as a single independent alternative, not as a new observation.
 fn displaced_dial_hint(
@@ -1326,79 +1352,12 @@ fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
     turn: usize,
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    use std::{io, net::Ipv4Addr};
+    use std::io;
     use windows_sys::Win32::{
-        Foundation::ERROR_BUFFER_OVERFLOW,
-        NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
-        Networking::WinSock::{
-            setsockopt, IpDadStatePreferred, WSAGetLastError, AF_INET, IPPROTO_IP, IP_UNICAST_IF,
-            SOCKADDR_IN,
-        },
+        NetworkManagement::IpHelper::GetBestInterface,
+        Networking::WinSock::{setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF},
     };
-    let mut size = 15_360u32;
-    let mut candidates = Vec::new();
-    for _ in 0..3 {
-        let mut storage = vec![0u64; (size as usize).div_ceil(8)];
-        let mut ptr = storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        // SAFETY: the aligned buffer owns all linked entries for this iteration.
-        // Only copy indices, metrics and IPv4 values out of it.
-        unsafe {
-            let err = GetAdaptersAddresses(
-                AF_INET as u32,
-                GAA_FLAG_INCLUDE_GATEWAYS,
-                std::ptr::null(),
-                ptr,
-                &mut size,
-            );
-            if err == ERROR_BUFFER_OVERFLOW {
-                continue;
-            }
-            if err != 0 {
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-            while let Some(adapter) = ptr.as_ref() {
-                ptr = adapter.Next;
-                if adapter.OperStatus != IfOperStatusUp || adapter.FirstGatewayAddress.is_null() {
-                    continue;
-                }
-                let index = adapter.Anonymous1.Anonymous.IfIndex;
-                let mut row = MIB_IF_ROW2 {
-                    InterfaceIndex: index,
-                    ..Default::default()
-                };
-                // HardwareInterface is bit zero of InterfaceAndOperStatusFlags.
-                if index == 0
-                    || GetIfEntry2(&mut row) != 0
-                    || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
-                {
-                    continue;
-                }
-                let mut addr = adapter.FirstUnicastAddress;
-                while let Some(item) = addr.as_ref() {
-                    addr = item.Next;
-                    let raw = item.Address.lpSockaddr;
-                    if item.DadState != IpDadStatePreferred
-                        || raw.is_null()
-                        || item.Address.iSockaddrLength < std::mem::size_of::<SOCKADDR_IN>() as i32
-                        || (*raw).sa_family != AF_INET
-                    {
-                        continue;
-                    }
-                    let ip = Ipv4Addr::from(
-                        (*raw.cast::<SOCKADDR_IN>())
-                            .sin_addr
-                            .S_un
-                            .S_addr
-                            .to_ne_bytes(),
-                    );
-                    if !ip.is_link_local() && !ip.is_loopback() && !ip.is_unspecified() {
-                        candidates.push((adapter.Ipv4Metric, index, ip));
-                    }
-                }
-            }
-        }
-        break;
-    }
+    let mut candidates = crate::asas_lan::interfaces()?;
     // Prefer the destination route only within the original eligible hardware
     // set. A virtual default route must not defeat physical-only mode.
     let target = destination.and_then(|addr| match addr {
@@ -1411,7 +1370,7 @@ fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
         let status = unsafe { GetBestInterface(u32::from_ne_bytes(ip.octets()), &mut index) };
         (status == 0).then_some(index)
     });
-    candidates.sort_unstable_by_key(|&(metric, index, ip)| {
+    candidates.sort_unstable_by_key(|&(metric, index, ip, _)| {
         (
             Some(ip) != target,
             Some(index) != preferred,
@@ -1425,7 +1384,7 @@ fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
         candidates.rotate_left(offset);
     }
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
-    for (_, index, ip) in candidates {
+    for (_, index, ip, _) in candidates {
         let socket = match create(ip) {
             Ok(socket) => socket,
             Err(e) => {
@@ -2288,6 +2247,7 @@ impl ClientOwnerV1<'static> {
             readiness,
             pulse_timeout: None,
             native_continuation: false,
+            on_link: None,
             carrier_observer: None,
             login: None,
         };
@@ -2342,6 +2302,7 @@ impl<'a> ClientOwnerV1<'a> {
             readiness,
             pulse_timeout: None,
             native_continuation: false,
+            on_link: None,
             carrier_observer: None,
             login: None,
         })
@@ -2378,6 +2339,7 @@ impl<'a> ClientOwnerV1<'a> {
             login: None,
             pulse_timeout: None,
             native_continuation: false,
+            on_link: None,
             carrier_observer: None,
         };
         Ok((next, observer))
@@ -2549,8 +2511,16 @@ impl<'a> ClientOwnerV1<'a> {
         let mut begin = json!({"identity":uca.identity,"uca_number":number,"compactChallenge":1});
         let request_catalog =
             !fixed_subscription && stdin.is_some() && matches!(self.readiness, Readiness::Udp(_));
+        let request_lan = cfg!(windows)
+            && matches!(self.readiness, Readiness::Carrier(_))
+            && config.bind_address.ip().is_unspecified()
+            && config.bind_address.port() == 0
+            && config.server_address.is_none()
+            && config.discovery.is_some();
         if request_catalog {
             begin["compactChallenge"] = NATIVE_CATALOG_V2.into();
+        } else if request_lan {
+            begin["compactChallenge"] = crate::asas_lan::CHALLENGE.into();
         }
         if path == LoginPath::NativeWithCarrierKey {
             ensure!(
@@ -2596,13 +2566,19 @@ impl<'a> ClientOwnerV1<'a> {
                 (login.await, false)
             }
         };
-        let (challenge, catalog_offered): (LoginChallengeV1, bool) = startup_challenge(
-            reply
-                .inspect_err(trace_connection_failure)
-                .context(ClientFailureStage::LoginBegin)?,
-            request_catalog,
-        )
-        .context(ClientFailureStage::ChallengeDecode)?;
+        let mut reply = reply
+            .inspect_err(trace_connection_failure)
+            .context(ClientFailureStage::LoginBegin)?;
+        let lan_offer = request_lan
+            && reply.as_object_mut().and_then(|v| v.remove("onLinkVersion")) == Some(1.into());
+        // A pre-negotiation service strips unknown preferences and returns
+        // the original full challenge. Consume it once, without redialling.
+        let (challenge, catalog_offered): (LoginChallengeV1, bool) =
+            if request_lan && !lan_offer && reply["nonce"].is_array() {
+                (serde_json::from_value(reply).context(ClientFailureStage::ChallengeDecode)?, false)
+            } else {
+                startup_challenge(reply, request_catalog).context(ClientFailureStage::ChallengeDecode)?
+            };
         let now = wall_ms()?;
         let binding_matches = challenge.selector.chain_id == config.chain_id
             && challenge.selector.genesis == uca.genesis
@@ -2622,6 +2598,12 @@ impl<'a> ClientOwnerV1<'a> {
             .context(ClientFailureStage::ProofSigning)?;
         let (mapping, carrier_health) = carrier_health_offer(initial, mapping);
         let mut input = json!({"signature64":STANDARD.encode(signature)});
+        if lan_offer {
+            let tags = crate::asas_lan::offer(challenge.session);
+            if !tags.is_empty() {
+                input["onLinkScope"] = json!(tags);
+            }
+        }
         // A finished, unsuccessful STUN probe cannot contribute a later
         // address. Serve the queued read-only health request in this reply.
         // If still pending, preserve the later exchange on the same socket.
@@ -2662,6 +2644,14 @@ impl<'a> ClientOwnerV1<'a> {
             && response["service"] == serde_json::to_value(challenge.selector.service)?
             && response["device"] == serde_json::to_value(challenge.selector.device)?;
         ensure!(completion_matches, ClientFailureStage::CompletionBinding);
+        self.on_link = response.as_object_mut()
+            .and_then(|v| v.remove("onLinkEndpoint"))
+            .filter(|_| lan_offer)
+            .and_then(|value| value.as_str()?.parse().ok())
+            .filter(|addr| crate::asas_lan::on_link(*addr));
+        if self.on_link.is_some() {
+            eprintln!("ASAS on-link hint received");
+        }
         if mapping.is_none() {
             if let Some(obj) = response.as_object_mut() {
                 obj.remove("privateBinding");
@@ -2969,6 +2959,7 @@ impl<'a> ClientOwnerV1<'a> {
         let probe = async |recovery,
                            mut wake: tokio::sync::watch::Receiver<()>,
                            reuse: Option<(Self, bool, Value)>,
+                           offered_lan: Option<SocketAddr>,
                            source: Option<
             novovm_network::native_application::AuthenticatedApplicationPeerV1,
         >| {
@@ -3019,6 +3010,14 @@ impl<'a> ClientOwnerV1<'a> {
                         cfg.bind_address,
                         cfg.server_address,
                     );
+                    // Only reuse an authenticated receive path or this carrier's
+                    // fresh offer. A LAN tuple is not a signed public locator.
+                    let last_native = reuse.as_ref().and_then(|(old, _, _)| old.authenticated_udp_address());
+                    let mut lan = local_recovery_target(
+                        route.paired_lane && !route.published_native && route.paired_key.is_some(),
+                        cfg.bind_address, cfg.server_address, offered_lan, last_native,
+                        crate::asas_lan::on_link,
+                    );
                     let mut alternate = route.alternate_address.take().filter(|_| !returning);
                     let mut private_retry = false;
                     let mut private_hint = None;
@@ -3065,7 +3064,15 @@ impl<'a> ClientOwnerV1<'a> {
                         let socket = socket.into_std()?;
                         route.address = None;
                         route.expires = None;
-                        if cfg.bind_address.port() == 0 && cfg.bind_address.ip().is_unspecified() {
+                        // Reserve the old tuple until the fresh LAN source has
+                        // bound. Never feed late frames to the new handshake.
+                        if let Some(addr) = lan {
+                            flight.ipv4 = bind_lan_udp(addr).ok();
+                            if flight.ipv4.is_none() {
+                                lan = None;
+                            }
+                        }
+                        if lan.is_none() && cfg.bind_address.port() == 0 && cfg.bind_address.ip().is_unspecified() {
                             let replacement = novovm_network::novorudp::stun::replace_paired_path(
                                 &socket,
                                 || bind_asas_udp(SocketAddr::from(([0; 4], 0))),
@@ -3075,6 +3082,8 @@ impl<'a> ClientOwnerV1<'a> {
                             if let Some(candidate) = replacement {
                                 *private.lock().expect("private candidate") = Some(candidate);
                             }
+                        } else if lan.is_some() {
+                            drop(socket);
                         } else if let Some((addr, at, handoff)) =
                             novovm_network::novorudp::stun::refresh_paired_path(
                                 &socket,
@@ -3088,7 +3097,16 @@ impl<'a> ClientOwnerV1<'a> {
                             flight.ipv4 = Some(socket);
                         }
                     }
-                    if let Some((socket, addr, at, handoff)) =
+                    if let Some(addr) = lan {
+                        // NAT observations belong to another socket and must
+                        // never qualify this direct LAN connection.
+                        private.lock().expect("private candidate").take();
+                        alternate = displaced_dial_hint(addr, route.address, alternate);
+                        route.address = Some(addr);
+                        route.expires = None;
+                        immediate = true;
+                        eprintln!("ASAS on-link probe started");
+                    } else if let Some((socket, addr, at, handoff)) =
                         private.lock().ok().and_then(|mut v| v.take())
                     {
                         let remaining = paired::PRIVATE_TTL.saturating_sub(at.elapsed());
@@ -3516,7 +3534,7 @@ impl<'a> ClientOwnerV1<'a> {
             .map(|r| (r, wake.clone()));
         // The secondary connection owns an entire handshake and authenticated
         // packet lane. Keep it off the primary stream's Windows thread stack.
-        let mut promote = Box::pin(probe(recovery, wake, None, self.continuation_source()));
+        let mut promote = Box::pin(probe(recovery, wake, None, self.on_link, self.continuation_source()));
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some() && initial_spare.is_none();
         let mut ready = None;
@@ -3624,7 +3642,7 @@ impl<'a> ClientOwnerV1<'a> {
                         // A carrier request may have outlived the candidate. Keep
                         // the latest signed sequence and expiry across the retry.
                         // Move the same receiver back, preserving unseen changes without replay.
-                        promote.set(probe(Some(route), wake, None, self.continuation_source()));
+                        promote.set(probe(Some(route), wake, None, self.on_link, self.continuation_source()));
                         probing = true;
                         continue;
                     }
@@ -3632,7 +3650,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let native = Self {
                         link: direct.link, application: direct.application, login: direct.login,
                         readiness: Readiness::Udp(socket), pulse_timeout: direct.pulse_timeout,
-                        native_continuation: false, carrier_observer: None,
+                        native_continuation: false, on_link: None, carrier_observer: None,
                     };
                     standby = Some((std::mem::replace(self, native), route, wake));
                     watch.changed_path();
@@ -3798,7 +3816,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 Some(route),
                                 signal_tx.subscribe(),
                                 None,
-                                self.continuation_source(),
+                                self.on_link, self.continuation_source(),
                             ));
                             probing = true;
                             changes = 3;
@@ -3994,7 +4012,7 @@ impl<'a> ClientOwnerV1<'a> {
                         Some(route),
                         wake,
                         Some((old, retry_existing, worker)),
-                        self.continuation_source(),
+                        self.on_link, self.continuation_source(),
                     ));
                     probing = true;
                     changes |= 3;
@@ -4164,7 +4182,7 @@ impl<'a> ClientOwnerV1<'a> {
                         Some(route),
                         wake,
                         Some((old, false, worker)),
-                        self.continuation_source(),
+                        self.on_link, self.continuation_source(),
                     ));
                     probing = true;
                     watch.changed_path();
@@ -4515,6 +4533,23 @@ mod tests {
         ] {
             assert!(!queued_health(format!("{other}{text}").as_bytes()));
         }
+    }
+
+    #[test]
+    fn paired_lan_bootstrap_and_return_do_not_need_a_public_mapping() {
+        let last = SocketAddr::from(([192,168,8,7],5000));
+        let moved = SocketAddr::from(([192,168,8,8],5001));
+        let auto = SocketAddr::from(([0;4],0));
+        let pick = |paired, bind, fixed, hint, old| local_recovery_target(
+            paired, bind, fixed, hint, old, |_| true,
+        );
+        assert_eq!(pick(true,auto,None,Some(moved),None),Some(moved));
+        assert_eq!(pick(true,auto,None,None,Some(last)),Some(last));
+        assert_eq!(pick(true,auto,None,Some(moved),Some(last)),Some(moved));
+        assert_eq!(pick(true,auto,Some(last),Some(moved),None),None);
+        assert_eq!(pick(false,auto,None,Some(moved),Some(last)),None);
+        assert_eq!(pick(true,last,None,Some(moved),Some(last)),None);
+        assert_eq!(local_recovery_target(true,auto,None,None,Some(last), |_| false),None);
     }
 
     #[test]

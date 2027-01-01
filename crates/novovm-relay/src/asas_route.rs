@@ -220,6 +220,37 @@ impl NativeApplicationHandlerV1 for Handler {
         })
     }
 }
+/// Live bound sockets. Keep the primary port for old peers and the
+/// separately bound IPv4 socket for negotiated on-link hints.
+#[derive(Default)]
+pub struct ListenerAddresses {
+    primary: std::sync::OnceLock<std::net::SocketAddr>,
+    paired: std::sync::RwLock<Option<std::net::SocketAddr>>,
+}
+
+impl ListenerAddresses {
+    pub fn set_primary(&self, addr: std::net::SocketAddr) {
+        let _ = self.primary.set(addr);
+    }
+
+    pub fn set_paired(&self, addr: std::net::SocketAddr) {
+        if addr.is_ipv4() {
+            if let Ok(mut bound) = self.paired.write() {
+                *bound = Some(addr);
+            }
+        }
+    }
+
+    fn ipv4(&self) -> Option<std::net::SocketAddr> {
+        let primary = *self.primary.get()?;
+        if primary.is_ipv4() {
+            Some(primary)
+        } else {
+            *self.paired.read().ok()?
+        }
+    }
+}
+
 pub type ObservationAuthority = (
     (u64, [u8; 32], [u8; 32]),
     Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2>,
@@ -236,7 +267,7 @@ pub struct RouteDriverV1 {
     queue: mpsc::Receiver<Work>,
     available: Arc<AtomicBool>,
     login: Option<auth::LoginGate>,
-    listener_address: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
+    listener_address: Arc<ListenerAddresses>,
 }
 impl RouteDriverV1 {
     pub fn new(
@@ -350,7 +381,7 @@ impl RouteDriverV1 {
     pub fn binding(&self) -> novovm_network::novorudp::stun::Mapping {
         self.binding.clone()
     }
-    pub fn listener_address(&self) -> Arc<std::sync::OnceLock<std::net::SocketAddr>> {
+    pub fn listener_address(&self) -> Arc<ListenerAddresses> {
         self.listener_address.clone()
     }
     pub async fn run(&mut self) -> Result<()> {
@@ -403,7 +434,11 @@ impl RouteDriverV1 {
                 .then(|| input.as_object_mut()?.remove("compactChallenge"))
                 .flatten();
             let offer_catalog = native && format == Some(NATIVE_CATALOG_V2.into());
-            let compact = offer_catalog || format == Some(1.into());
+            let offer_lan = !native && format == Some(crate::asas_lan::CHALLENGE.into());
+            let compact = offer_catalog || offer_lan || format == Some(1.into());
+            let lan_scope = (operation == "login_complete" && !native)
+                .then(|| input.as_object_mut()?.remove("onLinkScope"))
+                .flatten();
             let continuity = operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -537,6 +572,8 @@ impl RouteDriverV1 {
                             )?;
                             if offer_catalog {
                                 response["nativeCatalog"] = NATIVE_CATALOG_V2.into();
+                            } else if offer_lan {
+                                response["onLinkVersion"] = 1.into();
                             }
                         }
                         if (resume || operation == "login_complete")
@@ -554,8 +591,19 @@ impl RouteDriverV1 {
                             if let Some(observe) = &mut self.observe_login {
                                 observe(work.peer.id(), work.peer.authenticated_udp_source());
                             }
-                            if let Some(port) = self.listener_address.get() {
+                            if let Some(port) = self.listener_address.primary.get() {
                                 attach_listener(&mut response, *port);
+                                // Private to this already-authorized carrier. Do not add
+                                // interface lists to worker, directory or subscription data.
+                                if let Some(endpoint) = lan_scope.as_ref().and_then(|scope| {
+                                    let local = self.listener_address.ipv4()?;
+                                    let ip = crate::asas_lan::listener_hint(
+                                        local, work.peer.session_id(), scope,
+                                    )?;
+                                    Some(std::net::SocketAddr::from((ip, local.port())))
+                                }) {
+                                    response["onLinkEndpoint"] = endpoint.to_string().into();
+                                }
                             }
                         }
                         if !initial {
@@ -701,7 +749,7 @@ impl RouteDriverV1 {
                                 }
                             }
                         }
-                        if let Some(port) = self.listener_address.get() {
+                        if let Some(port) = self.listener_address.primary.get() {
                             attach_listener(&mut value["ucaLogin"], *port);
                         }
                     }
@@ -765,6 +813,20 @@ impl RouteDriverV1 {
 #[cfg(test)]
 #[path = "asas_route_tests.rs"]
 mod tests;
+
+#[test]
+fn lan_uses_bound_companion_port_and_tracks_rebinding() {
+    let addresses = ListenerAddresses::default();
+    addresses.set_primary("[2001:db8::5]:55000".parse().unwrap());
+    assert!(addresses.ipv4().is_none());
+    let a = "192.168.7.1:51000".parse().unwrap();
+    let b = "10.0.2.2:51222".parse().unwrap();
+    addresses.set_paired(a);
+    assert_eq!(addresses.ipv4(), Some(a));
+    addresses.set_paired(b);
+    assert_eq!(addresses.ipv4(), Some(b));
+    assert_eq!(addresses.primary.get().unwrap().port(), 55000);
+}
 
 // Only authenticated peers receive a private overlay locator. Never export
 // host LAN addresses, interface lists or relay addresses to a directory.

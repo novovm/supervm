@@ -13,6 +13,8 @@ pub mod windows_owner_files;
 #[cfg(feature = "iroh-transport")]
 pub mod asas_client;
 #[cfg(feature = "iroh-transport")]
+mod asas_lan;
+#[cfg(feature = "iroh-transport")]
 pub mod asas_route;
 #[cfg(feature = "iroh-transport")]
 mod asas_sync;

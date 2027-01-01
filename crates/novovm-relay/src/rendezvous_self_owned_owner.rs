@@ -625,6 +625,7 @@ pub struct NativeListenerConfig {
 fn follow_paired_address(
     listener: &mut novovm_network::product_rendezvous_owned::NativeMailboxListenerV7,
     mut settings: NativeListenerConfig,
+    addresses: Option<Arc<novovm_relay::asas_route::ListenerAddresses>>,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Ok(name) = std::env::var("NOVONET_ASAS_PAIRED_PIPE") else {
@@ -648,7 +649,14 @@ fn follow_paired_address(
                 if updates.send((ip, tx)).await.is_err() {
                     return;
                 }
-                ok = matches!(rx.await, Ok(Ok(bound)) if bound.ip() == ip);
+                if let Ok(Ok(bound)) = rx.await {
+                    if bound.ip() == ip {
+                        if let Some(addresses) = &addresses {
+                            addresses.set_paired(bound);
+                        }
+                        ok = true;
+                    }
+                }
             }
             if pipe.write_all(&[u8::from(ok)]).await.is_err() {
                 return;
@@ -1368,7 +1376,7 @@ impl Owner {
         self,
         stop: Arc<AtomicBool>,
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
-        port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
+        port: Option<Arc<novovm_relay::asas_route::ListenerAddresses>>,
         resume: Option<tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>>,
         (observer_authority, owner_uca_number): (
             Option<novovm_relay::asas_route::ObservationAuthority>,
@@ -1500,10 +1508,13 @@ impl Owner {
                             match listener.enable_paired_ipv4(ip, ports.v4, handle) {
                                 Ok(local) => {
                                     dynamic_port = Some(local.port());
+                                    if let Some(addresses) = &port {
+                                        addresses.set_paired(local);
+                                    }
                                     #[cfg(windows)]
                                     if dual_selected && dynamic {
                                         if let Err(error) =
-                                            follow_paired_address(&mut listener, settings.clone())
+                                            follow_paired_address(&mut listener, settings.clone(), port.clone())
                                         {
                                             eprintln!("ASAS paired updates unavailable: {error}");
                                         }
@@ -1531,7 +1542,7 @@ impl Owner {
                         listener.set_return_paths(settings.return_paths.clone())?;
                     }
                     if let Some(port) = port {
-                        let _ = port.set(listener.route().address);
+                        port.set_primary(listener.route().address);
                     }
                     let _ = atomic(&config.root.join("asas-status.json"), serde_json::json!({
                         "version":1,"phase":"native_route_bound","remoteRouteReady":true,"inferenceVerified":false,
