@@ -1176,6 +1176,68 @@ async fn measure_binding(bind: SocketAddr) -> Option<MeasuredBinding> {
     Some((socket, addr, at, handoff))
 }
 
+// Per authenticated recovery loop. The first private exchange follows the
+// system route. Only a local opt-in can rotate later private UDP sockets;
+// TLS, discovery, explicit binds and application authorization stay unchanged.
+struct PrivateEgress {
+    attempt: Option<usize>,
+}
+
+impl PrivateEgress {
+    fn new(opt_in: bool, paired: bool, bind: SocketAddr, direct: Option<SocketAddr>) -> Self {
+        let adaptive =
+            opt_in && paired && bind.ip().is_unspecified() && bind.port() == 0 && direct.is_none();
+        Self {
+            attempt: adaptive.then_some(0),
+        }
+    }
+
+    fn unavailable(&mut self) {
+        if let Some(n) = self.attempt.as_mut() {
+            *n = n.wrapping_add(1);
+        }
+    }
+
+    // Alternate system and hardware. Rotate through eligible interfaces on
+    // successive physical turns, re-enumerating after network changes.
+    fn physical_turn(&self) -> Option<usize> {
+        self.attempt.filter(|n| n % 2 == 1).map(|n| n / 2)
+    }
+
+    fn bind(&self, addr: SocketAddr) -> std::io::Result<UdpSocket> {
+        self.bind_with(addr, |turn| {
+            #[cfg(windows)]
+            return bind_physical_ipv4_turn(None, turn, |ip| UdpSocket::bind((ip, 0)));
+            #[cfg(not(windows))]
+            {
+                let _ = turn;
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+        })
+    }
+
+    fn bind_with(
+        &self,
+        addr: SocketAddr,
+        hardware: impl FnOnce(usize) -> std::io::Result<UdpSocket>,
+    ) -> std::io::Result<UdpSocket> {
+        if addr == SocketAddr::from(([0; 4], 0)) {
+            if let Some(turn) = self.physical_turn() {
+                if let Ok(socket) = hardware(turn) {
+                    eprintln!("ASAS probe egress physical");
+                    return Ok(socket);
+                }
+                eprintln!("ASAS probe egress unavailable");
+            }
+        }
+        let socket = bind_asas_udp(addr)?;
+        if self.attempt.is_some() {
+            eprintln!("ASAS probe egress system");
+        }
+        Ok(socket)
+    }
+}
+
 // Explicit process-local physical egress. Never override an explicit bind,
 // silently fall back to a tunnel, or change the system forwarding table.
 fn bind_asas_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -1198,6 +1260,15 @@ fn bind_physical_ipv4<T: std::os::windows::io::AsRawSocket>(
 #[cfg(windows)]
 fn bind_physical_ipv4_for<T: std::os::windows::io::AsRawSocket>(
     destination: Option<SocketAddr>,
+    create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    bind_physical_ipv4_turn(destination, 0, create)
+}
+
+#[cfg(windows)]
+fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
+    destination: Option<SocketAddr>,
+    turn: usize,
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     use std::{io, net::Ipv4Addr};
@@ -1294,6 +1365,10 @@ fn bind_physical_ipv4_for<T: std::os::windows::io::AsRawSocket>(
             ip,
         )
     });
+    if !candidates.is_empty() {
+        let offset = turn % candidates.len();
+        candidates.rotate_left(offset);
+    }
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for (_, index, ip) in candidates {
         let socket = match create(ip) {
@@ -2873,6 +2948,14 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut paired_wake = reuse.is_none();
                     let mut pulses = pulse_tx.subscribe();
                     let mut repair = recovery::PairedRepair::default();
+                    let mut egress = PrivateEgress::new(
+                        cfg!(windows)
+                            && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
+                                == Some(std::ffi::OsStr::new("auto")),
+                        route.paired_key.is_some(),
+                        cfg.bind_address,
+                        cfg.server_address,
+                    );
                     let mut private_retry = false;
                     let mut private_hint = None;
                     // A retired peer may continue sending ciphertext. Reserve
@@ -3024,7 +3107,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 if let Some((next, at)) = paired::renew_private(
                                     &mut flight,
                                     cfg.bind_address,
-                                    bind_asas_udp,
+                                    |addr| egress.bind(addr),
                                     &refresh_tx,
                                 )
                                 .await?
@@ -3035,6 +3118,10 @@ impl<'a> ClientOwnerV1<'a> {
                                     route.expires =
                                         Some(wall_ms()?.saturating_add(ttl.as_millis() as u64));
                                     eprintln!("ASAS probe refreshed");
+                                } else {
+                                    // No usable private tuple. Leave the authenticated
+                                    // carrier in charge and wait for the next repair pulse.
+                                    egress.unavailable();
                                 }
                                 continue;
                             }
@@ -3132,6 +3219,11 @@ impl<'a> ClientOwnerV1<'a> {
                         };
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
+                                if flight.can_rebind()
+                                    && private_hint.is_some_and(|(peer, _, _)| peer == addr)
+                                {
+                                    egress.unavailable();
+                                }
                                 if std::mem::take(&mut private_retry) && flight.can_rebind() {
                                     // Both eligible failures end the previous flight.
                                     // Its delayed challenges must not enter the new
@@ -3142,7 +3234,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         if let Some((next, at)) = paired::renew_private(
                                             &mut flight,
                                             cfg.bind_address,
-                                            bind_asas_udp,
+                                            |addr| egress.bind(addr),
                                             &refresh_tx,
                                         )
                                         .await?
@@ -3159,6 +3251,7 @@ impl<'a> ClientOwnerV1<'a> {
                                             eprintln!("ASAS probe refreshed");
                                             continue;
                                         }
+                                        egress.unavailable();
                                         route.address = None;
                                         private_hint = None;
                                     }
@@ -4045,6 +4138,53 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[test]
+    fn private_egress_requires_local_opt_in_pair_and_automatic_route() {
+        let any = SocketAddr::from(([0; 4], 0));
+        let fixed = SocketAddr::from(([127, 0, 0, 1], 0));
+        let peer = SocketAddr::from(([192, 0, 2, 17], 3456));
+        for mut policy in [
+            PrivateEgress::new(false, true, any, None),
+            PrivateEgress::new(true, false, any, None),
+            PrivateEgress::new(true, true, fixed, None),
+            PrivateEgress::new(true, true, SocketAddr::from(([0; 4], 1267)), None),
+            PrivateEgress::new(true, true, any, Some(peer)),
+        ] {
+            policy.unavailable();
+            assert_eq!(policy.physical_turn(), None);
+        }
+    }
+
+    #[test]
+    fn private_egress_rotates_after_loss_and_survives_absent_hardware() {
+        let any = SocketAddr::from(([0; 4], 0));
+        let mut policy = PrivateEgress::new(true, true, any, None);
+        assert_eq!(policy.physical_turn(), None);
+        policy.unavailable();
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        let pinned = policy
+            .bind_with(local, |_| panic!("explicit address"))
+            .unwrap();
+        assert_eq!(pinned.local_addr().unwrap().ip(), local.ip());
+        let fallback = policy
+            .bind_with(any, |turn| {
+                assert_eq!(turn, 0);
+                Err(std::io::ErrorKind::AddrNotAvailable.into())
+            })
+            .unwrap();
+        assert_ne!(fallback.local_addr().unwrap().port(), 0);
+        policy.unavailable();
+        assert_eq!(policy.physical_turn(), None);
+        policy.unavailable();
+        let socket = policy
+            .bind_with(any, |turn| {
+                assert_eq!(turn, 1);
+                Ok(pinned)
+            })
+            .unwrap();
+        assert_eq!(socket.local_addr().unwrap().ip(), local.ip());
+    }
 
     #[test]
     fn catalog_handover_accepts_only_the_exact_desktop_read() {
