@@ -1,5 +1,15 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 UTC · R35 A → Y 单流失败对照，H31 状态尚未齐全
+
+接 9ea323ef 和 2502c532。A 3011000 在 R35 上使用 Y 301200 的原授权。只执行一次 15 秒上限的单流测试，原生进程退出使动态过滤器在第 3.957 秒删除，已独立复核无残留。自动接管未通过。下列时间均取自 Y，A 端耗时见原回执，不用两机时钟相减。
+
+- 07:46:14.787 Y 跟随收到 H31 头，SHA-256 113311ac1a372b0d8054589bc01b829f78799aeba0d8c9a03cc21bffc987a322，与四席回执一致。H31 状态根文件 18.499、左子节点 20.254、右子节点 59.044 才分别写入。对应窗口新增 35 份状态节点，末次 07:47:25.549。
+- 07:46:45.707–45.729 原备用检查时段 capabilities 在 authorization 被拒。自动重连 07:46:48.661 已有 udp-session-attached，48.662–48.681 login_begin 同样被拒，48.685 回包已排队。两次 authority 均从 read_latest_certified_device_grant 直接进入 rejected，未到 observed_current_grant。Y 端日志不单独标识被拒的 capabilities 载体，不能声称已在 443 上成功提供服务。
+- Y 原验权进程 87f3be32 及配置摘要核对一致。按该版本，background_follow 读取最新头。ApplicationGrantAccessV1::project 的记录页声明 may_delete，OwnedStateInput::capture 调用 capture_update_path_v1 同时读分支及其兄弟。该头的根分支位为 0，任一授权页都需要左右两子节点。两次验权时右子节点尚未落盘，已足以阻止验真。原进程将内部错误统一返回 published authority unavailable，A 收到 peer_rejected 后停止重连。此结论来自源码、已核头、节点文件时间和阶段日志，不是原日志输出了缺失的键。
+- A 手动连接一次后，Y 07:51:29.061 读到原授权，36.378 创建证明，36.478 验过，37.355 login_complete 通过，38.400 capabilities 成功，39.727 login_resume 通过，40.123 再次查询成功。A 点击至中继就绪 14.621 秒，同进程再过 2.584 秒切 UDP。六份聊天存档摘要一致。Y 测试前 21 个会话及 50 个任务的逐文件摘要均匹配，新增提交 0。
+- 后续需让最新状态缺页可以与明确拒绝区分，仅在状态补齐后重新读取并核验最新授权。不得沿用旧高度放行、把任意拒绝改为重试或重投任务。未再次断流、未改授权、未操作客户机。
+
 ## 2027-01-01 07:51 UTC · A R35 原授权手动恢复成功，随后同进程切 UDP
 
 接 9ea323ef，保留原断流接管失败结论。07:51:17.562 仍显示断开，无原生客户端、在途任务或自动重试。07:51:22.733 原桌面 26636 在 3011000 → Y 301200 原测试会话仅手动点击一次状态连接入口，未新增授权。新原生 PID 23704 于 22.998 开始发现，28.144–36.315 carrier login_begin 8.171 s，36.316–37.341 login_complete。37.353 path=relay，37.354 authenticated + ready，原生 14.356 s、点击至就绪 14.621 s。39.021–39.467 UDP login_resume，39.938 同 PID authenticated native-udp promoted，中继就绪至提升 2.584 s。该进程 TCP 443 Established。原会话 Remote connected、1081 仍可读，六份存档 SHA256 与原测试前一致。未发问、未重放、未再次阻断。此次是手动恢复后自动转 UDP，不能计为断流时自动接管。
