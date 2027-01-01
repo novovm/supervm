@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2027-01-01 02:41:56 UTC · 首笔状态复核，未见 H28
+
+UCA-status-20270101024156 原认证查询 A/B/C/D 48/93/32/40 ms，H27 五项同头，索引 27，H28 R0、pending 0，recovering 和 projection_failed 均 false。与 02:19:25 相比四席 rejected_inputs、apfl_rows、integer_rows、integer_plans 均保持 0。B/C 仍指向 A feae423c，Propose 等待首笔，未观察到提案、业务在途、执行失败或待写签票，网络待投递抽样 0。B 验证者自 02:18 UTC 至本次检查无新增 journal，C stderr 空，stdout 仅启动，跟链最高 27。
+
+2674b6fd 的 rpc/native_query.rs 71 返回 gossip_rejected，并非全链路逐笔拒绝记录。缺 A 机 02:41:12 UTC 前后受理日志和可关联的原交易 ID，无法判断是否在客户端或入池前失败。请 A 仅经 Git 提供该时间窗原有受理、拒绝及提案证据，不发正文。未操作钱包、未重投、未启停。勿由空池推断可重发。
+
 ### 2027-01-01 02:19 UTC · 9c4db871 付款前只读核对
 
 UCA-status-20270101021925 原认证 status，A/B/C/D 53/79/45/41 ms，四端 H27 索引 27，块、状态根、回执批次承诺、高度和状态版本一致，pending=0，recovering=false，projection_failed=false。B/C 进度均 H28 R0、提议席 A feae423c，Propose、business_active=false、pending_journal=null、outbox_pending=false，网络待投递抽样均 0。C waiting_for_first_work=true、timer_armed=false。B PID 586127、C PID 4524576，选版 V17，C 证书边界为 H28。C 认证头归档最高 27，未见 H28 终局或该笔 AOEM 提交证据。以上不能判定钱包确认或投递结果，不触发重投，不操作原钱包，不重启。
