@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 19:32 UTC · A 至 C 修复候选两次无直连提示复验
+
+R39 工作台 + 5c3c9570，3011000 原会话自动连接 3012400。两轮分别隔离 addr 和 previous，未手填地址。外层只采白名单计时与事件，以下为 A 端 UTC。route-ms 为原始阶段读数，不累加。
+
+- PID 3592，19:31:20.460 开始，paired-selection / verified-record 均 3109 ms，carrier-login 8371 ms。29.010 收到 on-link hint，29.013 启动 probe，29.020 中继认证就绪，工作台耗时 8566 ms，30.405 已认证 UDP 提升，间隔 1385 ms。
+- PID 21960，19:31:46.157 开始。目录 opened 2219 ms、missing 2514 ms，随后 paired-selection / verified-record 均 3193 ms，carrier-login 8420 ms。54.755 收到 on-link hint，54.756 启动 probe，54.762 中继认证就绪，工作台耗时 8621 ms，56.275 已认证 UDP 提升，间隔 1513 ms。
+- 两轮均观察到同 PID 已建立 TCP 443（提升后采样），新提示均匹配 C 局域网监听；各 9 次只读刷新成功，其中提升后各 8 次。未见 signed-cache / signed-uca 计时或上次 discovery 失败，先前首错仍保留。原提示逐件还原验哈希，六份会话 ID、消息及回执摘要一致。无故障注入、模型任务或手动重连。首次就绪仍超 3 秒。
+
 ## 2027-01-01 19:30 UTC · A → C 修复候选同进程恢复、443 接管与新端口 UDP 回切
 
 承接 4f80a6ec。R39 整包工作台模块搭配 5c3c9570 客户端 7088ff74，原配置、原会话，A 端 UTC，PID 22892。单独授权的本轮只执行一次。
