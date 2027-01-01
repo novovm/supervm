@@ -441,6 +441,7 @@ pub struct NativeLocatorDiscoveryV1 {
     #[serde(default)]
     pub https_nameservers: Vec<HttpsNameserverV1>,
     pub relays: Vec<String>,
+    #[serde(default)]
     pub seeds: Vec<NativeLocatorSeedV1>,
 }
 
@@ -916,6 +917,8 @@ impl NativeLocatorDiscoveryV1 {
             #[serde(default)]
             relays: Vec<String>,
             seeds: Vec<Seed>,
+            #[serde(default)]
+            discovery_peers: Vec<Seed>,
         }
         #[derive(Deserialize)]
         struct Seed {
@@ -932,7 +935,11 @@ impl NativeLocatorDiscoveryV1 {
                 && (1..=8).contains(&routes.seeds.len()),
             "installed discovery domain mismatch"
         );
-        self.validate()?;
+        self.validate_application_transport()?;
+        if self.seeds.is_empty() {
+            // Respect an explicit paired-only deployment.
+            return Ok(0);
+        }
         let mut updated = self.clone();
         let mut filled = 0;
         let mut matched = std::collections::BTreeSet::new();
@@ -984,22 +991,85 @@ impl NativeLocatorDiscoveryV1 {
                 .filter(|dns| dns.address == updated.nameserver)
                 .collect();
         }
+        // Only the pinned installed profile can supply additional introducers.
+        // A custom domain, bootstrap set or relay policy stays independent.
+        if matched.len() == updated.seeds.len()
+            && routes.seeds.len() == matched.len()
+            && routes.relays == updated.relays
+            && routes.nameserver == Some(updated.nameserver)
+        {
+            for peer in &routes.discovery_peers {
+                ensure!(
+                    peer.contact
+                        .direct
+                        .iter()
+                        .copied()
+                        .all(crate::endpoint_observation::is_public_observed_endpoint_v2),
+                    "nonpublic installed discovery peer"
+                );
+            }
+            filled += updated.include_discovery_peers(
+                routes.discovery_peers.into_iter().map(|p| (p.transport_key, p.contact)),
+            )?;
+        }
         updated.validate()?;
         *self = updated;
         Ok(filled)
     }
 
+    /// Include independent lookup contacts from an authenticated local profile.
+    /// They carry no observer role or authority to attest a UCA binding.
+    pub fn include_discovery_peers(
+        &mut self,
+        peers: impl IntoIterator<Item = (Vec<u8>, IrohAddressV1)>,
+    ) -> Result<usize> {
+        let mut next = self.clone();
+        for (transport_key, contact) in peers {
+            if let Some(existing) = next.seeds.iter().find(|s| {
+                s.transport_key == transport_key || s.contact.endpoint_key == contact.endpoint_key
+            }) {
+                ensure!(
+                    existing.transport_key == transport_key
+                        && existing.contact.endpoint_key == contact.endpoint_key,
+                    "conflicting discovery peer pins"
+                );
+                continue;
+            }
+            ensure!(next.seeds.len() < 8, "too many directory contacts");
+            next.seeds.push(NativeLocatorSeedV1 {
+                transport_key,
+                contact,
+                dynamic_probe: None,
+                observer_probe: None,
+            });
+        }
+        next.validate_application_transport()?;
+        let added = next.seeds.len() - self.seeds.len();
+        *self = next;
+        Ok(added)
+    }
+
     pub fn pins(&self) -> (u64, [u8; 32], [u8; 32]) {
         (self.chain_id, self.genesis, self.protocol)
     }
+    /// A directory read/write needs an actual target. A pre-existing
+    /// authenticated pairing can negotiate a fresh offer without any directory.
     pub fn validate(&self) -> Result<()> {
+        self.validate_application_transport()?;
+        ensure!(!self.seeds.is_empty(), "no directory contact configured");
+        Ok(())
+    }
+
+    /// Domain, relay and per-contact checks remain mandatory even if a
+    /// deployment only uses authenticated cache and pairing for rendezvous.
+    pub fn validate_application_transport(&self) -> Result<()> {
         ensure!(
             self.chain_id != 0
                 && self.genesis != [0; 32]
                 && self.protocol != [0; 32]
-                && (1..=8).contains(&self.seeds.len())
+                && self.seeds.len() <= 8
                 && !self.relays.is_empty(),
-            "explicit native discovery domain and bootstrap trust required"
+            "invalid native discovery domain or transport policy"
         );
         for seed in &self.seeds {
             ensure!(
@@ -3550,7 +3620,12 @@ mod tests {
                         .public_key()
                         .to_vec();
                     let mut race = discovery.clone();
+                    let live = race.seeds.remove(0);
                     race.seeds.insert(0, missing);
+                    assert_eq!(
+                        race.include_discovery_peers([(live.transport_key, live.contact)])?,
+                        1
+                    );
                     let selected = tokio::time::timeout(
                         Duration::from_secs(3),
                         race.lookup_unique_uca_record(scope, &device, position, |r| {
@@ -3691,6 +3766,57 @@ mod tests {
                 },
             }],
         })
+    }
+
+    #[test]
+    fn installed_peers_are_optional_pinned_introducers_only() -> Result<()> {
+        let base = pinned_discovery_fixture()?;
+        let mut peer = base.seeds[0].clone();
+        peer.transport_key[0] ^= 1;
+        peer.contact.endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[4; 32])
+            .verifying_key()
+            .to_bytes();
+        peer.contact.direct = vec!["8.8.8.8:42054".parse()?];
+        let apply = |saved: &mut NativeLocatorDiscoveryV1, peer: &NativeLocatorSeedV1| {
+            let mut bundle = serde_json::to_value(&base)?;
+            bundle["discovery_peers"] = serde_json::json!([peer]);
+            let bytes = serde_json::to_vec(&bundle)?;
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            saved.fill_installed_seed_routes(&bytes, &digest)
+        };
+        let mut saved = base.clone();
+        assert_eq!(apply(&mut saved, &peer)?, 1);
+        assert_eq!(apply(&mut saved, &peer)?, 0);
+        assert_eq!(saved.seeds.len(), 2);
+        let added = &saved.seeds[1];
+        assert_eq!(added.transport_key, peer.transport_key);
+        assert!(added.dynamic_probe.is_none() && added.observer_probe.is_none());
+
+        let mut custom = base.clone();
+        custom.nameserver = "1.1.1.1".parse()?;
+        assert_eq!(apply(&mut custom, &peer)?, 0);
+        let mut paired = base.clone();
+        paired.seeds.clear();
+        paired.validate_application_transport()?;
+        assert!(paired.validate().is_err());
+        assert_eq!(apply(&mut paired, &peer)?, 0);
+        assert!(paired.seeds.is_empty());
+
+        let mut rejected = base.clone();
+        let mut bad = peer.clone();
+        bad.transport_key.clone_from(&base.seeds[0].transport_key);
+        assert!(apply(&mut rejected, &bad).is_err());
+        bad = peer.clone();
+        bad.contact.endpoint_key = base.seeds[0].contact.endpoint_key;
+        assert!(apply(&mut rejected, &bad).is_err());
+        bad = peer.clone();
+        bad.contact.relays = vec!["https://unapproved.example.com/".into()];
+        assert!(apply(&mut rejected, &bad).is_err());
+        bad = peer;
+        bad.contact.direct = vec!["127.0.0.1:42054".parse()?];
+        assert!(apply(&mut rejected, &bad).is_err());
+        assert_eq!(rejected.seeds.len(), 1);
+        Ok(())
     }
 
     #[test]

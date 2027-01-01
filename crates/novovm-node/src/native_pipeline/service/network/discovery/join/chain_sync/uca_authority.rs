@@ -282,7 +282,7 @@ impl InstalledUcaAuthority {
             &identity,
             super::super::read_seeds(base, profile),
         )?;
-        let discovery = NativeLocatorDiscoveryV1 {
+        let mut discovery = NativeLocatorDiscoveryV1 {
             chain_id: profile.chain_id,
             genesis: profile.genesis,
             protocol: profile.protocol,
@@ -302,6 +302,13 @@ impl InstalledUcaAuthority {
                 })
                 .collect(),
         };
+        discovery.include_discovery_peers(
+            profile
+                .discovery_peers
+                .iter()
+                .filter(|p| p.transport_key.as_slice() != identity.public_key())
+                .map(|p| (p.transport_key.clone(), p.contact.clone())),
+        )?;
         let carrier = discovery.carrier_config()?;
         let pins = discovery.pins();
         let local = identity.public_key().to_vec();

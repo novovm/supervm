@@ -640,7 +640,9 @@ impl Node {
             move |scope| Box::pin(self.serve(scope, activate, publish, route)),
         );
         let publishing = async {
-            let Some((discovery, position)) = discovery else {
+            // No announcement targets is a paired-only service. The listener
+            // still owns fresh invitations and the authenticated UDP endpoint.
+            let Some((discovery, position)) = discovery.filter(|(d, _)| !d.seeds.is_empty()) else {
                 return std::future::pending::<Result<()>>().await;
             };
             // Publish only after the listener records its first serving state.

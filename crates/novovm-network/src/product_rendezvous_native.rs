@@ -870,7 +870,7 @@ impl NativeMailboxListenerV7 {
             self.application.is_some(),
             "discovery requires the owner's application route"
         );
-        config.validate()?;
+        config.validate_application_transport()?;
         if self.observation.is_none() {
             let pool = crate::discovery_control::ListenerObservers::new(self.bound_address);
             self.observers = Some(pool.clone());

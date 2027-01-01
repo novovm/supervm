@@ -204,6 +204,21 @@ impl ClientConfigV1 {
         }
     }
 
+    // A direct-only discovery peer must not turn off a previously paired
+    // carrier. Its lookup uses a separate scope in lookup_after_pairing_loss.
+    fn service_config(
+        &self,
+        discovery: &NativeLocatorDiscoveryV1,
+        paired: bool,
+        physical_only: bool,
+    ) -> Result<novovm_network::iroh_transport::IrohConfigV1> {
+        if paired && self.carrier_fallback {
+            discovery.carrier_config()?.with_relay_only()
+        } else {
+            self.directory_config(discovery, physical_only)
+        }
+    }
+
     // Directory queries may use a pinned direct contact even if every seed
     // also advertises a relay. A paired invitation still needs a relay-only
     // service scope and races its own independent directory lookup.
@@ -442,7 +457,7 @@ impl ClientConfigV1 {
             novovm_protocol::uca_number::parse_identity_number(number)?;
         }
         if let Some(discovery) = &self.discovery {
-            discovery.validate()?;
+            discovery.validate_application_transport()?;
             ensure!(
                 discovery.chain_id == self.chain_id
                     && self
@@ -652,6 +667,7 @@ struct NativeRecovery<'a> {
     address: Option<SocketAddr>,
     expires: Option<u64>,
     sequence: u64,
+    alternate_address: Option<SocketAddr>,
     paired_lane: bool,
     paired_key: Option<[u8; 32]>,
     published_native: bool,
@@ -982,6 +998,23 @@ fn preferred_direct_hint(path: &Path) -> Option<SocketAddr> {
     direct_hint(path).or_else(|| direct_hint(&path.with_extension("previous")))
 }
 
+// A previous authenticated dial may complete or release the cache while the
+// paired invitation is in flight. Read it once more after carrier admission.
+// Never replace a selected route or authorize a session from a local hint.
+fn paired_recovery_hint(
+    config: &ClientConfigV1,
+    device: &[u8],
+    cached: Option<SocketAddr>,
+    allow_recheck: bool,
+) -> Option<SocketAddr> {
+    cached.or_else(|| {
+        if !allow_recheck || config.server_address.is_some() {
+            return None;
+        }
+        preferred_direct_hint(&direct_hint_path(config, device)?)
+    })
+}
+
 fn direct_candidates(manual: Option<SocketAddr>, path: Option<&Path>) -> Vec<SocketAddr> {
     let mut addresses = Vec::new();
     for addr in [
@@ -1109,6 +1142,28 @@ fn same_authenticated_binding(previous: &Value, current: &Value) -> bool {
 
 // An authenticated service can also move between private overlay addresses.
 // Never derive an IP from a relay, nor accept an unauthenticated redirect.
+// The legacy nativePort describes the primary listener. An independently
+// bound IPv6 socket (or a NAT mapping) may have a different port. Never
+// replace an authenticated tuple outright with an unqualified port hint.
+fn listener_probe_order(previous: SocketAddr, login: &Value) -> (SocketAddr, Option<SocketAddr>) {
+    match moved_listener(previous, login) {
+        None => (previous, None),
+        Some(next) if login.get("nativeOverlayIp").is_some() => (next, None),
+        Some(next) if previous.is_ipv6() => (previous, Some(next)),
+        Some(next) => (next, Some(previous)),
+    }
+}
+
+// A reverse IPv4 probe can race a known-working dial tuple. Keep that
+// tuple as a single independent alternative, not as a new observation.
+fn displaced_dial_hint(
+    private: SocketAddr,
+    selected: Option<SocketAddr>,
+    alternate: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    selected.filter(|addr| *addr != private).or_else(|| alternate.filter(|addr| *addr != private))
+}
+
 fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr> {
     if login["status"] != "authenticated" {
         return None;
@@ -1647,11 +1702,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             // A first contact has no paired invitation. Keep the installed
             // directory's direct routes alongside its approved relay. The
             // service fallback below still binds its own relay-only carrier.
-            let settings = if paired.is_none() {
-                config.directory_config(discovery, physical_only)?
-            } else {
-                config.fallback_config(discovery)?
-            };
+            let settings = config.service_config(discovery, paired.is_some(), physical_only)?;
             #[cfg(windows)]
             let settings = {
                 let mut settings = settings;
@@ -1770,6 +1821,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     let route = paired.filter(|_| scope.is_relay_only()).map(|key| NativeRecovery {
                                         config: &config, identity: &identity, scope,
                                         address: Some(addr), expires: None, sequence: 0,
+                                        alternate_address: None,
                                         paired_lane: true, paired_key: Some(key), published_native: false,
                                     });
                                     return client.serve_io_upgrading(stdin, tokio::io::stdout(), route, None, startup)
@@ -1974,13 +2026,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 let route = current_pair.filter(|_| carrier.is_relay_only()).map(|key| NativeRecovery {
                                     config: &config, identity: &identity, scope: carrier,
                                     address: Some(addr), expires: Some(record.expires_at_ms), sequence: record.sequence,
+                                    alternate_address: None,
                                     paired_lane: false, paired_key: Some(key), published_native: true,
                                 });
                                 return client.serve_io_upgrading(stdin, tokio::io::stdout(), route, None, startup)
                                     .await.context(ClientFailureStage::Stdio);
                             }
                         };
-                        let mut moved = None;
+                        let mut recovery_hint = cached;
+                        let mut alternate_address = None;
                         let mut stdin = BufReader::new(tokio::io::stdin());
                         let mut startup = Startup::default();
                         // Continue the very same pending socket measurement. An
@@ -2007,7 +2061,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
                             // A port update is a probe hint, never a reason to hold up
                             // capabilities on an already authenticated connection.
-                            moved = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?));
+                            recovery_hint = paired_recovery_hint(
+                                &config, identity.public_key(), cached,
+                                invited && current_pair.is_some() && !dedicated,
+                            );
+                            if let (Some(prev), Some(login)) = (recovery_hint, client.login.as_ref()) {
+                                let (primary, alternate) = listener_probe_order(prev, login);
+                                recovery_hint = Some(primary);
+                                alternate_address = alternate;
+                            }
                         }
                         eprintln!("ASAS B transport selected: authorized-carrier-fallback");
                         client.carrier_observer = Some(path);
@@ -2017,7 +2079,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 config: &config,
                                 identity: &identity,
                                 scope,
-                                address: native.as_ref().map(|n| n.address).or(moved).or(cached),
+                                address: native.as_ref().map(|n| n.address).or(recovery_hint),
+                                alternate_address: if invited { alternate_address } else { None },
                                 expires: native.as_ref().map(|_| record.expires_at_ms),
                                 sequence: if invited { 0 } else { record.sequence },
                                 paired_lane: invited || (current_pair.is_some() && scope.is_relay_only() && native.is_none()),
@@ -2956,6 +3019,7 @@ impl<'a> ClientOwnerV1<'a> {
                         cfg.bind_address,
                         cfg.server_address,
                     );
+                    let mut alternate = route.alternate_address.take().filter(|_| !returning);
                     let mut private_retry = false;
                     let mut private_hint = None;
                     // A retired peer may continue sending ciphertext. Reserve
@@ -3029,6 +3093,13 @@ impl<'a> ClientOwnerV1<'a> {
                     {
                         let remaining = paired::PRIVATE_TTL.saturating_sub(at.elapsed());
                         if !remaining.is_zero() {
+                            alternate = if !returning && route.paired_lane
+                                && !route.published_native && route.expires.is_none()
+                            {
+                                displaced_dial_hint(addr, route.address, alternate)
+                            } else {
+                                None
+                            };
                             route.address = Some(addr);
                             route.expires =
                                 Some(wall_ms()?.saturating_add(remaining.as_millis() as u64));
@@ -3219,6 +3290,23 @@ impl<'a> ClientOwnerV1<'a> {
                         };
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
+                                // One alternate on silence only, never after an
+                                // authentication failure, expiry or withdrawal.
+                                if let Some(other) = alternate.take().filter(|_| {
+                                    route.paired_lane && !route.published_native && flight.can_rebind()
+                                }) {
+                                    // The new probe has no right to the old socket's
+                                    // NAT mapping, lease or partial handshake.
+                                    flight.ipv4 = None;
+                                    flight.handoff = None;
+                                    private_hint = None;
+                                    private_retry = false;
+                                    route.expires = None;
+                                    route.address = Some(other);
+                                    eprintln!("ASAS probe alternate dial hint");
+                                    immediate = true;
+                                    continue;
+                                }
                                 if flight.can_rebind()
                                     && private_hint.is_some_and(|(peer, _, _)| peer == addr)
                                 {
@@ -4669,6 +4757,26 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_listener_port_keeps_authenticated_udp_tuple() {
+        let login = json!({"status":"authenticated","nativePort":5001});
+        let v6 = "[2001:db8::1]:5100".parse().unwrap();
+        let v4 = "192.0.2.1:5200".parse().unwrap();
+        assert_eq!(
+            listener_probe_order(v6, &login),
+            (v6, Some("[2001:db8::1]:5001".parse().unwrap()))
+        );
+        assert_eq!(
+            listener_probe_order(v4, &login),
+            ("192.0.2.1:5001".parse().unwrap(), Some(v4))
+        );
+        assert_eq!(displaced_dial_hint(v4, Some(v6), None), Some(v6));
+        assert_eq!(displaced_dial_hint(v4, Some(v4), Some(v6)), Some(v6));
+        assert_eq!(displaced_dial_hint(v4, None, Some(v4)), None);
+        let denied = json!({"status":"denied","nativePort":5001});
+        assert_eq!(listener_probe_order(v6, &denied), (v6, None));
+    }
+
+    #[test]
     fn overlay_move_requires_authenticated_service_and_private_overlay_pair() {
         let old = "100.64.1.2:5000".parse().unwrap();
         let mut login =
@@ -4738,6 +4846,16 @@ mod tests {
         let mut direct = mixed.clone();
         direct.seeds[0].contact.relays.clear();
         assert!(!automatic.uses_relay_only_fallback(&direct));
+        // Adding an independent direct-only lookup must preserve an existing
+        // paired 443 scope; unpaired lookups can still contact it directly.
+        assert!(automatic.service_config(&direct, true, false)?.with_bind_address(bind).is_err());
+        assert!(automatic.service_config(&direct, false, false)?.with_bind_address(bind).is_ok());
+        let mut paired_only = automatic.clone();
+        paired_only.discovery.as_mut().unwrap().seeds.clear();
+        paired_only.validate()?;
+        assert!(paired_only.discovery.as_ref().unwrap().validate().is_err());
+        paired_only.discovery.as_mut().unwrap().genesis = [0; 32];
+        assert!(paired_only.validate().is_err());
         assert!(automatic
             .directory_config(&direct, true)?
             .with_bind_address(bind)
@@ -4797,6 +4915,15 @@ mod tests {
         assert_eq!(direct_socket_hint(&previous), Some((latest, None)));
         assert_eq!(direct_hint(&previous), Some(latest));
         assert_eq!(direct_candidates(Some(old), Some(&path)), vec![old, latest]);
+        // The first lookup had no address. Only a verified pairing may pick
+        // up a recovered hint, and not across device or service boundaries.
+        assert_eq!(paired_recovery_hint(&config, &[1], None, true), Some(old));
+        assert_eq!(paired_recovery_hint(&config, &[1], None, false), None);
+        assert_eq!(paired_recovery_hint(&config, &[2], None, true), None);
+        assert_eq!(paired_recovery_hint(&config, &[1], Some(latest), true), Some(latest));
+        let mut manual = config.clone();
+        manual.server_address = Some(latest);
+        assert_eq!(paired_recovery_hint(&manual, &[1], None, true), None);
         assert_eq!(direct_candidates(None, Some(&path)), vec![old, latest]);
         std::fs::remove_file(&path)?;
         assert_eq!(preferred_direct_hint(&path), Some(latest));

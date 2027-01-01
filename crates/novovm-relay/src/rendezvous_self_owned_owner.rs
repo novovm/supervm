@@ -1395,7 +1395,7 @@ impl Owner {
                 discovery.chain_id == config.chain_id,
                 "ASAS discovery chain does not match the enrolled owner"
             );
-            discovery.validate()?;
+            discovery.validate_application_transport()?;
             Some(discovery)
         } else {
             None
