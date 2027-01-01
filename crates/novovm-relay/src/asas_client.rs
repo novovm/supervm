@@ -513,10 +513,27 @@ struct Request {
 }
 impl Request {
     fn initial_health(&self) -> bool {
-        self.id == 0
-            && self.operation == "capabilities"
-            && self.input == json!({"subscribeChanges":1,"acceptEditsCapability":1})
+        self.id == 0 && self.catalog_read()
     }
+
+    // Selection, tool replies and private-binding exchanges are NOT plain
+    // catalog reads, even when carried by a capabilities envelope.
+    fn catalog_read(&self) -> bool {
+        self.operation == "capabilities" && self.input == catalog_subscription()
+    }
+}
+
+fn catalog_subscription() -> Value {
+    json!({"subscribeChanges":1,"acceptEditsCapability":1})
+}
+
+fn catalog_path_silent(
+    started: Instant,
+    last_authenticated: Option<Instant>,
+    now: Instant,
+    deadline: Duration,
+) -> bool {
+    now.saturating_duration_since(last_authenticated.unwrap_or(started).max(started)) >= deadline
 }
 
 // Inspect only a complete IPC frame already received during login_begin.
@@ -2532,6 +2549,19 @@ impl<'a> ClientOwnerV1<'a> {
     }
 
     pub(crate) async fn request(&mut self, operation: &str, input: Value) -> Result<Value> {
+        self.request_on_link(operation, input, None)
+            .await?
+            .context("missing ASAS response")
+    }
+
+    // None retires an unanswered subscription refresh on a silent native
+    // link. An authenticated reply or rejection always has precedence.
+    async fn request_on_link(
+        &mut self,
+        operation: &str,
+        input: Value,
+        standby_available: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Value>> {
         ensure!(
             [
                 "capabilities",
@@ -2574,7 +2604,8 @@ impl<'a> ClientOwnerV1<'a> {
         };
         let payload = serde_json::to_vec(&json!({"operation":operation,"input":input}))?;
         ensure!(payload.len() < IPC_LIMIT, "B request bound");
-        self.application.begin(&payload, Instant::now())?;
+        let started = Instant::now();
+        self.application.begin(&payload, started)?;
         // Admit the first flight before polling the link. Otherwise the first
         // poll only drains old traffic and the new job waits for a read/timer.
         // The application's sent flag still owns backpressure and deduplication.
@@ -2615,7 +2646,20 @@ impl<'a> ClientOwnerV1<'a> {
                         );
                     }
                 }
-                return Ok(value);
+                return Ok(Some(value));
+            }
+            if subscribe && standby_available.is_some_and(|flag| {
+                flag.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.pulse_timeout.is_some_and(|deadline| {
+                        catalog_path_silent(
+                            started,
+                            self.link.peer_last_authenticated(0),
+                            now,
+                            deadline,
+                        )
+                    })
+            }) {
+                return Ok(None);
             }
             tokio::select! {
                 result = self.readiness.progress(&mut peek) => { result?; },
@@ -3748,6 +3792,11 @@ impl<'a> ClientOwnerV1<'a> {
                 && (subscribed_worker.is_some()
                     || (can_overlap && request.input["subscribeChanges"] == 1))
                 && request.operation == "capabilities";
+            let refresh = subscribed_worker.is_some()
+                && standby.is_some()
+                && self.pulse_timeout.is_some()
+                && request.id != 0
+                && request.catalog_read();
             let mut params = request.input;
             let offered = if request.operation == "capabilities" {
                 if let Some(obj) = params.as_object_mut() {
@@ -3766,7 +3815,7 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some((_, addr, _, _)) = &offered {
                 params["privateBinding"] = addr.to_string().into();
             }
-            let mut value = if let Some(mut caps) = initial {
+            let response = if let Some(mut caps) = initial {
                 ensure!(
                     caps.is_object()
                         && caps.get("ucaLogin") == self.login.as_ref()
@@ -3778,9 +3827,14 @@ impl<'a> ClientOwnerV1<'a> {
                 caps["serverNodeId"] = self.link.peer_id(0)?.into();
                 caps["localNodeId"] =
                     peer_id_from_mldsa65_public_key_v1(self.link.local_identity()).into();
-                Ok(caps)
+                Ok(Some(caps))
             } else {
-                let original = self.request(&request.operation, params);
+                let available = std::sync::atomic::AtomicBool::new(refresh);
+                let original = self.request_on_link(
+                    &request.operation,
+                    params,
+                    refresh.then_some(&available),
+                );
                 tokio::pin!(original);
                 if let Some((spare, _, _)) = standby.as_mut() {
                     // Keep the standby pump advancing even during slow native
@@ -3807,6 +3861,7 @@ impl<'a> ClientOwnerV1<'a> {
                     tokio::select! {
                         response = &mut original => response,
                         lost = drain => {
+                            available.store(false, std::sync::atomic::Ordering::Relaxed);
                             let (_, route, wake) = standby.take().unwrap();
                             if lost.as_ref().is_err_and(standby_io_loss) {
                                 renew = Some((route, wake));
@@ -3823,6 +3878,49 @@ impl<'a> ClientOwnerV1<'a> {
                             original.await
                         }
                     }
+                }
+            };
+            let mut value = match response {
+                Ok(Some(value)) => Ok(value),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    // The original read is retired. Request the standby's own
+                    // current catalog, never forward an IPC frame or a task.
+                    ensure!(refresh, "invalid catalog handover");
+                    let (mut spare, route, wake) = standby.take().context("missing standby")?;
+                    let worker = subscribed_worker.clone().context("missing subscription")?;
+                    let expected = self.login.as_ref().context("missing native login")?;
+                    let actual = spare.login.clone().context("missing standby login")?;
+                    ensure!(
+                        same_authenticated_binding(expected, &actual),
+                        "standby identity mismatch"
+                    );
+                    let caps = tokio::time::timeout(
+                        self.pulse_timeout.context("missing pulse deadline")?,
+                        spare.request("capabilities", catalog_subscription()),
+                    )
+                    .await
+                    .context("standby catalog timeout")??;
+                    ensure!(
+                        standby_matches(expected, &actual, &worker, &caps),
+                        "standby catalog mismatch"
+                    );
+                    let old = std::mem::replace(self, spare);
+                    // Retire the old application stream including any late
+                    // answer. Only the socket may enter the existing probe.
+                    promote.set(probe(
+                        Some(route),
+                        wake,
+                        Some((old, false, worker)),
+                        self.continuation_source(),
+                    ));
+                    probing = true;
+                    watch.changed_path();
+                    trace = ActiveCarrierTrace::default();
+                    eprintln!("ASAS native idle deadline");
+                    eprintln!("ASAS B transport resumed: authenticated-carrier");
+                    output.write_all(b"{\"changed\":3}\n").await?;
+                    Ok(caps)
                 }
             };
             if request.operation == "capabilities" {
@@ -3873,6 +3971,48 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[test]
+    fn catalog_handover_accepts_only_the_exact_desktop_read() {
+        let mut frame = Request {
+            id: 7,
+            operation: "capabilities".into(),
+            input: json!({"acceptEditsCapability":1, "subscribeChanges":1}),
+        };
+        assert!(frame.catalog_read());
+        assert!(!frame.initial_health());
+        for name in [
+            "submit", "claude_input", "cancel", "result", "events", "login_resume",
+            "login_begin", "login_complete", "network_attach",
+        ] {
+            frame.operation = name.into();
+            assert!(!frame.catalog_read());
+        }
+        frame.operation = "capabilities".into();
+        for extra in ["claudeSelection", "privateBinding", "continuityOnly", "taskId"] {
+            frame.input = catalog_subscription();
+            frame.input[extra] = json!(1);
+            assert!(!frame.catalog_read());
+        }
+        frame.input = json!({"subscribeChanges":1});
+        assert!(!frame.catalog_read());
+    }
+
+    #[test]
+    fn refresh_waits_for_a_full_silent_period_since_request_or_peer_progress() {
+        let begin = Instant::now();
+        let interval = novovm_network::native_application::PULSE_INTERVAL;
+        let deadline = pulse_deadline(Some(interval.as_millis() as u64));
+        let started = begin + deadline;
+        let limit = started + deadline;
+        let late = started + interval;
+        for peer in [None, Some(begin), Some(started)] {
+            assert!(!catalog_path_silent(started, peer, limit - interval, deadline));
+            assert!(catalog_path_silent(started, peer, limit, deadline));
+        }
+        assert!(!catalog_path_silent(started, Some(late), limit, deadline));
+        assert!(catalog_path_silent(started, Some(late), late + deadline, deadline));
+    }
 
     #[cfg(windows)]
     #[test]
@@ -4941,6 +5081,15 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn b_sdk_uses_native_client_handshake_and_principal_free_stdio() -> Result<()> {
+        Box::pin(native_client_loopback(false)).await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unanswered_catalog_yields_after_negotiated_silence_on_native_link() -> Result<()> {
+        Box::pin(native_client_loopback(true)).await
+    }
+
+    async fn native_client_loopback(silent_refresh: bool) -> Result<()> {
         use crate::transport_identity::component_fixture::component_identity;
         use novovm_network::native_application::{
             ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationDispatcherV1,
@@ -4961,6 +5110,14 @@ mod tests {
                         request["operation"] == "capabilities" && request.get("peerId").is_none(),
                         "B envelope"
                     );
+                    if request["input"]["nativeIdlePulse"] == 1 {
+                        return Ok(serde_json::to_vec(&json!({
+                            "nativeIdlePulse":1,
+                            "nativeIdlePulseMs":novovm_network::native_application::PULSE_INTERVAL.as_millis(),
+                            "remoteRouteReady":true,
+                            "changeStream":1,
+                        }))?);
+                    }
                     Ok(serde_json::to_vec(
                         &json!({"version":2,"remoteRouteReady":true,"peerId":peer.id()}),
                     )?)
@@ -5011,6 +5168,7 @@ mod tests {
             bind_address: "127.0.0.1:0".parse()?,
             uca: None,
         };
+        let pause_loopback = std::cell::Cell::new(false);
         let server = async {
             // A rejected datagram before the first valid response must not
             // abort the still-current attempt or authorize a fallback.
@@ -5028,6 +5186,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(720)).await;
             delayed.send_to(b"NVHSHK03", remote)?;
             loop {
+                if pause_loopback.get() {
+                    // Keep the test socket open without producing replies or ICMP.
+                    std::future::pending::<()>().await;
+                }
                 let now = Instant::now();
                 let _ = link.poll(wall_ms()?, now, 64)?;
                 dispatcher.poll(&mut link, now, None)?;
@@ -5076,6 +5238,23 @@ mod tests {
                     "reachable native route must win even when backup is authorized"
                 );
                 assert_eq!(owner.authenticated_udp_address(), Some(address));
+                if silent_refresh {
+                    let standby = std::sync::atomic::AtomicBool::new(true);
+                    let caps = owner
+                        .request_on_link("capabilities", catalog_subscription(), Some(&standby))
+                        .await?
+                        .context("healthy catalog was retired")?;
+                    ensure!(caps["changeStream"] == 1, "missing subscription");
+                    let deadline = owner.pulse_timeout.context("no pulse deadline")?;
+                    pause_loopback.set(true);
+                    let start = Instant::now();
+                    let reply = owner
+                        .request_on_link("capabilities", catalog_subscription(), Some(&standby))
+                        .await?;
+                    ensure!(reply.is_none(), "silent refresh returned a response");
+                    ensure!(start.elapsed() >= deadline, "premature handover");
+                    return Ok(());
+                }
                 let (io, mut harness) = tokio::io::duplex(65536);
                 let (reader, writer) = tokio::io::split(io);
                 let serving = owner.serve_io(BufReader::new(reader), writer);
@@ -5106,7 +5285,8 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let budget = if silent_refresh { DEADLINE } else { Duration::from_secs(10) };
+        tokio::time::timeout(budget, async {
             tokio::select! { result = server => result, result = client => result }
         })
         .await??;
