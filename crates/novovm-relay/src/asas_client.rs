@@ -1413,8 +1413,51 @@ fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
 #[cfg(windows)]
 mod physical_relay;
 
-/// Start discovery only on silent retransmission or transport unavailability.
+// This marker is deliberately private to the pre-login selector. A valid
+// signed locator can run out while its carrier handshake is in flight.
+// A rejected invitation, failed transport auth or any UCA/stdio result must
+// never be classified as an expiring route.
+#[derive(Debug)]
+struct SelectionElapsed;
+impl std::fmt::Display for SelectionElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("signed selection elapsed before login")
+    }
+}
+impl std::error::Error for SelectionElapsed {}
+
+fn selection_live(now: u64, expires: u64) -> Result<()> {
+    ensure!(now < expires, SelectionElapsed);
+    Ok(())
+}
+
+async fn serve_with_selection_refresh<F: std::future::Future<Output = Result<()>>>(
+    mut attempt: impl FnMut() -> F,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut refreshed = false;
+    loop {
+        let result = attempt().await;
+        if !result.as_ref().is_err_and(|e| e.is::<SelectionElapsed>()) {
+            return result;
+        }
+        let elapsed = started.elapsed();
+        eprintln!("route-ms selection-expired={}", elapsed.as_millis());
+        if refreshed || elapsed >= DEADLINE {
+            return result.context(ClientFailureStage::Discovery);
+        }
+        // The previous scope has closed. Reuse the device and pairing, but
+        // obtain and authenticate a new offer. No IPC has been announced.
+        refreshed = true;
+        eprintln!("route-ms selection-refresh={}", elapsed.as_millis());
+    }
+}
+
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
+    serve_with_selection_refresh(|| serve_attempt(config)).await
+}
+
+async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
     config.validate().context(ClientFailureStage::Profile)?;
     let Some(discovery) = &config.discovery else {
         let client = ClientOwnerV1::connect(config).await?;
@@ -1823,10 +1866,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             }
                         }
                     };
-                    ensure!(
-                        wall_ms()? < record.expires_at_ms,
-                        ClientFailureStage::Discovery
-                    );
+                    selection_live(wall_ms()?, record.expires_at_ms)?;
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = if invited { None } else { novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)? };
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
@@ -1861,7 +1901,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         })
                     };
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
-                        ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
+                        selection_live(wall_ms()?, record.expires_at_ms)?;
                         // This is a different race from the cached invitation.
                         // Only a fully authenticated carrier can release this probe.
                         let mut discovered_flight = RecoveryFlight::default();
@@ -1911,7 +1951,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 if selected.is_some() { carrier_fallback_route(&config, &record)?; }
                                 selected
                             };
-                            ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
+                            selection_live(wall_ms()?, expires)?;
                             Ok(match selected {
                                 Some((stream, path, pending)) => (stream, path, Some(pending), expires),
                                 None => {
@@ -1950,7 +1990,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             let (stream, path, pending, expires) = carrier.observe_relay_failures(
                                 dial, |stage| eprintln!("route-ms service-home-{stage}={}", started.elapsed().as_millis())
                             ).await?;
-                            ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
+                            selection_live(wall_ms()?, expires)?;
                             eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                             let auth = ClientOwnerV1::connect_carrier(&config, &identity, stream, pending);
                             tokio::pin!(auth);
@@ -1968,10 +2008,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             Ok((client, path, expires))
                         };
                         let transport = paired::select_paths(probe, prepare).await?;
-                        ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
+                        selection_live(wall_ms()?, record.expires_at_ms)?;
                         let (mut client, path) = match transport {
                             paired::TransportChoice::Carrier((client, path, expires)) => {
-                                ensure!(wall_ms()? < expires, ClientFailureStage::Discovery);
+                                selection_live(wall_ms()?, expires)?;
                                 (client, path)
                             },
                             paired::TransportChoice::Native((mut client, addr)) => {
@@ -2068,10 +2108,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         )
         .await;
     let closed = if result.as_ref().is_err_and(|e| {
-        matches!(
-            e.downcast_ref::<ClientFailureStage>(),
-            Some(ClientFailureStage::Discovery)
-        )
+        e.is::<SelectionElapsed>()
+            || matches!(
+                e.downcast_ref::<ClientFailureStage>(),
+                Some(ClientFailureStage::Discovery)
+            )
     }) {
         endpoint.close_after_failed_selection().await
     } else if result.as_ref().is_err_and(|e| e.is::<IdleCarrierLost>()) {
@@ -4244,6 +4285,56 @@ impl<'a> ClientOwnerV1<'a> {
 mod tests {
     use super::*;
     use novovm_network::native_application::recovery::CACHED_OFFER_WINDOW;
+
+    #[tokio::test]
+    async fn elapsed_offer_during_carrier_setup_refreshes_before_only_login() -> Result<()> {
+        use std::cell::Cell;
+        let lookups = Cell::new(0);
+        let logins = Cell::new(0);
+        serve_with_selection_refresh(|| async {
+            let expiry = if lookups.get() == 0 { 100 } else { 200 };
+            lookups.set(lookups.get() + 1);
+            selection_live(99, expiry)?;
+            let _carrier = paired::select_paths(async { Ok(None::<()>) }, async { Ok(()) }).await?;
+            selection_live(100, expiry)?;
+            logins.set(logins.get() + 1);
+            Ok(())
+        })
+        .await?;
+        assert_eq!((lookups.get(), logins.get()), (2, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_selection_is_bounded_and_rejections_and_login_never_replay() {
+        let mut calls = 0;
+        let expired = serve_with_selection_refresh(|| {
+            calls += 1;
+            std::future::ready(selection_live(101, 100))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(public_failure_stage(&expired), "discovery");
+        for failure in [
+            ClientFailureStage::Discovery,
+            ClientFailureStage::Transport,
+            ClientFailureStage::LoginBegin,
+            ClientFailureStage::Stdio,
+        ] {
+            let mut failure = Some(failure);
+            calls = 0;
+            let result = serve_with_selection_refresh(|| {
+                calls += 1;
+                std::future::ready(Err(
+                    anyhow::Error::new(paired::RejectedInvitation).context(failure.take().unwrap())
+                ))
+            })
+            .await;
+            assert!(result.unwrap_err().is::<paired::RejectedInvitation>());
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn private_egress_requires_local_opt_in_pair_and_automatic_route() {
