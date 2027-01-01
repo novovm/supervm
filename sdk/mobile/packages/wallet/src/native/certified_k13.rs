@@ -371,9 +371,32 @@ pub fn export_prepared(
         &[u8],
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
+    export_prepared_with_stages(
+        resolver,
+        sessions,
+        prepared,
+        controller_public_key,
+        authorize,
+        payment_timer(),
+    )
+}
+
+/// Same signed export, with stage boundaries for hosts without stderr.
+/// The observer receives static labels only, never witness or packet bytes.
+pub fn export_prepared_with_stages(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    prepared: PreparedOfflinePayment<'_>,
+    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    authorize: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+    mut mark: impl FnMut(&'static str),
+) -> Result<Vec<u8>> {
     use novovm_exec::nov_payment_proof::{B2ControllerPaths, NovK13WalletApproval};
     use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
-    let mut mark = payment_timer();
     let PreparedOfflinePayment {
         public,
         profile: (rules, activation),
