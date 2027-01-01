@@ -532,7 +532,7 @@ fn virtual_nic_kernel_through_authenticated_link() -> Result<()> {
     use std::net::Ipv4Addr;
     let client_ip: Ipv4Addr = std::env::var("NOVONET_TEST_NIC_CLIENT")?.parse()?;
     let service_ip = Ipv4Addr::from(u32::from(client_ip).checked_add(1).context("bad address")?);
-    let pair = nic::Pair::new(client_ip, service_ip, 49190, 49191)?;
+    let pair = nic::Pair::test_kernel_pair(client_ip, service_ip)?;
     let asas = u64::from_be_bytes(*b"NVASAS01");
     let (mut server, mut client) =
         pair_with_lanes(|| dedicated_lanes(asas, DOMAIN, MAX_WIRE_BYTES * 2))?;

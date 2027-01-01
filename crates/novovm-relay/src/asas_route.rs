@@ -208,6 +208,11 @@ impl NativeApplicationHandlerV1 for Handler {
                 }
                 if let Err(error) = peer.local_nic_ready(false).await {
                     peer.retire_local_nic();
+                    // Only after the worker verified the current device grant.
+                    // A driver failure confers neither login nor application access.
+                    if peer.managed_nic_granted() {
+                        return Ok(serde_json::to_vec(&serde_json::json!({"networkAttached":0}))?);
+                    }
                     return Err(error);
                 }
             }

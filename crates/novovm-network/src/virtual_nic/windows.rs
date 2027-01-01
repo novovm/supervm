@@ -24,10 +24,21 @@ fn device(pair: Pair, client: bool) -> Result<tun_rs::SyncDevice> {
                         && u32::from(n.addr()) >> 2 != u32::from(ip) >> 2)),
         "interface or subnet conflict"
     );
-    let path = std::env::current_exe()?
-        .parent()
-        .context("missing installed runtime")?
-        .join("wintun.dll");
+    // Managed desktop clients never accept a DLL path from the renderer,
+    // the process environment, the profile, or a remote service.
+    let path = if pair.managed {
+        let root = windows_registry::LOCAL_MACHINE
+            .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion")?
+            .get_string("ProgramFilesDir")?;
+        let base = std::path::Path::new(&root);
+        ensure!(base.is_absolute(), "invalid system install root");
+        base.join(r"NOVONET\ASAS\Wintun\amd64\wintun.dll")
+    } else {
+        std::env::current_exe()?
+            .parent()
+            .context("missing installed runtime")?
+            .join("wintun.dll")
+    };
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -272,7 +283,7 @@ fn virtual_nic_windows_udp_roundtrip() -> Result<()> {
     use std::net::UdpSocket;
     let client: Ipv4Addr = std::env::var("NOVONET_TEST_NIC_CLIENT")?.parse()?;
     let service = Ipv4Addr::from(u32::from(client).checked_add(1).context("bad address")?);
-    let pair = Pair::new(client, service, 49190, 49191)?;
+    let pair = Pair::test_kernel_pair(client, service)?;
     let nic = device(pair, true)?;
     let start = Instant::now();
     let socket = loop {

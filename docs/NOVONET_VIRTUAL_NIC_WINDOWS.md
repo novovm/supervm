@@ -1,5 +1,45 @@
 # NOVONET virtual IPv4 interface — Windows x64 core candidate
 
+## R37 managed Windows pair · 2027-01-01 UTC
+
+Acode and ASAS can now read a host-managed pair for a dedicated, authenticated
+carrier. A shared UDP listener still serves native sessions without virtual
+IP forwarding. An unprovisioned machine does not require a driver. An active
+carrier is required even when an adapter is present. The adapter cannot
+recover a network on which all underlying paths have failed.
+
+On each approved x64 host an administrator can use
+[Set-AsasVirtualNic.ps1](../plugins/asas/service/windows/Set-AsasVirtualNic.ps1).
+
+1. Supply `-InstallRuntimeFrom` with a local folder containing the approved
+   AMD64 `wintun.dll` and `Wintun-LICENSE.txt`. Both hashes and the DLL signer
+   are checked. Files go under Program Files in `NOVONET/ASAS/Wintun/amd64`.
+2. Use `-Role client` on the desktop host and `-Role service` on the ASAS host.
+   Supply `-LocalPeer` and `-RemotePeer` using the two existing authenticated
+   transport IDs, in reverse order on the other machine. Never supply a seed,
+   secret or an account number. Choose one private unused /30 outside both
+   route tables and the carrier addresses. Supply the same `-ClientEndpoint`
+   and `-ServiceEndpoint` in IPv4 socket syntax at both ends. Reserve the first
+   host for the client and the second for the service. Check both with
+   `-WhatIf` first. Provision the service before the client.
+3. The host reads only its directional machine policy under
+   `HKLM\SOFTWARE\NOVONET\ASAS\VirtualNic\v1`. The legacy explicit
+   settings below remain exclusive. Only an already approved socket owner
+   with the necessary Windows rights can open the adapter. Never elevate
+   the desktop UI. The client and service must both complete a kernel
+   probe on the current binding to report virtual readiness. An unavailable
+   driver on a managed pair permits the normal authenticated application
+   path. Missing service admission or rejected device proof fails closed.
+4. To retire a policy use `-Remove` with its exact role and two IDs after
+   the original session closes. Removing a policy does not revoke a device.
+   No other pair, firewall rules, default route, DNS or UCA grants are changed.
+
+Local C qualification passed both Windows kernel roundtrips and the negative
+policy cases. This tested a scoped in-process pair. No two-host registry
+policy or service rollout is implied.
+
+## Historical baseline
+
 Base SUPERVM 06665d3b, AOEM-CODE e6449832 unchanged. This feature is off by default.
 The Windows endpoint uses a local Wintun driver. It has no separate network,
 control plane, login, DNS service, or peer discovery. No VPN account is needed.

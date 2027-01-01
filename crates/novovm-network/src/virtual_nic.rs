@@ -59,6 +59,8 @@ pub struct Pair {
     service: Ipv4Addr,
     client_port: u16,
     service_port: u16,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    managed: bool,
 }
 impl Pair {
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
@@ -76,6 +78,50 @@ impl Pair {
             .parse()
             .ok()?;
         Self::new(*client.ip(), *service.ip(), client.port(), service.port()).ok()
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn managed(&self) -> bool {
+        self.managed
+    }
+
+    /// Resolve a host-owned pair only for the actual two transport keys.
+    /// Explicit legacy provisioning remains exclusive, even if malformed.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub(crate) fn for_link(local: &str, remote: &str, client: bool) -> Option<Self> {
+        if [
+            "NOVONET_ASAS_NIC_PEER_ID",
+            "NOVONET_ASAS_NIC_CLIENT",
+            "NOVONET_ASAS_NIC_SERVICE",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        {
+            return Self::local_policy(remote);
+        }
+        let slot = policy_slot(local, remote, client)?;
+        let key = windows_registry::LOCAL_MACHINE
+            .open(r"SOFTWARE\NOVONET\ASAS\VirtualNic\v1")
+            .ok()?;
+        Self::managed_pair(&key.get_string(slot).ok()?)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn managed_pair(value: &str) -> Option<Self> {
+        let mut pair = parse_policy(value)?;
+        pair.managed = true;
+        Some(pair)
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn test_kernel_pair(client: Ipv4Addr, service: Ipv4Addr) -> Result<Self> {
+        if std::env::var_os("NOVONET_TEST_NIC_MANAGED").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            return Self::managed_pair(&format!("{client}:49190 {service}:49191"))
+                .ok_or_else(|| anyhow::anyhow!("invalid managed test pair"));
+        }
+        Self::new(client, service, 49190, 49191)
     }
 
     /// Both IPs are supplied by the local owner. A remote cannot assign routes.
@@ -98,6 +144,8 @@ impl Pair {
             service,
             client_port,
             service_port,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            managed: false,
         })
     }
 
@@ -129,12 +177,35 @@ impl Pair {
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn policy_slot(local: &str, remote: &str, client: bool) -> Option<String> {
+    fn key(id: &str) -> Option<&str> {
+        id.strip_prefix("novovm-mldsa65:").filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    }
+    let (local, remote) = (key(local)?, key(remote)?);
+    let role = if client { "client" } else { "service" };
+    (local != remote).then(|| format!("{role}.{local}.{remote}"))
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn parse_policy(value: &str) -> Option<Pair> {
+    use std::net::SocketAddrV4;
+    let (a, b) = value.split_once(' ')?;
+    let a = a.parse::<SocketAddrV4>().ok()?;
+    let b = b.parse::<SocketAddrV4>().ok()?;
+    Pair::new(*a.ip(), *b.ip(), a.port(), b.port()).ok()
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use windows::Adapter;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use windows::probe;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use windows::Adapter;
 
 pub(crate) fn frame(
     sid: [u8; 16],
@@ -183,6 +254,37 @@ mod tests {
         packet.swap(15, 19);
         packet.swap(21, 23);
         assert!(p.permits(&packet, false));
+    }
+
+    #[test]
+    fn local_policy_is_directional_and_scoped_to_both_keys() {
+        let a = format!("novovm-mldsa65:{}", "1a".repeat(32));
+        let b = format!("novovm-mldsa65:{}", "2b".repeat(32));
+        let slot = policy_slot(&a, &b, true).unwrap();
+        assert_eq!(
+            slot,
+            format!("client.{}.{}", "1a".repeat(32), "2b".repeat(32))
+        );
+        assert_ne!(slot, policy_slot(&a, &b, false).unwrap());
+        assert_ne!(slot, policy_slot(&b, &a, true).unwrap());
+        for bad in [&a, &b.to_uppercase(), &format!("{b}\\other"), ""] {
+            assert!(policy_slot(&a, bad, true).is_none());
+        }
+    }
+
+    #[test]
+    fn machine_policy_cannot_broaden_the_virtual_pair() {
+        assert!(parse_policy("172.22.4.1:4552 172.22.4.2:1234").is_some());
+        for bad in [
+            "0.0.0.0:0 0.0.0.0:0",
+            "172.22.4.1:1 172.22.4.6:2",
+            "172.22.4.1:1 172.22.4.2:2 extra",
+            "172.22.4.1:1 172.22.4.2:0",
+            "172.22.4.1:1 [::1]:2",
+            "8.8.8.1:1 8.8.8.2:2",
+        ] {
+            assert!(parse_policy(bad).is_none());
+        }
     }
 
     #[test]

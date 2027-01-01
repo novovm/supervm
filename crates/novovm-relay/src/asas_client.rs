@@ -760,6 +760,22 @@ fn probe_signed_route(
                 || (manual.is_none() && address.is_ipv4() && bind.port() == 0)))
 }
 
+// A reconnect after losing both carriers must not consume the old signed
+// locator instead of consulting the live pairing and the approved directories.
+// The direct address is still useful as a parallel, authenticated probe.
+fn rediscover_on_loss(requested: bool, explicit: Option<SocketAddr>, uca: bool) -> bool {
+    requested && explicit.is_none() && uca
+}
+
+fn reverse_subscription(input: &mut Value, native: bool) -> bool {
+    if native && matches!(input["initialHealth"].as_u64(), Some(1 | NATIVE_CATALOG_V2)) {
+        input["nativeReverseDial"] = 1.into();
+        input["separateUdpPulses"] = 1.into();
+        return true;
+    }
+    false
+}
+
 // The key comes from the separately verified pairing, never from a UDP
 // address. Only a cache hit skips the live directory/invitation race.
 fn cached_native_pair(
@@ -1342,8 +1358,19 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             }
         }
     }
+    let rediscover = rediscover_on_loss(
+        std::env::var_os("ACODE_ASAS_REDISCOVER_V1").as_deref() == Some(std::ffi::OsStr::new("1")),
+        config.server_address,
+        config.uca.is_some(),
+    );
+    if rediscover {
+        eprintln!("ASAS rediscovery after path loss");
+    }
     let mut resolved = if config.uca.is_some() && paired.is_none() && candidates.is_empty() {
+        // Retain its verified pair proof but never let a first-contact
+        // number lease replace a fresh recovery lookup.
         take_resolved_route(config, discovery, &identity, &mut paired)
+            .filter(|_| !rediscover)
     } else {
         None
     };
@@ -1364,7 +1391,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     }
     // Age is a scheduling hint only. An old private endpoint without recent
     // signed routing material need not block the start of discovery.
-    let race_stale = compact.is_some() || config.carrier_fallback
+    let race_stale = compact.is_some() || (rediscover && last.is_some()) || config.carrier_fallback
         && config.server_address.is_none()
         && last.is_some()
         && hint.as_ref().is_some_and(|p| {
@@ -1457,6 +1484,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     tokio::select! {
         biased;
         result = &mut probe => match result {
+            // Even a first-poll cache hit must keep the paired scope alive
+            // for standby admission. Never poll a completed flight twice.
+            Ok(path) if paired.is_some() => ready = Some(Ok(path)),
             Ok((mut client, addr)) => {
                 let (stdin, startup) = client.native_startup(config, &identity).await?;
                 client.remember_authenticated_native(config, identity.public_key());
@@ -1495,6 +1525,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     save_hint(path.clone(), &bytes);
                 }
             }
+        }
+        if rediscover || matches!(ready, Some(Ok(_))) {
+            // Keep the old hint available to independent readers. A verified
+            // live selection will supersede it after login.
+            return None;
         }
         std::fs::remove_file(path).ok()?;
         let record = decode_node_locator_v1(
@@ -2326,6 +2361,39 @@ impl<'a> ClientOwnerV1<'a> {
         Ok(serde_json::from_slice(&out)?)
     }
 
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    async fn attach_virtual_network(&mut self, service: &[u8], input: Value) -> Result<()> {
+        if !self.application.try_managed_nic(&mut self.link, service)? {
+            eprintln!("ASAS local optional adapter unavailable");
+            return Ok(());
+        }
+        eprintln!("ASAS network adapter open");
+        let peer = self.application.authenticated_peer()?.clone();
+        // Complete the one outstanding exchange even if the local kernel is
+        // unavailable. Never lose a denial or retry the request on another path.
+        let exchange = self.request("network_attach", input);
+        let probe = peer.local_nic_ready(true);
+        tokio::pin!(exchange, probe);
+        let (reply, proof) = tokio::select! {
+            biased;
+            // A denial or adapter-unavailable reply retires the probe immediately.
+            reply = &mut exchange => (reply?, None),
+            proof = &mut probe => (exchange.await?, Some(proof)),
+        };
+        if peer.managed_nic_granted() && reply == json!({"networkAttached":0}) {
+            peer.retire_local_nic();
+            eprintln!("ASAS local optional adapter unavailable");
+            return Ok(());
+        }
+        ensure!(reply == json!({"networkAttached":1}), "NIC admission failed");
+        match proof {
+            Some(result) => result?,
+            None => probe.await?,
+        }
+        eprintln!("ASAS network interface ready before login");
+        Ok(())
+    }
+
     async fn login_with_mapping(
         &mut self,
         config: &ClientConfigV1,
@@ -2368,19 +2436,12 @@ impl<'a> ClientOwnerV1<'a> {
                     .authenticates_mldsa65_key(&config.server_key),
                 "NIC service key mismatch"
             );
-            self.application
-                .open_local_nic(&mut self.link, &config.server_key)?;
-            eprintln!("ASAS network adapter open");
-            let peer = self.application.authenticated_peer()?.clone();
-            let (attached, ()) = tokio::try_join!(
-                self.request("network_attach", json!({
-                    "identity": uca.identity, "uca_number": number,
-                    "public_key": STANDARD.encode(key.public_key())
-                })),
-                peer.local_nic_ready(true)
-            )?;
-            ensure!(attached == json!({"networkAttached":1}), "NIC admission failed");
-            eprintln!("ASAS network interface ready before login");
+            // Keep the Windows packet-lane future off ordinary UDP login stacks.
+            let input = json!({
+                "identity": uca.identity, "uca_number": number,
+                "public_key": STANDARD.encode(key.public_key())
+            });
+            Box::pin(self.attach_virtual_network(&config.server_key, input)).await?;
         }
         let (reply, initial) = {
             let login = self.request("login_begin", begin);
@@ -2435,9 +2496,9 @@ impl<'a> ClientOwnerV1<'a> {
                 1
             }
             .into();
-            if fixed_subscription && matches!(self.readiness, Readiness::Udp(_)) {
-                input["nativeReverseDial"] = 1.into();
-                input["separateUdpPulses"] = 1.into();
+            // The initial V2 catalog also establishes a native subscription.
+            // Waiting for a later promotion left first-contact UDP one-way.
+            if reverse_subscription(&mut input, matches!(self.readiness, Readiness::Udp(_))) {
                 // Allow the new control frame to race the final response.
                 // It carries no authorization or subscription state.
                 self.application
@@ -2701,7 +2762,7 @@ impl<'a> ClientOwnerV1<'a> {
         input: R,
         output: W,
     ) -> Result<()> {
-        self.serve_io_upgrading(input, output, None, None, Startup::default())
+        Box::pin(self.serve_io_upgrading(input, output, None, None, Startup::default()))
             .await
     }
 
@@ -3272,8 +3333,9 @@ impl<'a> ClientOwnerV1<'a> {
         let mut initial_spare = recovery
             .filter(|r| r.can_reopen_standby() && matches!(self.readiness, Readiness::Udp(_)))
             .map(|r| (r, wake.clone()));
-        let promote = probe(recovery, wake, None, self.continuation_source());
-        tokio::pin!(promote);
+        // The secondary connection owns an entire handshake and authenticated
+        // packet lane. Keep it off the primary stream's Windows thread stack.
+        let mut promote = Box::pin(probe(recovery, wake, None, self.continuation_source()));
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some() && initial_spare.is_none();
         let mut ready = None;
@@ -3588,7 +3650,9 @@ impl<'a> ClientOwnerV1<'a> {
                 let decision = watch.native(
                     &mut self.application,
                     &mut self.link,
-                    recovery.filter(|r| r.paired_lane).map(|r| r.identity),
+                    // A signed public route may have a verified pairing too.
+                    // Only the private-binding probe needs paired_lane.
+                    recovery.filter(|r| r.paired_lane || r.paired_key.is_some()).map(|r| r.identity),
                     timeout,
                     io_failed,
                     standby_pulse,
@@ -4318,6 +4382,27 @@ mod tests {
         assert!(!promotion_fresh(true, Some(pulse), None));
         assert!(!promotion_fresh(true, Some(pulse), Some(pulse)));
     }
+    #[test]
+    fn fresh_discovery_is_scoped_to_automatic_uca_recovery() {
+        assert!(rediscover_on_loss(true, None, true));
+        assert!(!rediscover_on_loss(false, None, true));
+        assert!(!rediscover_on_loss(true, Some("192.168.8.9:9100".parse().unwrap()), true));
+        assert!(!rediscover_on_loss(true, None, false));
+    }
+
+    #[test]
+    fn initial_catalog_and_recovery_negotiate_reverse_only_on_udp() {
+        for (tag, udp, expected) in [
+            (NATIVE_CATALOG_V2, true, true), (1, true, true),
+            (NATIVE_CATALOG_V2, false, false), (1, false, false), (0, true, false),
+        ] {
+            let mut input = json!({"initialHealth":tag});
+            assert_eq!(reverse_subscription(&mut input, udp), expected);
+            assert_eq!(input["nativeReverseDial"] == 1, expected);
+            assert_eq!(input["separateUdpPulses"] == 1, expected);
+        }
+    }
+
     #[test]
     fn cache_offer_retries_before_discovery() {
         let budget = CACHED_OFFER_WINDOW;

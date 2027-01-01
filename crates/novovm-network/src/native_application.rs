@@ -379,6 +379,8 @@ pub struct AuthenticatedApplicationPeerV1 {
     changes: Arc<std::sync::atomic::AtomicU8>,
     recovery: Arc<std::sync::OnceLock<RecoveryNotice>>,
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    nic_owner: (String, bool),
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
     nic_grant: Arc<std::sync::OnceLock<(crate::virtual_nic::Pair, Vec<u8>)>>,
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
     nic_state: Arc<std::sync::OnceLock<tokio::sync::watch::Sender<Option<bool>>>>,
@@ -458,7 +460,7 @@ impl AuthenticatedApplicationPeerV1 {
     pub fn local_nic_configured(&self) -> bool {
         self.source.is_none()
             && self.is_current()
-            && crate::virtual_nic::Pair::local_policy(self.id()).is_some()
+            && crate::virtual_nic::Pair::for_link(&self.nic_owner.0, self.id(), self.nic_owner.1).is_some()
     }
 
     #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
@@ -468,7 +470,7 @@ impl AuthenticatedApplicationPeerV1 {
             "invalid NIC carrier identity"
         );
         let pair =
-            crate::virtual_nic::Pair::local_policy(self.id()).context("missing NIC policy")?;
+            crate::virtual_nic::Pair::for_link(&self.nic_owner.0, self.id(), self.nic_owner.1).context("missing NIC policy")?;
         self.nic_state
             .get_or_init(|| tokio::sync::watch::channel(None).0);
         ensure!(
@@ -476,6 +478,14 @@ impl AuthenticatedApplicationPeerV1 {
             "duplicate NIC grant"
         );
         Ok(())
+    }
+
+    /// Only a grant already matched against the two host-managed keys is
+    /// optional. A failed key check, missing grant or explicit legacy policy
+    /// is never treated as a driver availability failure.
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn managed_nic_granted(&self) -> bool {
+        self.is_current() && self.nic_grant.get().is_some_and(|(pair, _)| pair.managed())
     }
 
     /// Retire the adapter on rejected admission or a revoked application grant.
@@ -808,6 +818,8 @@ impl Binding {
             peer: AuthenticatedApplicationPeerV1 {
                 selected_path: Default::default(),
                 id: remote,
+                #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+                nic_owner: (local, role == NativeApplicationRole::Client),
                 session,
                 channel_binding: binding.finalize().into(),
                 pulse: Arc::default(),
@@ -1299,6 +1311,20 @@ impl NativeApplicationClientV1 {
             .poll_nic(link, NativeApplicationRole::Client, Instant::now());
         ensure!(self.binding.nic.is_some(), "local NIC unavailable");
         Ok(())
+    }
+
+    #[cfg(all(feature = "virtual-nic", windows, target_arch = "x86_64"))]
+    pub fn try_managed_nic(&mut self, link: &mut NativeObjectLink, key: &[u8]) -> Result<bool> {
+        let first = self.authenticated_peer()?.nic_grant.get().is_none();
+        match self.open_local_nic(link, key) {
+            Ok(()) => Ok(true),
+            Err(_) if first && self.binding.peer.managed_nic_granted() && self.binding.nic_attempted
+                && self.binding.nic.is_none() => {
+                self.binding.peer.retire_local_nic();
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Arm a passive responder only for the original authenticated peer.
