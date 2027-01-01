@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 2027-01-01 · 9a62033a 钱包端部署与只读验证
+
+仅本机受保护 Windows 钱包使用，节点与移动端未换库。AOEM 9a62033a，aoem-ffi Release locked offline，关闭默认特性，启用 nov-b2-wallet,mldsa。核心 SHA256 5e50874452cc8467c04e3e27b4aa8ecae5c86c863ab943cd7cde6e68a4fdc9bc。实载能力与上一版逐字段相同。原计时钱包绑定新库，同一 H30 认证头两张输出分别在独立进程回读成功，26967、25144 ms。只读报价通过，未将报价当作签付。A/B/C/D 只读查询分别 43、61、35、41 ms，索引均 30，业务待处理 0。逐席重启仍由 UCA 端按原分工回传，禁止在有付款待处理时切换。
+
+PKL110 的 org.novochat.app 193 ARM64 包内 libaoem_ffi.so SHA256 96134ff77f49215b54eb3fae286ac7bf339ec750637eb5f22cf34c52821a1c83。NOVOCHAT dc56a4e 的 wallet_private_payment.rs 仍要求 requires_b2_grant，移动端需按同仓 UCA_B2_PAYMENT_HANDOFF.md 接单件控制者签付及恢复，不能用桌面回执代替实机支付。
+
 ## 2027-01-01 · H30 实付与 UCA 逐席恢复基线
 
 受限用户钱包基线 a6d177b4 含 0dd58360，EXE SHA256 A32A3CDEF5C3099FA10DF29D61BAEC2E2BB00DDE06BC9FFE6B4C7B41A2677DC4，AOEM 51078523 原库。首次只读联系人检查因脚本残留前一高度而拒绝，去掉残留后重新比对认证父头六项。新付款经本人确认一次，未重投原交易。H30 块 232672c50a378b38780efece8b8510f3e9f0a29301040238be57f4fff71f6c02，根 8d4cec56ca3b18eccfd32b63da8ffdbb597564140ba55d9a250284ab4aa66be8，状态版本 31。A/B/C/D 分别读到索引 30、业务待处理 0。四份 activation-anchor 均与原独立跟链已验原件逐字节相等，SHA256 45fef7f20b2d6791baf45dbf0af7a7324fa7958d4c7f1615bb6f2120a118f336。实收与找零新进程独立回读 25760/25790 ms。原输入再读返回已花，rc 1，33732 ms。个人收支及交易号仅留本机。
