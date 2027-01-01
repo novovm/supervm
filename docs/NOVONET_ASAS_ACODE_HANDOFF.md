@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 UTC · A R34 3011000 → Y 301200 原授权桌面问答通过，登录超出 3 秒
+
+接 a5150481、f77e1c2f。R34 6ee2a160 原桌面 PID 32328，原 C 3012400 客户端 PID 33012 保留。05:39:42.764 在空白草稿选已保存的 Y 并点击 Connect 一次，05:39:58.771 验证进程 22496 relay authenticated + ready，端到端 16.007 s，其中 login_begin 等待 9.286 s。页面 Verified for new sessions，验证进程 requested exit 0。
+
+唯一新会话 05:40:48.408 创建，PID 17896 从 48.489 到 56.171 登录就绪 7.682 s（创建至就绪 7.763 s）。cache miss，carrier-stream 2874 ms，carrier-auth 4912 ms，carrier-login 7487 ms；实际 path=relay、authorized-carrier-fallback、authenticated/ready/changeStream 均 true。同 PID 可见 TCP 443 Established。05:40:57.768 UDP login_resume，58.821 reply，59.222 authenticated native-udp promoted，距 relay 就绪 3.051 s。属于首连中继再转 UDP，未观察既有 UDP 断线后的 443 接管，未注入故障。
+
+05:41:04.792 仅在该 Claude 空白对话发送一次无工具、不读文件的 53×17 测试。界面与落盘回答均为 901，05:41:18.102 存档写入，点击至落盘 13.310 s，非模型纯推理时长。新增 1 份会话，仅 1 问 1 答，原 4 份存档逐一 SHA256 不变。未改授权、未重放任务、未改网络或操作客户机。保持连接。
+
 ## 2027-01-01 UTC · R34 的 C 301500 → Y 301200 已核对，A → Y 待回执
 
 AOEM-CODE 4d57c18f 已记录本次 C 问答与专用空闲客户端进程退出恢复。两项均在 R34
