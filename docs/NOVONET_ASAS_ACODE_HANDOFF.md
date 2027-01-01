@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-01 10:49 UTC · A R36 → Y 同进程中继接管和 UDP 自动回切通过
+
+接 7be19357。机主在 A 直接确认，核 ZIP 与清单、1053 文件。空闲退出 R35 后 10:47:49.182 UTC 启动 R36 一次，实跑桌面 18764、原生 21732，客户端 1296d8fbfd473311e1537c2f230e104df062caaa7cc47a17d8cf55999d9d7241，工作台 e49e8c1dbaac862b1bfaa6899d6b70e17bbeabc99449e60f1401082b6ee19a20。10:47:56.088 进入 Claude，3011000 → Y 301200 原会话自动恢复，未点 Connect。56.492 发现，59.190 native-udp authenticated ready，原生 2.698 s，进入 Claude 至就绪 3.102 s，进程启动至就绪 10.008 s（含模式选择）。10:48:04.024 备用已认证，TCP 443 Established。
+
+仅一次 A 端独占应用 IPv4 UDP 五元组动态过滤，10:48:36.081 生效，42.104 native idle deadline（+6.023 s），42.623 asas-resumed authorized-carrier-fallback authenticated=true changeStream=true（检测后 519 ms、断流后 6.542 s），42.634 asas-carrier-path relay、asas-change bits=3。阻断期间同 PID 的 TCP 443 Established，原会话仍显示 Remote connected 和旧回答。只读成功依据为 91c024ac asas_client.rs 的接管前 capabilities 与订阅校验及实际恢复事件，未另发业务，A 日志未单列服务端请求回执。未观察到授权同步中重试分支。
+
+10:48:51.088 删除并关闭动态会话均返回 0，实际 15.007 s。51.099、57.880、10:49:20.702 独立复查均无残留。51.678 UDP login_resume，52.057 reply，52.835 asas-promoted native-udp authenticated=true changeStream=true，解除后 1.747 s。原 PID 21732 全程未变，无人工重连或再次注入。六份原会话 ID 和消息摘要跨版本全部匹配，演练前后六份文件 SHA256 均未变，原答复 1081 可读，保持在线。未重新授权、重放任务、提问或操作客户机。
+
 ## 2027-01-01 UTC · R36 内部验收，A 3011000 → Y 301200 仅一次单流断开待回执
 
 接 13ecb750、9ea323ef、2502c532。SUPERVM 91c024ac，AOEM-CODE 3647a3e2。Y 读取最新已认证状态时，只有完整跟随目录中必需节点尚未落盘才返回同步中。未取得有效授权前不处理业务。Acode 遵循原生恢复计划重试验权，明确拒绝、退出或切换终止原重试。不重放任务和输入，不重复授权或注册。旧版客户端不具备这项恢复能力。定向回归验权 1 项和原生 43 项通过，另 5 项忽略。桌面连接与会话 74 项、升级清单 9 项通过。
