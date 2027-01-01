@@ -418,6 +418,54 @@ impl InstalledUcaAuthority {
         Ok(result)
     }
 
+    /// Resolve an issued identity's unspent reward without exporting mobile
+    /// keys. The protected wallet still signs the view and verifies the packet.
+    pub fn certified_reserved_reward(
+        &self,
+        reviewed: &[u8],
+    ) -> Result<(
+        novovm_protocol::native_economics::reward::RewardContext,
+        [u8; 32],
+    )> {
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(head.deferred_capable, "deferred enrollment not active");
+        let signed = SignedEconomicEnrollmentV1::decode(reviewed)?;
+        let (_, binding) = signed.check_shape()?;
+        ensure!(
+            (binding.chain_id, binding.genesis) == self.domain,
+            "wrong enrollment domain"
+        );
+        let position = self
+            .first_enrollment_origin(reviewed)?
+            .context("identity not finalized")?;
+        ensure!(position.height <= head.point.height, "future reservation");
+        let (pin, prior_count) =
+            paid_enrollment::settlement::reserved_rank(reviewed, position, |k| {
+                read_state_value(&nodes, head.point.state_root, k)
+            })?;
+        paid_enrollment::PaidEnrollment::verify_for_export(
+            &self.facade,
+            reviewed,
+            binding,
+            position.height,
+        )?;
+        ensure!(
+            self.current_economic_state()?.0.point == head.point,
+            "reward parent changed"
+        );
+        Ok((
+            novovm_protocol::native_economics::reward::RewardContext {
+                chain: self.domain.0,
+                genesis: self.domain.1,
+                parent: head.point.state_root,
+                position,
+                prior_count,
+                treasury: signed.treasury_account,
+            },
+            pin,
+        ))
+    }
+
     /// Resolve the reward for the first command of the next block. A wallet
     /// cannot choose an arbitrary parent, ordinal or treasury controller.
     pub fn with_reviewed_enrollment_reward<T>(
