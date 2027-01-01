@@ -1000,6 +1000,43 @@ fn preferred_direct_hint(path: &Path) -> Option<SocketAddr> {
     direct_hint(path).or_else(|| direct_hint(&path.with_extension("previous")))
 }
 
+// Keep the two-line .addr readable by older clients. This optional companion
+// only ranks an existing hardware address for the exact authenticated tuple.
+// It is never a source of peer addresses, local permissions or login state.
+#[cfg(any(windows, test))]
+fn egress_hint_key(path: &Path, peer: SocketAddr, port: u16, ip: std::net::Ipv4Addr) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"asas-bound-egress-v1")
+        .chain_update(path.file_stem().unwrap_or_default().as_encoded_bytes())
+        .chain_update(peer.to_string())
+        .chain_update(port.to_be_bytes())
+        .chain_update(ip.octets())
+        .finalize()
+        .into()
+}
+
+#[cfg(any(windows, test))]
+fn cached_egress_hint(
+    path: &Path,
+    peer: SocketAddr,
+    port: u16,
+    policy: &PrivateEgress,
+) -> Option<[u8; 32]> {
+    use std::io::Read;
+    if policy.attempt.is_none() || port < 1024 || !peer.is_ipv4()
+        || !novovm_network::endpoint_observation::is_public_observed_endpoint_v2(peer)
+    {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    let mut file = std::fs::File::open(path.with_extension("egress")).ok()?;
+    if file.metadata().ok()?.len() != bytes.len() as u64 {
+        return None;
+    }
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 // A previous authenticated dial may complete or release the cache while the
 // paired invitation is in flight. Read it once more after carrier admission.
 // Never replace a selected route or authorize a session from a local hint.
@@ -1265,6 +1302,17 @@ struct PrivateEgress {
 }
 
 impl PrivateEgress {
+    fn configured(config: &ClientConfigV1, paired: bool) -> Self {
+        Self::new(
+            cfg!(windows)
+                && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
+                    == Some(std::ffi::OsStr::new("auto")),
+            paired,
+            config.bind_address,
+            config.server_address,
+        )
+    }
+
     fn new(opt_in: bool, paired: bool, bind: SocketAddr, direct: Option<SocketAddr>) -> Self {
         let adaptive =
             opt_in && paired && bind.ip().is_unspecified() && bind.port() == 0 && direct.is_none();
@@ -1558,15 +1606,32 @@ async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
     let probe_key = identity.clone();
     let mut cached_flight = RecoveryFlight::default();
     if race_stale && config.bind_address.is_ipv4() && config.bind_address.port() == 0 {
-        if let Some((_, Some(port))) = direct_hint_path(config, identity.public_key())
-            .as_deref()
-            .and_then(direct_socket_hint)
+        let cached_path = direct_hint_path(config, identity.public_key());
+        if let Some((_peer, Some(port))) = cached_path.as_deref().and_then(direct_socket_hint)
             .filter(|(peer, _)| peer.is_ipv4() && Some(*peer) == last)
         {
+            #[cfg(windows)]
+            let prior = cached_path.as_deref().and_then(|path| {
+                let policy = PrivateEgress::configured(config, paired.is_some());
+                cached_egress_hint(path, _peer, port, &policy).map(|key| (path, key))
+            });
             cached_flight.ipv4 = novovm_network::novorudp::stun::bind_after_restart(
                 config.bind_address,
                 Some(port),
                 |bind| {
+                    #[cfg(windows)]
+                    if let Some((path, key)) = prior.filter(|_| bind.port() == port) {
+                        // Re-enumerate eligible NICs, never bind a raw cached IP.
+                        // A changed network or busy port falls back to normal selection.
+                        if let Ok(socket) = bind_physical_ipv4_for(last, |ip| {
+                            if egress_hint_key(path, _peer, port, ip) != key {
+                                return Err(std::io::ErrorKind::AddrNotAvailable.into());
+                            }
+                            UdpSocket::bind((ip, port))
+                        }) {
+                            return Ok(socket);
+                        }
+                    }
                     #[cfg(windows)]
                     if bind.ip().is_unspecified()
                         && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
@@ -2318,6 +2383,22 @@ impl<'a> ClientOwnerV1<'a> {
             None
         };
         remember_socket(config, device, addr, local);
+        #[cfg(windows)]
+        if let (Some(port), Some(path)) = (local, direct_hint_path(config, device)) {
+            let companion = path.with_extension("egress");
+            if let Ok(SocketAddr::V4(src)) = socket.local_addr() {
+                if !src.ip().is_unspecified()
+                    && PrivateEgress::configured(config, true).attempt.is_some()
+                    && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr)
+                {
+                    save_hint(companion, &egress_hint_key(&path, addr, port, *src.ip()));
+                } else if companion.is_file() {
+                    // A subsequent system-routed win supersedes an old NIC hint
+                    // even when Windows reused the very same local port.
+                    let _ = std::fs::remove_file(companion);
+                }
+            }
+        }
     }
 
     async fn connect_carrier(
@@ -3043,14 +3124,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut paired_wake = reuse.is_none();
                     let mut pulses = pulse_tx.subscribe();
                     let mut repair = recovery::PairedRepair::default();
-                    let mut egress = PrivateEgress::new(
-                        cfg!(windows)
-                            && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref()
-                                == Some(std::ffi::OsStr::new("auto")),
-                        route.paired_key.is_some(),
-                        cfg.bind_address,
-                        cfg.server_address,
-                    );
+                    let mut egress = PrivateEgress::configured(cfg, route.paired_key.is_some());
                     // Only reuse an authenticated receive path or this carrier's
                     // fresh offer. A LAN tuple is not a signed public locator.
                     let last_native = reuse.as_ref().and_then(|(old, _, _)| old.authenticated_udp_address());
@@ -4334,6 +4408,41 @@ mod tests {
             assert!(result.unwrap_err().is::<paired::RejectedInvitation>());
             assert_eq!(calls, 1);
         }
+    }
+
+    #[test]
+    fn cached_egress_needs_the_exact_authenticated_tuple_and_opt_in() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("asas-egress-{}.addr", rand::random::<u64>()));
+        let other = path.with_file_name("another-peer.addr");
+        let peer = SocketAddr::from(([8, 8, 8, 8], 45001));
+        let local = std::net::Ipv4Addr::new(192, 168, 44, 10);
+        let any = SocketAddr::from(([0; 4], 0));
+        let auto = PrivateEgress::new(true, true, any, None);
+        let saved = egress_hint_key(&path, peer, 45678, local);
+        assert_eq!(cached_egress_hint(&path, peer, 45678, &auto), None);
+        let companion = path.with_extension("egress");
+        save_hint(companion.clone(), &saved);
+        assert_eq!(cached_egress_hint(&path, peer, 45678, &auto), Some(saved));
+        assert_ne!(saved, egress_hint_key(&other, peer, 45678, local));
+        assert_ne!(saved, egress_hint_key(&path, peer, 45679, local));
+        assert_ne!(saved, egress_hint_key(&path, peer, 45678, [192, 168, 44, 11].into()));
+        assert_ne!(saved, egress_hint_key(&path, SocketAddr::new(peer.ip(), 45002), 45678, local));
+        for disabled in [
+            PrivateEgress::new(false, true, any, None),
+            PrivateEgress::new(true, false, any, None),
+            PrivateEgress::new(true, true, any, Some(peer)),
+            PrivateEgress::new(true, true, SocketAddr::new(local.into(), 0), None),
+        ] {
+            assert_eq!(cached_egress_hint(&path, peer, 45678, &disabled), None);
+        }
+        assert_eq!(cached_egress_hint(&path, SocketAddr::new(local.into(), 45001), 45678, &auto), None);
+        assert_eq!(cached_egress_hint(&path, peer, 80, &auto), None);
+        for size in [0, 31, 33] {
+            save_hint(companion.clone(), &vec![1; size]);
+            assert_eq!(cached_egress_hint(&path, peer, 45678, &auto), None);
+        }
+        std::fs::remove_file(companion)?;
+        Ok(())
     }
 
     #[test]
