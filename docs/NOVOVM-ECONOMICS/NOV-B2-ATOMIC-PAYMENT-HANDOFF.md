@@ -12,6 +12,8 @@
 
 两笔原报价均为容量 16，AOEM 51078523 对应 K16。确认到封包 23312 和 24138 ms 含钱包检查、出证、自验、签名与持久化，无历史分段日志，不能归成单项出证时间。历史 SUPERVM 577aca89e 的 MOBILE-PK.md 记录 PKL110 K11 账户证明与预生成参数，采用不同关系且未上链。AOEM c9d54127 只复用现有 Android 公开生成元折叠，Windows K16 单次对照该步骤 1528.906 → 547.615 ms，未换现役制品，未验整笔加速。后续使用原 AOEM_HALO2_GPU_PROFILE 与 AOEM_HALO2_IPA_PROFILE 分段，只在另行授权的新付款记录耗时，不得重发这两笔。
 
+Windows 受保护付款路径的八段本地计时已接入。Release windows-b2 定向 cargo check 通过，未换库、未签投。AOEM f8f05fbc 记录 PKL110 K16 单独 IPA 开启耗时 6200.471 ms、开启验真 495.687 ms，未复用前一阶段的商表。原手机 android-msm-quotient-reuse-reversed.stages 首组 K15 历史记录中，完整出证 25162.527 ms，商多项式 8964.378 ms、置换 5524.078 ms、见证 5210.782 ms、IPA 开启 3174.285 ms，另计自验 233.150 ms。两组均不能拆分历史 H28/H29 Windows 实付的总时长。后续仅在获准的全新付款中采集同一会话分段。
+
 ## 2027-01-01 · D 原库追齐 H29，单席冷启完成
 
 D 原 PID 53264 末帧 04:03:23 UTC H27，stderr 首因 rendezvous service has expired，original node drained: Ok(())，rc 文件空，未据此推断退出码。核无进程、原库锁及 49594 释放，原 LocalService 9c4db871 run --site existing 仅分开日志，PID 72856 自动追至 H29；三席认证、空闲、无待写后原控制器 received/drained，自然退出释放锁及端口，冷启一次 PID 77376。06:17:05 UTC 冷启前后六项相等：29 / block 36c018782801ba5b685237352e3c06b579d46d1df379941d32a1016eca387dbd / root d7a024b8780d27120fdfaead3c4cc0f85436de4518fb5441ea2ba5d0f22d288c / receipt 84e5219ba41ddf984b95d5350c36c97bc42ceda109af9605bb393c8824a4db54 / version 30 / decision be651e7f5becf271165949cb02347c5a26395067486bcb17c4dc7cc208623935。索引、持久决议、归档投影均29，A/B/C 已认证 72929/46540/9455 us，pending/失败/待投递均0，H30 R0，正常准入。D 未单独采到 H28 六项，未独立导出两高度证明或逐笔已花标记；上游 H28.proof 与钱包已花拒绝见下，不以同根代替独立查验。无重投、代签、回退。原发现租约失效原因仍需跟进。

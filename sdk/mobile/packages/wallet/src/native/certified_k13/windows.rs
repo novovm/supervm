@@ -940,6 +940,7 @@ fn export_to_slot(
     let parent = resolver.verified_payment_parent(&prepared.public)?;
     let keys = Keys::open(dir, runtime, &prepared, true)?;
     approve(prepared.intent, &prepared.public)?;
+    let mut mark = payment_timer();
     let retained = keys.slot.with_extension("payment");
     let statement = keys.slot.with_extension("statement");
     let (chain, genesis, account, controller) = (
@@ -957,6 +958,7 @@ fn export_to_slot(
             protected_outputs.extend_from_slice(output.recovery_ciphertext);
         }
     }
+    mark("prepare_retention");
     let raw = export_prepared(
         resolver,
         sessions,
@@ -1000,11 +1002,13 @@ fn export_to_slot(
             Ok(signature)
         },
     )?;
+    let mut mark = payment_timer();
     let saved = store_windows(&retained, &raw)?;
     ensure!(saved.as_slice() == raw, "retained B2 payment conflict");
     if review.is_some() {
         retire_continuation(&keys.slot)?;
     }
+    mark("store_packet");
     Ok((keys.slot, raw, parent))
 }
 

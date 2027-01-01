@@ -347,6 +347,17 @@ fn verify_input(
     witness.verify_input_custody(public.chain_id, &public.genesis)
 }
 
+fn payment_timer() -> impl FnMut(&'static str) {
+    let mut start = std::env::var_os("AOEM_HALO2_GPU_PROFILE").map(|_| std::time::Instant::now());
+    move |stage| {
+        if let Some(last) = &mut start {
+            let us = last.elapsed().as_micros();
+            eprintln!("[nov-wallet] stage={stage} elapsed_us={us}");
+            *last = std::time::Instant::now();
+        }
+    }
+}
+
 /// One controller signs the exact B2 payment. The node verifies that signature
 /// outside Halo2 and derives the public key reference for the same proof.
 pub fn export_prepared(
@@ -362,6 +373,7 @@ pub fn export_prepared(
 ) -> Result<Vec<u8>> {
     use novovm_exec::nov_payment_proof::{B2ControllerPaths, NovK13WalletApproval};
     use novovm_protocol::{private_nov_b2 as b2, private_nov_k13::statement};
+    let mut mark = payment_timer();
     let PreparedOfflinePayment {
         public,
         profile: (rules, activation),
@@ -409,17 +421,20 @@ pub fn export_prepared(
     let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
     let message = statement(&public, &policy, controller_public_key)?;
     resolver.verify_private_spend_profile(&public, rules, activation)?;
+    mark("pre_sign_checks");
     let signature = Zeroizing::new(authorize(
         controller_public_key,
         b2::PAYMENT_CONTEXT,
         &message,
     )?);
+    mark("authorize_and_reserve");
     resolver.verify_private_spend_profile(&public, rules, activation)?;
     let approval = NovK13WalletApproval {
         intent,
         public_key: controller_public_key,
         signature: &signature,
     };
+    mark("post_sign_checks");
     let proof = sessions.prover.prove_wallet_relation(
         &public,
         fee,
@@ -428,6 +443,7 @@ pub fn export_prepared(
         &input,
         Some(&controller_paths),
     )?;
+    mark("aoem_prove_and_self_verify");
     let bytes = PrivateNovTransactionV1 {
         public,
         proof: &proof,
@@ -444,7 +460,9 @@ pub fn export_prepared(
             && sessions.verifier.verify_b2_at(&tx, &policy, depth)? == message[64..],
         "B2 signed export differs"
     );
+    mark("encode_and_independent_verify");
     resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
+    mark("final_parent_check");
     Ok(bytes)
 }
 
