@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "iroh-transport")]
 use crate::{
     mailbox_rpc::{
         MailboxRejectionV1 as Rejection, MailboxReplyV1 as Reply, MailboxRequestV1 as Request,
@@ -8,6 +9,7 @@ use crate::{
 };
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(feature = "iroh-transport")]
 fn request(write: u8) -> Request {
     Request::EndpointDeliverV1 {
         mailbox: [1; 32],
@@ -36,6 +38,7 @@ fn handler(calls: Arc<AtomicUsize>) -> EndpointDeliveryHandlerV1 {
     })
 }
 
+#[cfg(feature = "iroh-transport")]
 #[tokio::test]
 async fn endpoint_routes_are_capability_checked_generation_owned_and_never_write_sqlite(
 ) -> Result<()> {
@@ -164,6 +167,41 @@ fn endpoint_registration_is_bounded_and_dropping_frees_capacity() -> Result<()> 
     Ok(())
 }
 
+// Exercise the native registry without importing the optional RPC transport.
+#[tokio::test]
+async fn native_delivery_keeps_other_grants_live_after_withdrawal() -> Result<()> {
+    let registry = EndpointDeliveryRegistryV1::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first = registry.register_grant([1; 32], [2; 32], handler(calls.clone()))?;
+    let previous = registry.register_grant([1; 32], [3; 32], handler(calls.clone()))?;
+    let current = registry.register_grant([1; 32], [3; 32], handler(calls.clone()))?;
+    drop(previous);
+    drop(first);
+    let delivery = || EndpointDeliveryRequestV1 {
+        mailbox: [1; 32],
+        object: [3; 32],
+        ciphertext: vec![7; 24],
+        expires: 100,
+    };
+    assert!(matches!(
+        registry.deliver(&[2; 32], delivery()).await?,
+        EndpointDeliveryResultV1::Rejected
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        registry.deliver(&[3; 32], delivery()).await?,
+        EndpointDeliveryResultV1::Delivered { .. }
+    ));
+    drop(current);
+    assert!(matches!(
+        registry.deliver(&[3; 32], delivery()).await?,
+        EndpointDeliveryResultV1::Unavailable
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[cfg(feature = "iroh-transport")]
 #[tokio::test]
 async fn independent_writers_use_one_destination_and_withdraw_separately() -> Result<()> {
     let temp = tempfile::tempdir()?;
