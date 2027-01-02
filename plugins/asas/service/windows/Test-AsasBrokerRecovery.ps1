@@ -7,7 +7,7 @@ $fn = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefin
 . ([scriptblock]::Create($fn.Extent.Text))
 $watch = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-BrokerGone'},$true)
 . ([scriptblock]::Create($watch.Extent.Text))
-foreach ($name in 'Get-AsasFailure','Get-RouteRecoveryReason','Test-RouteIdle') {
+foreach ($name in 'Read-BrokerPid','Get-BrokerProcess','Get-AsasFailure','Get-RouteRecoveryReason','Test-RouteIdle') {
     $fn = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -21,6 +21,17 @@ try {
     if (!(Restore-BrokerLock $path)) { throw 'clean' }
     [IO.File]::WriteAllText($path,'{"pid":'+$PID+'}')
     if ((Test-BrokerGone $path $true) -or (Restore-BrokerLock $path)) { throw 'live' }
+    $writer = [IO.File]::Open($path,'Open','Write','ReadWrite, Delete')
+    try {
+        $live = Get-BrokerProcess $path
+        if (!$live -or $live.Id -ne $PID -or (Test-BrokerGone $path $true) -or (Restore-BrokerLock $path)) {
+            throw 'live writer must remain observable and exclusively owned'
+        }
+        if (Get-RouteRecoveryReason $report ([datetime]::UtcNow) "$path.missing" $true $live) {
+            throw 'lock disappearance alone must not recycle a known running broker'
+        }
+        $live.Dispose()
+    } finally { $writer.Dispose() }
     $started = [datetime]::UtcNow.AddMinutes(-1)
     foreach ($body in @(
         '{',

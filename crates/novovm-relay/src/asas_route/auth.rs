@@ -201,6 +201,8 @@ impl Authority {
         )?;
         pinned(&config.config, &config.config_sha256, 4 * 1024 * 1024)?;
         let mut command = Command::new(&config.executable);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, keep private IPC
         command
             .arg(&config.config)
             .arg("--asas-authority")

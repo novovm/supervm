@@ -31,6 +31,30 @@ protocol, negotiated project tools, approvals, and desktop mappings.
 These are development contracts, not a claim of completed cross-device delivery.
 Native host and synchronization instructions: [ASAS plugin](../README.md).
 
+### Windows desktop tray
+
+For an existing ASAS profile on a Windows x64 desktop, build the tray with
+`windows/Build-AsasTray.ps1 -OutputDirectory <release-directory>`. Use the
+matching `novovm-rendezvous-service.exe` in that directory. The tray uses
+PowerShell 7 installed under Program Files and the existing native route script.
+Start `AsasTray.exe "<profile-root>" <physical-adapter-guid> [alternate-ipv4-guid]`
+from a shortcut. Leave the profile's registration, transport pins and task
+directory in place. Stop any older launcher for this same profile first.
+
+Right-click the blue A in the notification area. **停止服务** waits for active
+tasks to finish and stops this profile. **启动服务** resumes it. **退出 ASAS**
+also removes the tray icon. Starting the shortcut again after exit resumes
+the original profile. The tray does not install a logon task or change firewall
+rules. Running the script without the tray retains its existing service mode.
+
+On the managed path, the tray owns the supervisor input pipe. The supervisor
+owns a separate per-launch, current-user pipe for the network host. Closing
+these handles signals shutdown. An unexpected worker exit triggers recovery
+without resending tasks. Check `diagnostics/native-address.log` for the
+observed broker PID and exit code. A route exit code belongs to the host.
+A prior status file can outlive its process, so confirm the live owner and
+fresh readiness before reporting service health.
+
 Claude's SDK `AskUserQuestion` can reach the project user when the client admits
 `user_question` and the worker advertises `claudeUserQuestions: 1`. The same task
 and call IDs bind the question and answer in plan and development modes. The

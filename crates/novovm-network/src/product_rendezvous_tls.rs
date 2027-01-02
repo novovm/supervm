@@ -76,10 +76,7 @@ impl TlsMailboxListenerV1 {
     ) -> Result<Self> {
         let scope_stop = stop.clone();
         let mut scope = TlsScopeV1::new_owned_continuous_v1(seed, move || {
-            ensure!(
-                !scope_stop.load(Ordering::Acquire),
-                "service stopped by owner"
-            );
+            ensure!(!scope_stop.load(Ordering::Acquire), OwnerStopped);
             Ok(())
         })?
         .with_connection_limit(usize::from(max_connections))?;

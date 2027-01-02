@@ -120,6 +120,34 @@ mod windows {
             .build()?
             .block_on(owner.run(stop))
     }
+    // A per-launch, current-user pipe belongs to the Windows ASAS supervisor.
+    // Closing it requests the same drain as SCM Stop, including on parent loss.
+    // Manual stop therefore needs no network command, PID file or saved token.
+    async fn supervise_asas(path: &std::path::Path, name: &std::ffi::OsStr) -> Result<()> {
+        use super::rendezvous_self_owned_owner::{Config, Owner};
+        use tokio::io::AsyncReadExt;
+        let name = name.to_str().context("ASAS lifetime pipe")?;
+        ensure!(
+            name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid ASAS lifetime pipe"
+        );
+        let mut lifetime = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(format!(r"\\.\pipe\novonet-asas-life-{name}"))?;
+        let config = Config::load(path)?;
+        let owner = Owner::open(config, false, None)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let serving = owner.run(stop.clone());
+        tokio::pin!(serving);
+        let mut byte = [0u8; 1];
+        tokio::select! {
+            result = &mut serving => result,
+            _ = lifetime.read(&mut byte) => {
+                stop.store(true, Ordering::Release);
+                serving.await
+            }
+        }
+    }
+
     fn service_main(_: Vec<OsString>) {
         let _ = run_service();
     }
@@ -341,6 +369,13 @@ mod windows {
         }
         if args[0] == "--foreground" && args.len() == 2 {
             return execute_owned(&path, Arc::new(AtomicBool::new(false)), false, None);
+        }
+        if args[0] == "--supervised-asas" {
+            ensure!(args.len() == 3, "ASAS lifetime pipe required");
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(supervise_asas(&path, &args[2]));
         }
         if args[0] == "--check" {
             ensure!(args.len() == 2, "check arguments");

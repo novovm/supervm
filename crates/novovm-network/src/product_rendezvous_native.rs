@@ -372,7 +372,7 @@ pub(super) async fn serve_carrier_with_application(
         "native carrier and mailbox signer differ"
     );
     let check = || {
-        ensure!(!stop.load(Ordering::Acquire), "service stopped by owner");
+        ensure!(!stop.load(Ordering::Acquire), super::OwnerStopped);
         authority()
     };
     check()?;
@@ -1029,7 +1029,7 @@ impl NativeMailboxListenerV7 {
             ..
         } = self;
         let authority = || {
-            ensure!(!stop.load(Ordering::Acquire), "service stopped by owner");
+            ensure!(!stop.load(Ordering::Acquire), super::OwnerStopped);
             host.check_continuous_native_peer_v7(now_ms()?)
         };
         let concurrency = slots.controller().or_else(|| self.concurrency.clone());

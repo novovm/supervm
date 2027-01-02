@@ -137,6 +137,10 @@ impl Worker {
             "ASAS entry checksum mismatch"
         );
         let mut command = Command::new(&config.node);
+        // A GUI service has no console to inherit. Piped stdio alone would
+        // still give its console-subsystem worker a window on every recovery.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command
             .arg(&config.entry)
             .arg("--stdio")
@@ -191,10 +195,20 @@ impl Worker {
     async fn read_frame(&mut self) -> Result<Option<Value>> {
         // read_until retains partial bytes across select! cancellation.
         let left = MAX_FRAME_BYTES + 1 - self.partial.len();
-        (&mut self.output)
+        let read = (&mut self.output)
             .take(left as u64)
             .read_until(b'\n', &mut self.partial)
             .await?;
+        if read == 0 {
+            let pid = self.child.id();
+            // Pipe closure may precede the process exit notification. Record
+            // only process metadata, never an IPC frame or model stderr.
+            match timeout(Duration::from_millis(150), self.child.wait()).await {
+                Ok(Ok(status)) => eprintln!("ASAS broker pid={pid:?} stdout EOF, {status}"),
+                _ => eprintln!("ASAS broker pid={pid:?} stdout EOF, exit unconfirmed"),
+            }
+            anyhow::bail!("ASAS broker stdout closed");
+        }
         ensure!(
             self.partial.len() <= MAX_FRAME_BYTES && self.partial.last() == Some(&b'\n'),
             "invalid ASAS worker frame"

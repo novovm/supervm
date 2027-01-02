@@ -27,6 +27,30 @@ use std::{
 
 type Store = Arc<Mutex<RendezvousStoreV1>>;
 
+// Local cancellation carries its own type. A peer error with the same text
+// must never be interpreted as an operator shutdown.
+#[derive(Debug)]
+struct OwnerStopped;
+impl std::fmt::Display for OwnerStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("service stopped by owner")
+    }
+}
+impl std::error::Error for OwnerStopped {}
+
+pub fn is_local_owner_stop(error: &anyhow::Error) -> bool {
+    error.is::<OwnerStopped>()
+}
+
+#[test]
+fn owner_cancellation_is_typed_and_survives_context() {
+    let err = anyhow::Error::new(OwnerStopped).context("transport");
+    assert!(is_local_owner_stop(&err));
+    assert!(!is_local_owner_stop(&anyhow::anyhow!(
+        "service stopped by owner"
+    )));
+}
+
 fn check_shared_controller(
     owner: Option<&Arc<crate::service_concurrency::ServiceConcurrencyV1>>,
     listener: Option<&Arc<crate::service_concurrency::ServiceConcurrencyV1>>,
@@ -488,7 +512,7 @@ pub async fn run_self_owned_native_mailbox_v7(
     activate: impl FnOnce(&NativeMailboxEndpointV7, u64) -> Result<Arc<ServiceLeaseHostV1>>,
     publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()>,
 ) -> Result<()> {
-    ensure!(!stop.load(Ordering::Acquire), "service stopped by owner");
+    ensure!(!stop.load(Ordering::Acquire), OwnerStopped);
     ensure!(
         listener.uses_stop(&stop),
         "native listener requires original owner stop"
@@ -589,7 +613,7 @@ impl Node {
     ) -> Result<()> {
         let revoked = self.stop.clone();
         let endpoint = IrohEndpointOwnerV1::bind(carrier, move || {
-            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
+            ensure!(!revoked.load(Ordering::Acquire), OwnerStopped);
             Ok(())
         })
         .await?;
@@ -634,7 +658,7 @@ impl Node {
         let (route, mut published_route) = tokio::sync::watch::channel(None);
         let listening = endpoint.with_owned_listener_v1(
             move || {
-                ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
+                ensure!(!revoked.load(Ordering::Acquire), OwnerStopped);
                 Ok(())
             },
             move |scope| Box::pin(self.serve(scope, activate, publish, route)),

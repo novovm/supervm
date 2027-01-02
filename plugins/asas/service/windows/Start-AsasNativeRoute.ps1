@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][guid]$AdapterId,
     [ValidateRange(0,65535)][int]$Port = 0,
     [guid]$AlternateIPv4AdapterId,
+    [switch]$Managed,
     [switch]$InspectOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -200,15 +201,27 @@ function Restore-BrokerLock([string]$Path) {
     return $true
 }
 
+function Read-BrokerPid([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    # Node keeps a writable handle. File.ReadAllText only shares reads on
+    # Windows, so it can see the PID only after the broker has already died.
+    $stream = [IO.File]::Open($Path,'Open','Read','ReadWrite, Delete')
+    try {
+        if ($stream.Length -gt 64) { return }
+        $reader = [IO.StreamReader]::new($stream)
+        if ($reader.ReadToEnd() -cmatch '\A\{"pid":([1-9][0-9]*)\}\z') {
+            return [int]$Matches[1]
+        }
+    } finally { $stream.Dispose() }
+}
+
 # A listening route can outlive the Node broker.
 function Test-BrokerGone([string]$Path, [bool]$Seen) {
     try {
         if (!(Test-Path -LiteralPath $Path)) { return $Seen }
-        $item = Get-Item -LiteralPath $Path -Force
-        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 64) { return $false }
-        $raw = [IO.File]::ReadAllText($Path)
-        if ($raw -cnotmatch '\A\{"pid":([1-9][0-9]*)\}\z') { return $false }
-        $ownerId = [int]$Matches[1]
+        $ownerId = Read-BrokerPid $Path
+        if (!$ownerId) { return $false }
         try {
             $owner = [Diagnostics.Process]::GetProcessById($ownerId)
             $owner.Dispose()
@@ -234,8 +247,13 @@ function Get-AsasFailure([string]$Path, [datetime]$StartedUtc) {
     } catch { return }
 }
 
-function Get-RouteRecoveryReason([string]$ReportPath, [datetime]$StartedUtc, [string]$LockPath, [bool]$Seen) {
-    if (Test-BrokerGone $LockPath $Seen) { return 'broker gone' }
+function Get-RouteRecoveryReason([string]$ReportPath, [datetime]$StartedUtc, [string]$LockPath, [bool]$Seen,
+                                 [Diagnostics.Process]$Broker = $null) {
+    # A confirmed live handle is stronger evidence than a missing lock file.
+    # When it exits, PID reuse cannot silently transfer ownership.
+    if ($Broker) {
+        if ($Broker.HasExited) { return 'broker gone' }
+    } elseif (Test-BrokerGone $LockPath $Seen) { return 'broker gone' }
     $phase = Get-AsasFailure $ReportPath $StartedUtc
     if ($phase -and (Test-RouteIdle)) { return $phase }
 }
@@ -253,7 +271,48 @@ function Set-PairedAddress([IO.Pipes.NamedPipeServerStream]$Pipe,[IPAddress]$Add
     } finally { $deadline.Dispose() }
 }
 
+# The tray owns the only writer. EOF is a stop request, including if the
+# desktop session ends. Never use a stale status file to restart a manual stop.
+$stopRead = $null
+if ($Managed) {
+    if (!$IsWindows -or ![Console]::IsInputRedirected) { throw 'Missing ASAS tray input' }
+    $control = [Console]::OpenStandardInput()
+    $stopRead = $control.ReadAsync([byte[]]::new(1),0,1)
+}
+function Wait-Restart([int]$Seconds) {
+    if ($Managed) { [void]$stopRead.AsyncWaitHandle.WaitOne($Seconds * 1000) }
+    else { Start-Sleep -Seconds $Seconds }
+}
+function Stop-OwnedRoute {
+    if ($lifePipe) { $lifePipe.Dispose() }
+    if (!$child -or $child.HasExited) { return }
+    # Only the supervised CLI has a drain handle. Allow the existing worker
+    # shutdown budget, then end only the launcher's own unresponsive process.
+    if ($Managed -and $child.WaitForExit(35000)) { return }
+    if (!$child.HasExited) {
+        if ($Managed) {
+            "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) drain timeout" |
+                Add-Content (Join-Path $logs 'native-address.log')
+        }
+        $child.Kill()
+    }
+    $child.WaitForExit()
+}
+function Get-BrokerProcess([string]$Path) {
+    try {
+        $ownerId = Read-BrokerPid $Path
+        if ($ownerId) {
+            $process = [Diagnostics.Process]::GetProcessById($ownerId)
+            # Retain the handle while it is alive so ExitCode remains available.
+            [void]$process.Handle
+            return $process
+        }
+    } catch { return }
+}
 $brokerLock = Join-Path $Root 'tasks/owner.lock'
+$brokerProcess = $null
+$lifePipe = $null
+$ready = $false
 $restartDelay = 1
 $files = [IO.FileSystemWatcher]::new($tasks,'*.json')
 $child = $null
@@ -279,7 +338,8 @@ try {
     $pending = $false
     $retrySeconds = 2
     $waiting = $false
-    while ($true) {
+    :supervision while ($true) {
+        if ($Managed -and $stopRead.IsCompleted -and (!$child -or (Test-RouteIdle))) { break }
         $next = Get-RouteEndpoint
         $nextV4 = $script:pairedIPv4
         # A link-up notification can precede DHCP/DAD completion. Don't depend
@@ -324,8 +384,7 @@ try {
                     }
                 }
                 if ($pending -and !$retry -and (Test-RouteIdle) -and !$child.HasExited) {
-                    $child.Kill()
-                    $child.WaitForExit()
+                    Stop-OwnedRoute
                     Unregister-Event asas.exit
                     $child.Dispose()
                     $child = $null
@@ -341,12 +400,16 @@ try {
             $elapsed = [Diagnostics.Stopwatch]::StartNew()
         } else { $retrySeconds = 2 }
         if (!$child -and $next) {
+            if ($Managed -and $stopRead.IsCompleted) { break }
             if (!(Restore-BrokerLock $brokerLock)) {
-                Start-Sleep -Seconds $restartDelay
+                Wait-Restart $restartDelay
                 $restartDelay = [Math]::Min(60, 2 * $restartDelay)
                 continue
             }
             $seenBroker = $false
+            if ($brokerProcess) { $brokerProcess.Dispose(); $brokerProcess = $null }
+            if ($Managed) { [Console]::WriteLine('starting') }
+            $ready = $false
             $uptime = [Diagnostics.Stopwatch]::StartNew()
             $settings = @{version=1; listen=$next; advertised=$next}
             if ($nextV4) { $settings.paired_ipv4 = $nextV4 }
@@ -372,7 +435,17 @@ try {
                     $pairWait = $pairPipe.WaitForConnectionAsync()
                     $env:NOVONET_ASAS_PAIRED_PIPE = $name
                 }
-                $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
+                $arguments = '--foreground "'+$config+'"'
+                if ($Managed) {
+                    if ($lifePipe) { $lifePipe.Dispose() }
+                    $token = [guid]::NewGuid().ToString('N')
+                    $options = [IO.Pipes.PipeOptions]::CurrentUserOnly -bor [IO.Pipes.PipeOptions]::Asynchronous
+                    $lifePipe = [IO.Pipes.NamedPipeServerStream]::new("novonet-asas-life-$token",
+                        [IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,$options)
+                    $lifeWait = $lifePipe.WaitForConnectionAsync()
+                    $arguments = '--supervised-asas "'+$config+'" '+$token
+                }
+                $child = Start-Process -FilePath $exe -ArgumentList $arguments `
                     -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
                     -RedirectStandardError (Join-Path $logs 'route.stderr.log')
             } finally { $env:NOVONET_ASAS_PAIRED_PIPE = $previousPipe }
@@ -383,6 +456,10 @@ try {
                 Add-Content (Join-Path $logs 'native-address.log')
         }
         do {
+            if ($Managed -and $stopRead.IsCompleted) {
+                if (!$child -or $child.HasExited -or (Test-RouteIdle)) { break supervision }
+                [Console]::WriteLine('draining')
+            }
             if ($child -and $child.HasExited) {
                 $code = $child.ExitCode
                 "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) exit=$code" |
@@ -391,28 +468,52 @@ try {
                 $child.Dispose()
                 $child = $null
                 if ($uptime.Elapsed.TotalSeconds -ge 60) { $restartDelay = 1 }
-                Start-Sleep -Seconds $restartDelay
+                if ($Managed) { [Console]::WriteLine('recovering') }
+                Wait-Restart $restartDelay
                 $restartDelay = [Math]::Min(60, 2 * $restartDelay)
                 break
             }
             if ($child) {
-                $reason = Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker
+                if (!$brokerProcess) { $brokerProcess = Get-BrokerProcess $brokerLock }
+                if ($Managed -and !$ready -and $brokerProcess -and !$brokerProcess.HasExited -and
+                    $lifeWait.IsCompletedSuccessfully -and $lifePipe.IsConnected -and $reportPath) {
+                    try {
+                        $reportItem = Get-Item -LiteralPath $reportPath -ErrorAction Stop
+                        if ($reportItem.LastWriteTimeUtc -gt $startedUtc -and $reportItem.Length -le 4096) {
+                            $report = [IO.File]::ReadAllText($reportPath) | ConvertFrom-Json -ErrorAction Stop
+                            if ($report.phase -ceq 'native_route_bound' -and $report.remoteRouteReady -is [bool] -and $report.remoteRouteReady) {
+                                $ready = $true
+                                [Console]::WriteLine('ready')
+                            }
+                        }
+                    } catch { } # An atomic status replacement can race this read.
+                }
+                $reason = Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker $brokerProcess
                 if ($reason) {
                     Start-Sleep -Milliseconds 250
                     if (!$child.HasExited -and
-                        (Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker) -ceq $reason) {
-                        "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) $reason" |
+                        (Get-RouteRecoveryReason $reportPath $startedUtc $brokerLock $seenBroker $brokerProcess) -ceq $reason) {
+                        $detail = if ($brokerProcess -and $brokerProcess.HasExited) {
+                            ' brokerPid={0} brokerExit=0x{1:X8}' -f $brokerProcess.Id,$brokerProcess.ExitCode
+                        } elseif ($reason -eq 'broker gone') { ' brokerExit=unobserved' }
+                        "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) $reason$detail" |
                             Add-Content (Join-Path $logs 'native-address.log')
-                        if (!$child.HasExited) { $child.Kill() }
-                        $child.WaitForExit()
+                        if ($Managed) { [Console]::WriteLine('recovering') }
+                        Stop-OwnedRoute
                         continue
                     }
                 } elseif (Test-Path -LiteralPath $brokerLock) { $seenBroker = $true }
             }
             if ($retry) {
                 $remaining = [int][Math]::Ceiling($retrySeconds - $elapsed.Elapsed.TotalSeconds)
-                $eventItem = if ($remaining -gt 0) { Wait-Event -Timeout $remaining }
+                $eventItem = if ($remaining -gt 0) {
+                    if ($Managed -and $remaining -gt 1) {
+                        $tick = Wait-Event -Timeout 1
+                        if ($tick) { $tick }
+                    } else { Wait-Event -Timeout $remaining }
+                }
                 if (!$eventItem) {
+                    if ($Managed -and $remaining -gt 1) { continue }
                     $retrySeconds = [Math]::Min(60, $retrySeconds * 2)
                     break
                 }
@@ -443,6 +544,15 @@ try {
         } while ($true)
     }
 } finally {
+    if ($Managed) {
+        Stop-OwnedRoute
+        if ($control) { $control.Dispose() }
+        if ($stopRead.IsCompleted) {
+            "$([DateTime]::UtcNow.ToString('o')) supervisor stopped by controller" |
+                Add-Content (Join-Path $logs 'native-address.log')
+        }
+    }
+    if ($brokerProcess) { $brokerProcess.Dispose() }
     Get-EventSubscriber | Where-Object SourceIdentifier -like 'asas.*' | Unregister-Event
     if ($pairPipe) { $pairPipe.Dispose() }
     if ($selectorWatcher) { $selectorWatcher.Dispose() }

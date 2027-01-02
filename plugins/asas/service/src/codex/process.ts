@@ -30,7 +30,7 @@ export class CodexProcess {
     const env: NodeJS.ProcessEnv = { CODEX_HOME: profile.home, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: '1' };
     for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'LANG']) if (process.env[key]) env[key] = process.env[key];
     const child = spawn(executable, ['app-server', '--listen', 'stdio://', ...config.flatMap(value => ['-c', value])],
-      { cwd, env, stdio: 'pipe', detached: process.platform !== 'win32' });
+      { cwd, env, stdio: 'pipe', windowsHide: true, detached: process.platform !== 'win32' });
     const client = new AppServerClient(child.stdout, child.stdin, { maxFrameBytes: 2 * 1024 * 1024, handleRequest: handler, timeoutMs });
     const exited = new Promise<void>(resolve => child.once('close', () => { client.close(); resolve(); }));
     child.once('error', () => client.close(Error('Configured Codex failed to start')));

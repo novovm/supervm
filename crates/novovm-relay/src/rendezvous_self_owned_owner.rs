@@ -1251,12 +1251,23 @@ impl Owner {
                 run.await
             }
         };
-        if driver.shutdown().await.is_ok() {
-            let _ = status("stopped");
+        let stopped = stop.load(std::sync::atomic::Ordering::Acquire)
+            && result.as_ref().is_err_and(|err| {
+                novovm_network::product_rendezvous_owned::is_local_owner_stop(err)
+            });
+        if let Err(error) = driver.shutdown().await {
+            let _ = status("failed_closed");
+            if stopped || result.is_ok() {
+                return Err(error.context(FailureStage::AsasPlugin));
+            }
+            return result;
+        }
+        if stopped || result.is_ok() {
+            status("stopped")
         } else {
             let _ = status("failed_closed");
+            result
         }
-        result
     }
 
     fn activate_book(
