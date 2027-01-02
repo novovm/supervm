@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Run from any SUPERVM clone. Never switch the operator's worktree or push.
 set -euo pipefail
-base=200f35d2410260f5c6c26f6f0ab6c14e9dd22940
+base=6881111c705f9fb59db8d798e7a4b442de62ed85
 [[ "$(uname -s)" == Darwin ]] || { echo 'macOS with Xcode required' >&2; exit 1; }
 git cat-file -e "$base^{commit}"
 git merge-base --is-ancestor "$base" origin/main
+cd "$(git rev-parse --show-toplevel)"
+receipt=
+case "${1:-}" in
+    '') ;;
+    --save-receipt)
+        [[ "$(git branch --show-current)" == main ]] || { echo 'Run --save-receipt on main.' >&2; exit 1; }
+        receipt="$PWD/docs/receipts/E-novonet-${base:0:8}.txt"
+        [[ ! -L docs && ! -L docs/receipts && ! -e "$receipt" && ! -L "$receipt" ]] ||
+            { echo 'Check docs/receipts. Existing receipts are never replaced.' >&2; exit 1; }
+        ;;
+    *) echo 'Usage: qualify-novonet.sh [--save-receipt]' >&2; exit 1 ;;
+esac
 xcodebuild -version
 rustup run 1.100.1 rustc -V
 for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
@@ -15,7 +27,7 @@ udid="$(xcrun simctl list devices booted -j | python3 -c 'import json,sys
 devices = json.load(sys.stdin)["devices"]
 print(next((d["udid"] for k, ds in devices.items() if ".iOS-" in k for d in ds if d["state"] == "Booted"), ""))')"
 [[ -n "$udid" ]] || { echo 'Start one iPhone simulator in Xcode first.' >&2; exit 1; }
-out="$(mktemp -d "$HOME/novonet-200f35d2.XXXXXX")"
+out="$(mktemp -d "$HOME/novonet-${base:0:8}.XXXXXX")"
 echo "Output $out"
 mkdir "$out/source" "$out/sdk"
 git archive "$base" | tar -xf - -C "$out/source"
@@ -63,3 +75,15 @@ xcrun simctl spawn "$udid" "$PWD/$arch-apple-ios14.0-simulator" | grep -Fx 'NOVO
 } > "$out/E-novonet-receipt.txt"
 cat "$out/E-novonet-receipt.txt"
 echo "Receipt $out/E-novonet-receipt.txt"
+if [[ -n "$receipt" ]]; then
+    mkdir -p "$(dirname "$receipt")"
+    # Create only this verification summary. No binaries or device logs in Git.
+    python3 - "$out/E-novonet-receipt.txt" "$receipt" <<'PY'
+from pathlib import Path
+import sys
+source, target = map(Path, sys.argv[1:])
+with target.open("xb") as out:
+    out.write(source.read_bytes())
+PY
+    echo "Saved $receipt for review. No Git changes staged or pushed."
+fi

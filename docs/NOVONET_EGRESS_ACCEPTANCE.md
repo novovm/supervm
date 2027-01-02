@@ -1,30 +1,26 @@
 # NOVONET 出口选择与回切验收
 
-统一源码为 SUPERVM `200f35d2410260f5c6c26f6f0ab6c14e9dd22940`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
+统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
 
 ## E 机 macOS
 
-在 E 机的 SUPERVM 仓库打开终端，先用 Xcode 启动一台 iPhone 模拟器。使用原有 Xcode、Python 3 和 Rust 1.100.1 工具链。需要已安装 `aarch64-apple-ios`、`aarch64-apple-ios-sim` 和 `x86_64-apple-ios` 三个 Rust 目标。
+在 E 机的 SUPERVM 仓库打开终端，先用 Xcode 启动一台 iPhone 模拟器。使用原有 Xcode、Python 3 和 Rust 1.100.1 工具链。需要已安装 `aarch64-apple-ios`、`aarch64-apple-ios-sim` 和 `x86_64-apple-ios` 三个 Rust 目标。先用 `git status --short --branch` 确认当前是 main，若有未提交改动或无法快进，请保留现场。工作区干净时执行下面一行。
 
 ```bash
-git fetch origin main && git show origin/main:sdk/mobile/apple/qualify-novonet.sh | bash
+git pull --ff-only origin main && bash sdk/mobile/apple/qualify-novonet.sh --save-receipt
 ```
 
 脚本通过 Git 导出固定源码，不切换 E 的工作区。构建 NOVONET XCFramework，分别链接真机和两个模拟器架构，在已启动的模拟器运行本机架构的 Swift 调用。只有三次链接和实际调用都通过才会打印回执位置。若失败，保留首条原始错误，不把仅生成静态库报成通过。
 
-将生成的 E-novonet-receipt.txt 核对后放在仓内 `docs/receipts/E-novonet-200f35d2.txt`，只提交这一份文件。要求在 main 上快进，若当前工作区有其他修改或无法快进，保留回执并先报告情况。
+看到 `Saved` 后，脚本已将脱敏回执复制到仓内，未提交、未推送，也不会覆盖已有回执。核对内容后只提交这一份文件。
 
 ```bash
-git status --short --branch
-git pull --ff-only origin main
-mkdir -p docs/receipts
-cp "$HOME/novonet-200f35d2.XXXXXX/E-novonet-receipt.txt" docs/receipts/E-novonet-200f35d2.txt
-git add -- docs/receipts/E-novonet-200f35d2.txt
-git commit -m "Record E NOVONET iOS build and Swift simulator verification" -- docs/receipts/E-novonet-200f35d2.txt
-git push origin HEAD:main
+cat docs/receipts/E-novonet-6881111c.txt
+git add -- docs/receipts/E-novonet-6881111c.txt
+git commit -m "Record E NOVONET iOS build and Swift simulator verification" -- docs/receipts/E-novonet-6881111c.txt && git push origin main
 ```
 
-将 XXXXXX 换成脚本最终打印的实际后缀。禁止提交证书、账号、模拟器标识、客户资料、项目原件或私钥。此项不替代 iOS 设备的跨网通信验收。
+请核对回执首行的源码提交号。若已有早期回执，按原基线保留，不改名当作新版。禁止提交证书、账号、模拟器标识、客户资料、项目原件或私钥。此项不替代 iOS 设备的跨网通信验收。
 
 ## A 和 C
 
@@ -45,3 +41,9 @@ git push origin HEAD:main
 ## Android 真机验证
 
 在仅连接一台已授权的 ARM64 Android 测试机时运行 `sdk/mobile/android/qualify-novonet.ps1`。传入 `-Aar`、`-Sha256`、`-AndroidSdk`、`-JdkRoot` 和一个不存在的 `-OutputDir`。摘要使用构建机独立回执。脚本只提取包内 classes.jar 和 ARM64 动态库，在设备临时目录核对文件摘要，用系统 ART 调用 JNI，随后清理本次文件。不会安装或打开聊天应用。只在生成 receipt.json 并核对成功后记录 JNI 通过。NOVOCHAT 真机通信需另验。
+
+## 2027-01-02 UTC · C 复测及 A 交付的 Android 包
+
+- 08:54:42 C 复测 Y 的只读观察在 10.18 秒结束，登录未成功。日志有 4 次目录 opened、8 次 missing，缓存 UDP 未见挑战。Y 的维护通道同时显示离线，最后在线为 08:40 UTC。未证实 Y 关机或具体丢包点，不将此轮计入成功时长。原始日志 SHA256 f710c64c1fa54355d1d5d7b9c00f708cac2b995a5207bbf33d3d0e436472b5ba。C 原会话文件和配置摘要未变。
+- 08:56:04 核对 A 交付的 ARM64 AAR SHA256 ceed2a3bac9fdd2ee45b727d1b450e140c40f359495537c7ef123b8a50a6e74b。C 连接的 Android 15 API 35 真机 ART 成功加载包内原生库，SHA256 1f8991ecbbe2d5c0c28a7c10e36e971859dfc3835ffd471fbc4e8dee865a251e。网络类型、重试和心跳时效的 JNI 断言通过，设备临时文件已移除。回执 SHA256 97e29d883b6dcf2a7b7486578a85a2f25e1331f7379a39013d1399c1f620c903。
+- 08:59:17 只读核对已装 NOVOCHAT 正式包 SHA256 与 205 原回执完全一致，仍为 SUPERVM 46aa3ac6。未覆盖或打开原应用。NOVOCHAT 6be1475 已同步 Rust、iOS 三项固定输入，原有摘要和 Git 源检查仍启用。C 在 Git Bash 运行 iOS 交接脚本的输入核对、参数和拒绝用例通过，未运行 Xcode 或新版手机通信。
