@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 08:36 UTC · A 200f35d2 Linux 超时回归、Android ARM64 AAR 和 Windows 至 Y
+
+提交 200f35d2410260f5c6c26f6f0ab6c14e9dd22940，tree b8a10a0b839df3d8715fb4060133b07a1a7bf508，Rust 1.100.1，Release locked offline。根锁与 sdk/mobile 锁和 127567d7 一致，SHA256 分别为 0f29aec3a6aefefbc9e93187f55dc21b1533ba5afe87eb10948db006bd8d6bdd、17a43ad311d379c1366e7b509b74a54f2492c455f36325678bbce285cf713a61。
+
+- Linux x86_64：novovm-relay iroh-transport --lib asas 串行 51 过，0 失败，4 忽略。only_native_pre_auth_transport_unavailability_allows_fallback 单项独立重复 10/10 过。核心原五组 55/55，含 silent_deadline_needs_a_clean_offer_on_the_current_route；mobile 1/1。Windows 限定的 prelogin_retry 用例不计入 Linux。novovm-asas-client 30000696 B SHA256 68f44c46ae892cad2229b8e02e7c31c48823535567813cb20ac06e4a425d1501；libnovovm_novonet.rlib 65412 B SHA256 288a62acc559b33010093ef087e1e6f5f4c321a36af7428fd603b9b5ba29e9e2。留 A 机 WSL release-200f35d2。
+- Android：NDK r28c API 24、JDK 21，build-component-aars.ps1 -NovonetOnly -Offline。首次 aws-lc-sys 未找到目标编译器，stdlib.h 缺失；进程内指定 NDK clang、clang++、llvm-ar 及 --target=aarch64-linux-android24 后通过。novovm-novonet-android-arm64-0.1.0.aar 192256 B SHA256 ceed2a3bac9fdd2ee45b727d1b450e140c40f359495537c7ef123b8a50a6e74b；libnovovm_novonet.so 463808 B SHA256 1f8991ecbbe2d5c0c28a7c10e36e971859dfc3835ffd471fbc4e8dee865a251e。AAR CRC、内层 SO/JAR 与构建件比对通过。ELF AArch64，三个 novonet_*_v1、三项 JNI 与 javap 的 networkKind (I)I、retryDelayMs (I)J、pulseFresh (ZJJ)Z 对应，另导出 blake3_compress_in_place_portable。未做 Android 真机加载。
+- Windows x64 virtual-nic,tls-transport 原生 CLI SHA256 0a6c7a6dc056e5ab6d5ec4c86ec3f515fd1a4287902e3cdfeff319f0ae7c3bfb。原 3011000 → Y 301200，PID 2648，08:36:28.780 UTC 首次能力响应 8485 ms，carrier-stream / auth / login 累计 2660 / 5036 / 8025 ms。relay，已见同 PID TCP 443，4 次只读成功，43.690 退出 0。未见 UDP 提升，未断流；六份会话、消息和回执摘要不变，未发模型任务。仅交脱敏记录，未上传二进制。
+
 ## 2027-01-02 08:23 UTC · A Windows 127567d7 原生客户端至 Y 实测
 
 独立干净 127567d7263ef15563968c5571b307ef68efab56，Rust 1.100.1 Windows x64 MSVC，cargo build --offline --locked --release -p novovm-relay --features virtual-nic,tls-transport --bin novovm-asas-client，159 秒。EXE SHA256 4b09cfeb004ff3056ed9b1ff229043c9bce658f46435e922b48264ccf5b11303。A 未找到 AOEM-CODE 官方打包脚本，可访问的 AOEM-Core/ACODE 为仅发布仓。以下为独立原生 CLI 验收，未生成或改写升级清单，未验收新版 Acode 桌面整包。
