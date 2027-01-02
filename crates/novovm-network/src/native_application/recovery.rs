@@ -105,6 +105,13 @@ impl RecoveryFlight {
     pub fn can_rebind(&self) -> bool {
         self.silent || self.challenged_window.is_some()
     }
+
+    // Either the inner budget or the Tokio deadline can expire first.
+    // A route change is a cancellation, never evidence of a silent peer.
+    fn expired_without_challenge(&mut self, offers: usize, io_failed: bool) {
+        self.silent =
+            offers != 0 && !io_failed && !self.changed.load(std::sync::atomic::Ordering::Acquire);
+    }
 }
 
 pub fn clean_challenge_timeout(timed_out: bool, challenged: bool, rejected: bool) -> bool {
@@ -244,9 +251,9 @@ pub async fn connect_pinned(
     let mut challenged = false;
     let mut progress = FlightProgress::new(first_offer, budget);
     let mut stalled = None;
+    let mut offers = 0usize;
+    let mut io_failed = false;
     let attempt = tokio::time::timeout(lifetime, async {
-            let mut offers = 0usize;
-            let mut io_failed = false;
             while link.session_id(0).is_none() {
                 let report = link
                     .poll(wall_ms()?, Instant::now(), 64)
@@ -280,7 +287,9 @@ pub async fn connect_pinned(
                 let superseded = recovery.as_ref().is_some_and(|flight| flight.changed.load(std::sync::atomic::Ordering::Acquire));
                 if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
                     if let Some(flight) = recovery.as_deref_mut() {
-                        flight.silent = offers > 0 && !superseded && !rejected && !io_failed;
+                        if !rejected {
+                            flight.expired_without_challenge(offers, io_failed);
+                        }
                     }
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
@@ -302,6 +311,13 @@ pub async fn connect_pinned(
         .await;
     if rejected && !matches!(attempt, Ok(Ok(()))) {
         anyhow::bail!("native handshake rejected; no carrier downgrade");
+    }
+    // The outer timer can fire during the socket poll sleep. Its cancelled
+    // future will never execute the budget check inside the loop.
+    if attempt.is_err() && !challenged && link.session_id(0).is_none() {
+        if let Some(flight) = recovery.as_deref_mut() {
+            flight.expired_without_challenge(offers, io_failed);
+        }
     }
     // Only an expired transport flight, never a protocol or login error.
     if clean_challenge_timeout(stalled.is_some() || attempt.is_err(), challenged, rejected) {
@@ -395,6 +411,21 @@ pub async fn qualify_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn silent_deadline_needs_a_clean_offer_on_the_current_route() {
+        let mut f = RecoveryFlight::default();
+        f.expired_without_challenge(0, false);
+        assert!(!f.can_rebind());
+        f.expired_without_challenge(1, true);
+        assert!(!f.can_rebind());
+        f.expired_without_challenge(1, false);
+        assert!(f.silent && f.can_rebind());
+        f.started();
+        f.changed.store(true, std::sync::atomic::Ordering::Release);
+        f.expired_without_challenge(3, false);
+        assert!(!f.can_rebind());
+    }
+
     #[test]
     fn cached_challenge_only_yields_after_signed_pair_and_quiet_retries() {
         let start = Instant::now();

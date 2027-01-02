@@ -58,6 +58,19 @@ impl RecoveryEgress {
 
     #[cfg(windows)]
     pub fn after_carrier(&mut self, peer: Option<SocketAddr>) -> Option<RouteKind> {
+        self.after_system_probe(peer)
+    }
+
+    /// A paired reconnect may have a fresh signed destination before either
+    /// transport is ready. Only the retry of the same public peer may change
+    /// NIC. Keep new addresses, first contact and explicit binds on policy.
+    #[cfg(windows)]
+    pub fn before_login_retry(&mut self, previous: Option<SocketAddr>, peer: SocketAddr) -> bool {
+        previous == Some(peer) && self.after_system_probe(Some(peer)) == Some(RouteKind::Tunnel)
+    }
+
+    #[cfg(windows)]
+    fn after_system_probe(&mut self, peer: Option<SocketAddr>) -> Option<RouteKind> {
         if self.attempt != Some(0) {
             return None;
         }
@@ -285,6 +298,28 @@ mod tests {
             disabled.after_carrier(Some(public));
             assert!(disabled.destination.is_none());
             assert!(disabled.physical_turn().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn prelogin_retry_preserves_first_contact_explicit_binds_and_private_routes() {
+        let any = SocketAddr::from(([0; 4], 0));
+        let private = SocketAddr::from(([192, 168, 1, 7], 45000));
+        let public = SocketAddr::from(([8, 8, 8, 8], 45000));
+        let mut auto = RecoveryEgress::new(true, true, any, None);
+        assert!(!auto.before_login_retry(None, public));
+        assert!(!auto.before_login_retry(Some(private), public));
+        assert!(!auto.before_login_retry(Some(private), private));
+        assert!(auto.destination.is_none());
+        for mut mode in [
+            RecoveryEgress::new(false, true, any, None),
+            RecoveryEgress::new(true, false, any, None),
+            RecoveryEgress::new(true, true, private, None),
+            RecoveryEgress::new(true, true, any, Some(public)),
+        ] {
+            assert!(!mode.before_login_retry(Some(public), public));
+            assert!(mode.destination.is_none());
         }
     }
 

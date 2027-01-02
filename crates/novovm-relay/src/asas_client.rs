@@ -763,8 +763,8 @@ fn locator_covers_probe(now: u64, expires: u64, carrier_fallback: bool) -> bool 
 }
 
 // A cached IPv4 socket may have lost its NAT binding even when the server
-// has not moved. The signed probe uses open_native without RecoveryFlight,
-// so an automatic bind gets a fresh socket. Never change an explicit binding.
+// has not moved. The signed retry owns a fresh flight and can select the
+// next permitted NIC before login. Never change an explicit binding.
 fn probe_signed_route(
     address: SocketAddr,
     cached: Option<SocketAddr>,
@@ -1829,6 +1829,16 @@ async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
                     // explicitly bound physical connector.
                     let fresh_relay = contact.is_some() && !invited && pending_offer.is_none()
                         && !physical_only && has_backup;
+                    #[cfg(windows)]
+                    let mut retry_egress = configured_egress(&config, paired.is_some());
+                    #[cfg(windows)]
+                    let retry_nic = has_backup && !dedicated
+                        && direct.is_some_and(|peer| retry_egress.before_login_retry(cached, peer));
+                    // Retain the connector until the fresh endpoint closes. Do
+                    // not replace a pending invitation, a multi-relay policy or
+                    // the approved HTTPS DNS retry after a TLS failure.
+                    #[cfg(windows)]
+                    let mut retry_connector = None;
                     let relay_config = if signed_carrier.is_err() || (scope.is_relay_only() && !fresh_relay) {
                         None
                     } else {
@@ -1836,6 +1846,18 @@ async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
                             eprintln!("route-ms paired-rebind={}", started.elapsed().as_millis());
                         }
                         let retry = discovery.carrier_config()?.with_relay_only()?;
+                        #[cfg(windows)]
+                        let retry = if fresh_relay && retry_nic && discovery.relays.len() == 1
+                            && !pairing_tls.needs_fresh_resolution() {
+                            let mut settings = discovery.carrier_config()?.with_relay_only()?;
+                            match physical_relay::start(&mut settings).await {
+                                Ok(guard) => {
+                                    retry_connector = Some(guard);
+                                    settings
+                                }
+                                Err(_) => retry,
+                            }
+                        } else { retry };
                         Some(if fresh_relay && pairing_tls.needs_fresh_resolution() {
                             retry.retry_with_approved_https_dns()
                         } else {
@@ -1857,6 +1879,10 @@ async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
                                 }
                             }
                             let Some(addr) = direct else { return Ok(None) };
+                            #[cfg(windows)]
+                            if retry_nic {
+                                discovered_flight.ipv4 = bind_recovery(&retry_egress, config.bind_address).ok();
+                            }
                             eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                             Ok(ClientOwnerV1::try_discovered_native(
                                 &config, &identity, addr, has_backup,
@@ -2033,6 +2059,8 @@ async fn serve_attempt(config: &ClientConfigV1) -> Result<()> {
                     // Only mixed/direct-only discovery needs a separate carrier.
                     // The original scope still owns signed locator refreshes.
                     if let Some(settings) = relay_config {
+                        #[cfg(windows)]
+                        let _connector = retry_connector;
                         let relay = IrohEndpointOwnerV1::bind(settings, || Ok(())).await?;
                         let result = relay.with_relay_only_service_v1(serve).await;
                         let closed = if result.as_ref().is_err_and(|e| e.is::<IdleCarrierLost>()) {
