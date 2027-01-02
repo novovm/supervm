@@ -1,5 +1,13 @@
 # NOVONET 出口选择与回切验收
 
+## 2027-01-02 UTC · A Linux 8cc776d3 端点投递回归与 6881111c 发行构建
+
+Ubuntu 24.04 WSL x86_64，Rust 1.100.1，离线锁定。临时目录和 Cargo metadata 实际 target_directory 均在 tmpfs。Git 归档采用 Windows CRLF，按 LF 核对根锁 0f29aec3…、移动锁 17a43ad3… 跟前版一致。
+
+- 测试提交 8cc776d37785f5367c940b71db2c4af8df3cbb53，novovm-network --lib endpoint_delivery 默认特性 3/3，显式 iroh-transport 5/5。默认组重复执行一次，未重复计数。新增原生撤销后其他授权仍可用的用例两组均命中。
+- 发行提交 6881111c705f9fb59db8d798e7a4b442de62ed85，tree 48c6a324a01049431fa00e3618fb579f7b183b58。Release novovm-asas-client（iroh-transport，ELF x86-64）68 s，SHA256 ddf7ccb522f4b840dd878f4aa79763dfc64f2e1f1551977306c58aa9639062fa。sdk/mobile 默认 libnovovm_novonet.rlib 37.93 s，SHA256 db6d4eaac0da4c63962fe3a51c901265b2f0de500e6edee053ac9c4b14cd4323。仅内存盘验证，未持久交付二进制。
+- WSL 未找到 NOVOCHAT Linux 仓和 SUPERVM Cargo Git 检出，未执行 2238ef71 的 interop 检查。未登录或操作网络、设备，仅交摘要。
+
 统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
 
 ## E 机 macOS
