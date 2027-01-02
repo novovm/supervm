@@ -7,7 +7,7 @@ use novovm_network::{
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
 };
 
@@ -47,40 +47,6 @@ fn accepts(head: &str, host: &str, auth: &str) -> bool {
     false
 }
 
-// A successful bind only proves that the local address exists. In explicit
-// physical mode race TCP establishment on distinct eligible NICs within the
-// original CONNECT deadline. Drop all losers before forwarding any TLS bytes.
-async fn connect_hardware(peer: std::net::SocketAddr) -> std::io::Result<TcpStream> {
-    use futures_util::{stream::FuturesUnordered, StreamExt};
-    let std::net::SocketAddr::V4(v4) = peer else {
-        return Err(std::io::ErrorKind::Unsupported.into());
-    };
-    let mut nics = crate::asas_lan::interfaces()?;
-    let preferred = crate::asas_lan::route_to(*v4.ip()).0;
-    super::order_egress(&mut nics, Some(*v4.ip()), preferred, None);
-    let mut pending = FuturesUnordered::new();
-    let mut bound = std::collections::HashSet::new();
-    for (_, index, ip, _) in nics {
-        if bound.contains(&index) {
-            continue;
-        }
-        let sock = TcpSocket::new_v4()?;
-        if sock.bind((ip, 0).into()).is_err() {
-            continue;
-        }
-        if let Ok(sock) = super::pin_interface(sock, index) {
-            bound.insert(index);
-            pending.push(sock.connect(peer));
-        }
-    }
-    while let Some(result) = pending.next().await {
-        if let Ok(upstream) = result {
-            return Ok(upstream);
-        }
-    }
-    Err(std::io::ErrorKind::NotConnected.into())
-}
-
 async fn connect(local: &mut TcpStream, host: &str, auth: &str) -> Result<TcpStream> {
     let mut buf = [0u8; 2048];
     let mut n = 0;
@@ -98,7 +64,7 @@ async fn connect(local: &mut TcpStream, host: &str, auth: &str) -> Result<TcpStr
         if !peer.is_ipv4() || !is_public_observed_endpoint_v2(peer) {
             continue;
         }
-        if let Ok(upstream) = connect_hardware(peer).await {
+        if let Ok(upstream) = novovm_network::egress::connect_relay_tcp(peer).await {
             // TLS and relay control frames alternate on both halves of CONNECT.
             // Do not hold small writes behind outstanding TCP acknowledgements.
             upstream.set_nodelay(true)?;
