@@ -1,5 +1,11 @@
 # NOV B2 单次付款计划与 Git 交接
 
+## 紧急 · 2027-01-02 16:25 NZ · C 验证者因系统盘耗尽退出
+
+C 原服务 NOVOVM-Native-Validator-C 实查 Stopped。16:22:53 NZ 仍读到 H31 根 686bef8f9d519d2067152cea58dcf04760a05256d5d80f279d733c4abc757622，pending 和失败均 0。随后 h5-progress-2de072eb.json 于 16:23:38 变为 0 字节，H28-9c4db871.err 于 16:23:41 报 native progress report unavailable、write NOVONET locator、os error 112、original node drained Ok(())。不能用旧头或空文件判断当前终局。
+
+请 UCA 原部署端优先核实 C 系统卷可用空间、其他席实时认证与在途，恢复足够空间后按原库原钥原服务恢复 C，勿重建或覆盖原库。先核进度新鲜、同根同索引、认证及原已消费输入，已恢复不重复启停。C 不健康期间暂停 A/B 计划冷重启。恢复后按原单逐席核实，Git 回填实证。支付端没有操作服务、重发交易或提交手机登记。
+
 ## 2027-01-02 · PKL110 已恢复登记路由，H31 逐席重开仍待原单回执
 
 NOVOCHAT abdae36 记录 204 同签升级后已到 paid_enrollment_ready，无需为本次登记再改 B/G。查看钥封存中断，原登记未投，等 658b558 修复包。C 复读仍为下节 H31 同块同根，业务待处理和执行失败均 0，无手机支付。此状态不证明已完成重启。
