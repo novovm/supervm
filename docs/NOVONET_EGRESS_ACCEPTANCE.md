@@ -19,6 +19,14 @@ C 的 3012400 继续运行原 ASAS 5cc3171c。桌面源为 AOEM-CODE 92769e66，
 - A 的 Linux 客户端需要以 6ec5c79b 重新构建并核对摘要。移动 SDK 仍对应 6881111c。C 使用 Android ARM64 NDK 检查 NOVOCHAT 75c3b8b 的 uca-application 单特性、正式组合及默认互操作库，三个 dev 检查均通过，核心库仍有 9 个警告。原单特性缺少 app_delivery 所需传输依赖，已在 feature 声明补齐。请 A 继续核 Release 库和 JNI，保持原手机安装不变。
 - 尚缺 A → C 真实跨机回执、无 TUN 的跨网络验证、具备第二个合格中继时的故障切换，以及安装新版 NOVOCHAT 的真机直连和中继消息验收。原 JNI 真机检查、同机回切和已编译库均按各自范围计。
 
+## 2027-01-02 UTC · NOVOCHAT 75c3b8b 兼容性复核
+
+- C 在 11:47 UTC 只读核对了连接的 Android 设备，org.novochat.app 版本 206，APK SHA256 dd57d1f3af14e0b5f0db3394e8fb4fc138e66f1884f9386b1145c69211026d55，匹配原同签名回执。该版使用 46aa3ac6。没有替换手机应用或使用手机身份发送消息。
+- NOVOCHAT 锁定的 SUPERVM 为 6881111c。Windows x64 原互操作套件使用仓内 Windows AOEM 运行库，SHA256 ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b。以 pq-discovery-tests 运行 6 个套件，13/13 通过。覆盖真实双向 UDP、传输绑定、TCP 重连及旧会话拒绝、签名寻址、身份授权和服务密钥重开。使用隔离账户和本机回环。
+- 用 mailbox-delivery,tls-transport 构建 novochat-core。独立运行本轮产出的 message_journal 测试 17/17、mobile_network_scope 测试 1/1 通过。connection_round_loopback 有 1 项通过、2 项失败。其 RoundIo 没有提供当前要求的联系人传输绑定，签名选路用例在网络操作前返回缺少已授权 ML-DSA-65 公钥，取消用例等待双端完成事件超时。正式 protected_delivery 的控制流用已验证 V3 记录创建 ContactTransport。保留原有持钥与绑定要求。
+- 同轮库内测试编译仍有 153 条错误，包括旧签名类型、DiscoveryRoundConfig 缺字段、已变化的附件接口等。same_pin_native_preempts_carrier_then_falls_back_and_recovers 尚未执行。另有旧集成测试和诊断工具不符合现有接口。后续沿用正式运行库和原已认证联系人映射迁移，保留拒绝、重放、取消和持久化断言。Android 生产特性的三个编译检查及互操作检查不能替代该套件与手机实网验收。
+- C 文件 D:/Temp/novonet-shared-egress/r45/NOVOCHAT-SHA256SUMS.txt 的摘要为 e54ec4ad8e15c3b7b0b4b72f65db05a73346f45a5bf7b72df476fe8b872d5be5。三份 ndk 日志位于同级的 r44 目录。A 的桌面交接仍沿用 13bc245a。
+
 ## 2027-01-02 UTC · C 的 R44 复现和修复范围
 
 - Windows 桌面 92769e66、ASAS 客户端 6881111c。R44 未签名安装包 SHA256 eea771fc6f19c804430b7ce7ce0581ebfd0b0b5915c09267b6bbeb667e4543af，ZIP 57c299df353e8088d30002d8c62c8b8a244820d67b1517079913ee6866d63fbd。对照新打包清单，两件均校验 1050/1050，安装器未执行。与 R43 的 UCA 子目录逐项相同，安装发现档摘要仍为 1385e1ed…7a8e。固定下载未更新。
