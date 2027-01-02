@@ -2,11 +2,18 @@
 set -euo pipefail
 
 sdk="$(cd "$(dirname "$0")/.." && pwd)"
-out="${1:?usage: bash apple/build-xcframework.sh OUTPUT_DIRECTORY [uca|wallet|wallet-cold]}"
+out="${1:?usage: bash apple/build-xcframework.sh OUTPUT_DIRECTORY [uca|novonet|wallet|wallet-cold]}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 component="${2:-uca}"
 case "$component" in
+    novonet)
+        crate=novovm-novonet
+        library=libnovovm_novonet
+        module=NOVONET
+        headers="$sdk/packages/novonet/apple/include"
+        swift="$sdk/packages/novonet/apple/$module.swift"
+        ;;
     uca)
         crate=novovm-uca-sdk
         library=libnovovm_uca_sdk

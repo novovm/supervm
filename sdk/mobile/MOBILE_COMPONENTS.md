@@ -7,12 +7,29 @@ implementation. Build versions are independent of original-chain activation.
 | Module | Cargo package | Native entry | Version |
 | --- | --- | --- | --- |
 | UCA | `novovm-uca-sdk` | Android AAR and iOS C/Swift | 0.1.0 |
-| NOVONET | `novovm-novonet` | Rust host using the retained owner | 0.1.0 |
+| NOVONET | `novovm-novonet` | Rust transport owner, Android JNI and iOS C/Swift selection helpers | 0.1.0 |
 | NOV Wallet | `novovm-wallet` | Android AAR, iOS C/Swift and Rust host | 0.1.0 |
 | NOV Cold Wallet | `novovm-wallet-cold` | Android AAR and iOS C/Swift | 0.1.0 |
 | AOEM Crypto | `novovm-aoem-crypto` | Android NDK C SDK and Rust host | 0.2.0 |
 
 ## Identity and NOVONET
+
+The shared Rust surface re-exports `egress`, `adaptive`, `paired` and
+`recovery`. Use `egress::bind_datagram_group` with one IP family per live
+destination group. Re-open on a network-generation change through the
+existing host owner. On Windows only, explicitly permitted paired recovery
+can use `RecoveryEgress` to select a new local interface. Keep explicit
+bindings and protected routes under the host policy.
+
+Build the NOVONET AAR with `android/build-component-aars.ps1 -NovonetOnly`
+and the existing NDK, JDK and output parameters. Use
+`apple/build-xcframework.sh OUTPUT_DIRECTORY novonet` on macOS. The mobile
+bridge exposes the network class, transport backoff and authenticated pulse
+freshness. It neither replays a message nor opens a second transport.
+The OS transport mask is Wi-Fi 1, cellular 2, Ethernet 4, VPN 8 and other
+16. A reported VPN takes precedence over its underlay. Missing information
+does not imply a physical interface. These flags do not establish identity,
+peer reachability, permission to choose a different egress or delivery.
 
 See the [atomic first enrollment handoff](../../docs/UCA_ATOMIC_ENROLLMENT_HANDOFF.md) for the shared command, activation, historical compatibility, and cross-client acceptance. The following describes the current V1 baseline.
 

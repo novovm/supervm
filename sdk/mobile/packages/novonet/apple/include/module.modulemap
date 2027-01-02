@@ -1,0 +1,4 @@
+module NOVONETNative {
+    header "novonet.h"
+    export *
+}

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$JdkRoot,
     [Parameter(Mandatory)][string]$OutputDir,
     [string]$LinkedWalletProducer,
+    [switch]$NovonetOnly,
     [switch]$Offline
 )
 
@@ -27,6 +28,11 @@ $components = @(
     @{ package='novovm-wallet-cold'; dir='wallet-cold'; java='org.novovm.wallet.cold.ColdWalletSdk'; library='libnovovm_wallet_cold.so' }
 )
 
+if ($NovonetOnly) {
+    $components = @(
+        @{ package='novovm-novonet'; dir='novonet'; java='org.novovm.novonet.NovonetSdk'; library='libnovovm_novonet.so' }
+    )
+}
 foreach ($item in $components) {
     $cargoArgs = @('+1.100.1','rustc','--locked','--release','--manifest-path',(Join-Path $sdk 'Cargo.toml'),
         '--target',$target,'-p',$item.package,'--lib','--crate-type','cdylib')
