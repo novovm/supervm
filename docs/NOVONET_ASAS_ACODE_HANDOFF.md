@@ -1,5 +1,14 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 UTC · A Linux 127567d7 Release 构建及定向回归
+
+Ubuntu 24.04 WSL，Rust 1.100.1，x86_64-unknown-linux-gnu。独立 Git 快照 127567d7263ef15563968c5571b307ef68efab56，tree f5045e686e91d1b923be2782666a89bfa3c5ceca，包含 fa822125 与 133c5028。均 --release --locked --offline，产物仅存 A 本地。SHA256 如下。
+
+- 根锁 0f29aec3a6aefefbc9e93187f55dc21b1533ba5afe87eb10948db006bd8d6bdd。novovm-relay 开 iroh-transport，novovm-asas-client ELF x86-64，30000128 B，60e9061e97466bd0cb580d9f8dcea1e46d5b9079b9fa6f46ede20ba7c02b76f9。
+- sdk/mobile 锁 17a43ad311d379c1366e7b509b74a54f2492c455f36325678bbce285cf713a61。novovm-novonet 默认特性，libnovovm_novonet.rlib，65412 B，b86a030949a788392be8cbc80ac752ab0624f5fa119d94697f788f29d53044d8。
+- novovm-network 五组 egress 5、adaptive 17、native_application recovery 8 / paired 10、carrier_feedback_tests 14，合计 54 通过。SDK mobile 1 通过。novovm-relay --lib asas 串行首轮 50 过、1 失败、4 忽略。only_native_pre_auth_transport_unavailability_allows_fallback 在 asas_client.rs:5500 断言 flight.silent 失败。同一测试二进制单项复验通过，同组串行第二轮 51 过、4 忽略（需显式 AOEM / CLI / Node worker 环境）。首错保留，未定位偶发原因，未改源码或门槛。
+- A 两个原配对入口配置摘要匹配，检查时无在途会话。仅构建和测试，未线上登录、切网或部署。
+
 ## 2027-01-02 UTC · 共享出口接口迁移预告
 
 - 基线 SUPERVM fd00d659、AOEM-CODE c3968ecf、NOVOCHAT 0fbb368。原 novovm-udp-batch 封装 Windows IP Helper 和套接字选口，novovm-network 的 egress 模块统一负责恢复轮次、目标接口分类和物理连接选择，novovm-novonet 重导出同一实现。保留默认系统选路，只有已许可的进程策略可以选择物理出口。
