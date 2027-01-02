@@ -1,5 +1,17 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2027-01-02 08:43 UTC · C 冷恢复复核、四条消费保护和 B/G 双源发现
+
+续 f91181f0。唯一域 4342385803560443。System 7040 记录旧 SCM NOVOVM-Native-Validator-C 于 12/27 04:03:35 NZ 从自动改为禁用，指向旧站点，未启用。当前任务退出前日志为 os error 112 后正常排空。只对不在运行的旧发行及审核暂存件做 NTFS 无损压缩，C 可用 362893312 → 1031573504 B，未删除原库、密钥、签票日志、回滚件或缓存。空间仍紧。
+
+C 本次只冷开一次，原 PID 5051508 持续，RocksDB LOG 于 21:34:10 NZ 从 MANIFEST-000105 / WAL 104 完成 recovery_finished OK。AOEM 实载 SHA256 BFAF84DDEDEC2E7004C057E4CB0952F6FD1FA1916F1A4C695A81A1B15EB3128E，aoem_semantic_v2_cpu_callbacks。未执行新交易，持久状态证据来自原链库和认证根，未将其当作独立 AOEM 数据库。
+
+原受限读者 UCA-status-20270102084107。共用 H31 块 43cbee2629decc82d74d9b46a852b153866ec133cc5ce0d2a11a620d7e1fd784，根 686bef8f9d519d2067152cea58dcf04760a05256d5d80f279d733c4abc757622，五字段逐席比对。B 70ms、C 109ms、D 61ms 均认证返回相同块和根，索引 31，pending 0，recovering 和 projection_failed 均 false。B/C 非引导受限，执行失败 0。D 为原客户只读实测，不推断写入测试通过。A 未取到新鲜观察，C 对 A 无认证，B 对 A 上次认证约 76109 秒前。请 A 原机按 f91181f0 查重恢复，未获 A 冷启同根和准入证据前不动 B，不再重开 C。
+
+冷开后用原 H31 认证状态分别运行全新受限钱包进程，只查询库存。原机 B2-controller-51078523/UCA-spent-20270102083555 保留脚本、JSON 和错误。H28 原奖励输入 5066ms，H29 消费的 H28 输出 38632ms，H30 消费的 H29 输出 27835ms，H31 消费的 H30 输出 25801ms。四项均 exit 1 且命中 enrollment: recovered nov note already spent，spent=true。此为认证状态下的重复消费拒绝，未重发交易、未模拟重复入块，不替代 A/B 独立重开。
+
+PKL110 节点侧于 08:42 UTC 用正式 Windows 客户端 D7E16D94 按 NOVOCHAT 204/205 的 B/G 原联系人和公钥复核。Windows 发行不识别 Android discovery_peers，独立诊断副本仅换回 Windows 库和 pin、去掉该附加字段。未改安装配置。B/G 均为 direct UDP 42054 认证成功。B 返回 B/D 签名序号 93097/81922，G 返回 B/C/D 93097/85700/81920。独立 public_read_status_by_source 均 no_live_locator，公开读取与签名定位分开记录。回执 discovery-peer-check/bg-h31-seeds/UCA-discover-20270102084224.json SHA256 33F73B04718494EB413CDC647AE09A68920D9643C7C91A763658017725D08A60。C 额外局域网联系地址旧端口 55445 已变化，独立诊断按原钥新公告验证 59655 成功，序号 85686，不应写死进安装包。G 原目录 30859、见证 42050 保留，跟链 30653 verified_state 同 H31 块和根。手机侧续 NOVOCHAT 0fbb368 原登记只读恢复，不重开、不重投。
+
 ### 2027-01-02 08:34 UTC · C 原库恢复，A 原机优先核实，B 保持在线
 
 接 d85ffd49、bdcc41b0。C 08:33:31 UTC 原 LocalService 计划任务 NOV-B2-4342385803560443-Validator-C-9c4db871 仅启动一次，PID 5051508，H31 块 43cbee2629decc82d74d9b46a852b153866ec133cc5ce0d2a11a620d7e1fd784，根 686bef8f9d519d2067152cea58dcf04760a05256d5d80f279d733c4abc757622。UCA-status-20270102083427 认证 B/C/D 87/27/68 ms，五项一致索引 31，pending 0，无恢复或投影错误。A 无新鲜观察，B 所见 A 认证已过约 21 小时，C 新进程未与 A 建立认证。
