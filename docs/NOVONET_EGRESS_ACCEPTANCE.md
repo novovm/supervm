@@ -1,5 +1,13 @@
 # NOVONET 出口选择与回切验收
 
+## 2027-01-02 11:18 UTC · R44 内部整包交接 A，iOS 按机主决定暂缓
+
+- C 原 3012400 的 ASAS 已从本仓 5cc3171c 启动，服务进程 SHA256 为 97f5eec21ad3821f400725f244478afc9d658ebf64a00a004211e073090b4375。与 6881111c 的 Rust 差异只有端点投递测试。原服务签名入口和授权文件启动前验过，未操作 Y 和客户。
+- A 从原只读交换区 From-C/Acode-R44-internal-57c299df 取 Acode-Portable.zip、同名 .sha256 和 acode-build.json。ZIP SHA256 57c299df353e8088d30002d8c62c8b8a244820d67b1517079913ee6866d63fbd，清单文件 4993c60213f99f943f6ca1c8974cc03daf541a31fab9a1ea18c7507b7db7b709。核对 1050 项及打包后客户端 09a32859403dfb3d30707e03d8d3a9c55b94129418a1d5232488b4e077c985ff，桌面 92769e66，客户端 6881111c。仅供内部验证，未作 Windows 代码签名。
+- A 沿用原 3011000 指向 C 3012400 的已配对会话副本，默认出口启动包内工作台，自动选路。仅检查已认证 health、端口所属进程、路由变化及同一会话消息摘要。首次认证、重开及稳定窗口分别保留 UTC、实际路径、耗时与失败阶段。不得改原档、手填地址、注册、申请授权、发模型消息或改防火墙。C 可配合切换 ASAS 自身的配对 IPv4 监听，双方按时间对照，不能以 443 套接字存在代替中继接管。
+- NOVOCHAT 75c3b8b 补齐 uca-application 依赖。请在原 ARM64 NDK 环境重跑 cargo check --locked -p novochat-core --lib --target aarch64-linux-android --features uca-application 和正式组合，重核两份 Release 库和 JNI 导出。仅构建，禁止替换现役 APK。回执只通过 Git 记录，不含私有日志、配置和客户内容。
+- 本段仅为交接，尚未取得 A 端 R44 验收结果。
+
 统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`，NOVOCHAT `2238ef71bc8987983b09b9c6b3ed266b8ad15b91`，AOEM-CODE `92769e661cac9f5d7df2d7c4ae19cb89ecbda041`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
 
 ## 2027-01-02 UTC · 6881111c 的 Windows 和 Android 实测
