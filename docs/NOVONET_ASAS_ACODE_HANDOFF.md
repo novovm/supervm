@@ -1,5 +1,11 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 UTC · A NOVOCHAT a1ef9e53 消费者校验阻塞
+
+A 独立检出 origin/main a1ef9e5374a4bd7ddab657320956f402d63ed0d7，Cargo 1.100.1。首次缓存展开路径过长，进程经临时短路径复用原缓存后 cargo metadata --locked 通过，SUPERVM 锁至 200f35d2410260f5c6c26f6f0ab6c14e9dd22940。Windows cargo check --locked -p novochat-core --lib --features uca-application 退出 101，首错 NOVOCHAT official input digest changed: Cargo.toml。
+
+build_support/verify_supervm.rs 仍钉 46aa3ac6，清单和锁预期分别为 01da3bf1…、857793f8…。本提交 Git 原始 Cargo.toml SHA256 c22eec59bf2913349c616f6505ab557162c9c08028efcb8d694f2de34632fd27，Cargo.lock 为 44c5ecd64ac6a7cf494e0b23e800bf5717ad8a6fcba895bd7e097d3f7263f76e。需在消费仓独立审核更新三项。Android ARM64 同特性离线锁定 metadata 通过，共用前置校验且构建卷仅余 1.33 GiB，未做目标编译。未改源、锁或校验。
+
 ## 2027-01-02 08:41:35.871–08:43:14.068 UTC · A Windows 200f35d2 自动选路至 Y
 
 原隔离客户端 0a6c7a6d…c3bfb，3011000 → 301200 原配对，仅子进程 ACODE_PHYSICAL_UDP=auto、ACODE_ASAS_ROUTE_LOG=1。以下为相对启动时间。
