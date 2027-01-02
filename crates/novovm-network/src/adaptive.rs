@@ -49,15 +49,34 @@ pub enum NetworkKind {
     Cellular,
     Other,
     Unknown,
+    Ethernet,
+    Tunnel,
 }
 
 impl NetworkKind {
+    /// The retained mobile observer supplies Wi-Fi, cellular, Ethernet,
+    /// VPN and other in bits 0..4. A VPN can advertise its underlay too.
+    /// This affects path history only, never authorization or OS routing.
+    pub fn from_transport_mask(mask: u32) -> Self {
+        match mask {
+            0 => Self::Unknown,
+            m if m & !31 != 0 => Self::Unknown,
+            m if m & 8 != 0 => Self::Tunnel,
+            1 => Self::Wifi,
+            2 => Self::Cellular,
+            4 => Self::Ethernet,
+            _ => Self::Other,
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::Wifi => 0,
             Self::Cellular => 1,
             Self::Other => 2,
             Self::Unknown => 3,
+            Self::Ethernet => 4,
+            Self::Tunnel => 5,
         }
     }
 }
@@ -159,7 +178,7 @@ struct CandidateState {
 #[derive(Default)]
 pub struct History {
     context: Option<NetworkContext>,
-    quality: [[Quality; 3]; 4],
+    quality: [[Quality; 3]; 6],
     candidates: Vec<CandidateState>,
 }
 

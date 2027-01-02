@@ -6,6 +6,9 @@ use std::net::{SocketAddr, UdpSocket};
 mod cpu_clock;
 pub use cpu_clock::{read_process_cpu_time, ProcessCpuTime};
 
+#[cfg(windows)]
+pub mod windows_egress;
+
 mod egress;
 pub use egress::send_datagram_to;
 mod segmented;

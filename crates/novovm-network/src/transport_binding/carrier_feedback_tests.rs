@@ -103,7 +103,11 @@ fn udp_owner_initial_bound_fallback_keeps_other_udp_peer_clients_and_global_budg
     let mut admitted = [false; 2];
     let mut received = [false; 2];
     let mut done = 0;
+    // Each continuation part has a send deadline. Keep this clock
+    // monotonic across setup and delivery within the original UDP budget.
+    let mut now = now;
     for _ in 0..3000 {
+        now += Duration::from_micros(100);
         for (i, remote) in [&mut c, &mut d].into_iter().enumerate() {
             if !admitted[i] {
                 admitted[i] = remote.try_send(0, STREAM, &setup[i], now)?;
@@ -139,6 +143,7 @@ fn udp_owner_initial_bound_fallback_keeps_other_udp_peer_clients_and_global_budg
     let mut received = [false; 3];
     let mut completed = 0;
     for _ in 0..5000 {
+        now += Duration::from_micros(100);
         for (i, target) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
             let report = if i == 0 {
                 owned_poll(target, &a_socket, now)?
@@ -216,7 +221,8 @@ fn configured_carrier_rejects_wrong_identity_streams_and_returns_to_original_udp
     let mut received = [false; 2];
     let mut completed = [false; 2];
     let mut retired = false;
-    for _ in 0..3000 {
+    for step in 1..=3000 {
+        let now = now + Duration::from_micros(step * 100);
         for (i, target) in [&mut a, &mut b].into_iter().enumerate() {
             if matches!(target.peer_route(0)?, NativeRoute::Carrier(_)) {
                 target.request_udp_recovery_v1(0, NOW, now)?;
@@ -981,12 +987,15 @@ fn exercise_locator_replacement(renew_while_pending: bool) -> Result<()> {
     }
     a.request_udp_recovery_v1(0, NOW, now)?;
     b.request_udp_recovery_v1(0, NOW, now)?;
+    let mut now = now;
     if renew_while_pending {
         // Stop immediately after the offer has been verified, before the
         // responder receives any proof of the new secret. Never advance to
         // the two-second handshake deadline to free the slot for the test.
         let mut pending = false;
         for _ in 0..64 {
+            // At most 32 ms, well short of the two-second handshake expiry.
+            now += Duration::from_micros(500);
             if a_initiates {
                 let _ = owned_poll(&mut a, &a_socket, now)?;
                 let _ = owned_poll(&mut b, &b_socket, now)?;
