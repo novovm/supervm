@@ -1294,11 +1294,12 @@ async fn measure_binding(bind: SocketAddr) -> Option<MeasuredBinding> {
     Some((socket, addr, at, handoff))
 }
 
-// Per authenticated recovery loop. The first private exchange follows the
-// system route. Only a local opt-in can rotate later private UDP sockets;
-// TLS, discovery, explicit binds and application authorization stay unchanged.
+// Per authenticated recovery loop. Only a paired automatic route can try
+// another adapter. Do not change TLS, discovery, explicit binds or login.
 struct PrivateEgress {
     attempt: Option<usize>,
+    #[cfg(windows)]
+    destination: Option<SocketAddr>,
 }
 
 impl PrivateEgress {
@@ -1318,7 +1319,36 @@ impl PrivateEgress {
             opt_in && paired && bind.ip().is_unspecified() && bind.port() == 0 && direct.is_none();
         Self {
             attempt: adaptive.then_some(0),
+            #[cfg(windows)]
+            destination: None,
         }
+    }
+
+    #[cfg(windows)]
+    fn after_carrier(&mut self, peer: Option<SocketAddr>) {
+        use crate::asas_lan::{route_to, RouteKind};
+        if self.attempt != Some(0) {
+            return;
+        }
+        let Some(peer @ SocketAddr::V4(v4)) = peer.filter(|p| {
+            novovm_network::endpoint_observation::is_public_observed_endpoint_v2(*p)
+        }) else {
+            return;
+        };
+        self.destination = Some(peer);
+        // The system has already had the native dial opportunity. If it
+        // selected a TUN, give hardware the next NAT measurement, then
+        // alternate as usual. A route lookup alone never promotes a path.
+        let label = match route_to(*v4.ip()).1 {
+            RouteKind::Tunnel => {
+                self.unavailable();
+                "tunnel"
+            }
+            RouteKind::Hardware => "hardware",
+            RouteKind::Virtual => "virtual",
+            RouteKind::Unknown => "unknown",
+        };
+        eprintln!("ASAS probe system-route {label}");
     }
 
     fn unavailable(&mut self) {
@@ -1336,7 +1366,9 @@ impl PrivateEgress {
     fn bind(&self, addr: SocketAddr) -> std::io::Result<UdpSocket> {
         self.bind_with(addr, |turn| {
             #[cfg(windows)]
-            return bind_physical_ipv4_turn(None, turn, |ip| UdpSocket::bind((ip, 0)));
+            return bind_physical_ipv4_turn(self.destination, Some(turn), |ip| {
+                UdpSocket::bind((ip, 0))
+            });
             #[cfg(not(windows))]
             {
                 let _ = turn;
@@ -1391,20 +1423,40 @@ fn bind_physical_ipv4_for<T: std::os::windows::io::AsRawSocket>(
     destination: Option<SocketAddr>,
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    bind_physical_ipv4_turn(destination, 0, create)
+    bind_physical_ipv4_turn(destination, None, create)
+}
+
+// Group addresses by interface so secondary addresses cannot consume the
+// next adapter's turn. Keep every eligible source for local bind failures.
+#[cfg(any(windows, test))]
+fn order_egress(
+    candidates: &mut [(u32, u32, std::net::Ipv4Addr, u8)],
+    target: Option<std::net::Ipv4Addr>,
+    preferred: Option<u32>,
+    recovery: Option<usize>,
+) {
+    candidates.sort_unstable_by_key(|&(metric, index, ip, _)| {
+        let default_nic = Some(index) == preferred;
+        let defer = if recovery.is_some() { default_nic } else { Some(ip) != target };
+        (defer, !default_nic, metric, index, ip)
+    });
+    if let Some(turn) = recovery {
+        let starts: Vec<_> = (0..candidates.len())
+            .filter(|&i| i == 0 || candidates[i].1 != candidates[i - 1].1)
+            .collect();
+        if !starts.is_empty() {
+            candidates.rotate_left(starts[turn % starts.len()]);
+        }
+    }
 }
 
 #[cfg(windows)]
 fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
     destination: Option<SocketAddr>,
-    turn: usize,
+    recovery: Option<usize>,
     create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     use std::io;
-    use windows_sys::Win32::{
-        NetworkManagement::IpHelper::GetBestInterface,
-        Networking::WinSock::{setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF},
-    };
     let mut candidates = crate::asas_lan::interfaces()?;
     // Prefer the destination route only within the original eligible hardware
     // set. A virtual default route must not defeat physical-only mode.
@@ -1412,50 +1464,39 @@ fn bind_physical_ipv4_turn<T: std::os::windows::io::AsRawSocket>(
         SocketAddr::V4(v4) => Some(*v4.ip()),
         _ => None,
     });
-    let preferred = target.and_then(|ip| {
-        let mut index = 0;
-        // SAFETY: IP Helper receives network-order IPv4 and a live DWORD.
-        let status = unsafe { GetBestInterface(u32::from_ne_bytes(ip.octets()), &mut index) };
-        (status == 0).then_some(index)
-    });
-    candidates.sort_unstable_by_key(|&(metric, index, ip, _)| {
-        (
-            Some(ip) != target,
-            Some(index) != preferred,
-            metric,
-            index,
-            ip,
-        )
-    });
-    if !candidates.is_empty() {
-        let offset = turn % candidates.len();
-        candidates.rotate_left(offset);
-    }
+    let preferred = target.and_then(|ip| crate::asas_lan::route_to(ip).0);
+    order_egress(&mut candidates, target, preferred, recovery);
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for (_, index, ip, _) in candidates {
-        let socket = match create(ip) {
-            Ok(socket) => socket,
-            Err(e) => {
-                failure = e;
-                continue;
-            }
-        };
-        // SAFETY: live socket and a network-order DWORD valid throughout the call.
-        unsafe {
-            if setsockopt(
-                socket.as_raw_socket() as _,
-                IPPROTO_IP,
-                IP_UNICAST_IF,
-                index.to_be_bytes().as_ptr(),
-                4,
-            ) == 0
-            {
-                return Ok(socket);
-            }
-            failure = io::Error::from_raw_os_error(WSAGetLastError());
+        match create(ip).and_then(|socket| pin_interface(socket, index)) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => failure = e,
         }
     }
     Err(failure)
+}
+
+#[cfg(windows)]
+fn pin_interface<T: std::os::windows::io::AsRawSocket>(
+    socket: T,
+    index: u32,
+) -> std::io::Result<T> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF,
+    };
+    // SAFETY: live socket and a network-order DWORD valid throughout the call.
+    unsafe {
+        if setsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            index.to_be_bytes().as_ptr(),
+            4,
+        ) != 0 {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+    }
+    Ok(socket)
 }
 
 #[cfg(windows)]
@@ -3128,6 +3169,13 @@ impl<'a> ClientOwnerV1<'a> {
                     // Only reuse an authenticated receive path or this carrier's
                     // fresh offer. A LAN tuple is not a signed public locator.
                     let last_native = reuse.as_ref().and_then(|(old, _, _)| old.authenticated_udp_address());
+                    #[cfg(windows)]
+                    if egress.attempt.is_some() {
+                        let peer = route.address.or(last_native).or_else(|| {
+                            direct_hint_path(cfg, key.public_key()).as_deref().and_then(preferred_direct_hint)
+                        });
+                        egress.after_carrier(peer);
+                    }
                     let mut lan = local_recovery_target(
                         route.paired_lane && !route.published_native && route.paired_key.is_some(),
                         cfg.bind_address, cfg.server_address, offered_lan, last_native,
@@ -4443,6 +4491,50 @@ mod tests {
         }
         std::fs::remove_file(companion)?;
         Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn system_route_classification_is_limited_to_public_automatic_recovery() {
+        let any = SocketAddr::from(([0; 4], 0));
+        let local = SocketAddr::from(([192, 168, 7, 9], 4000));
+        let mut policy = PrivateEgress::new(true, true, any, None);
+        for peer in [None, Some(local), Some("[::1]:4000".parse().unwrap())] {
+            policy.after_carrier(peer);
+            assert!(policy.destination.is_none());
+            assert!(policy.physical_turn().is_none());
+        }
+        let public = SocketAddr::from(([8, 8, 8, 8], 4000));
+        // Route lookup only. No packet is sent.
+        for mut disabled in [
+            PrivateEgress::new(false, true, any, None),
+            PrivateEgress::new(true, false, any, None),
+            PrivateEgress::new(true, true, any, Some(public)),
+            PrivateEgress::new(true, true, local, None),
+        ] {
+            disabled.after_carrier(Some(public));
+            assert!(disabled.destination.is_none());
+            assert!(disabled.physical_turn().is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_egress_rotates_adapters_not_addresses_and_defers_system_nic() {
+        let a = std::net::Ipv4Addr::new(192, 168, 7, 8);
+        let b = std::net::Ipv4Addr::new(192, 168, 7, 9);
+        let c = std::net::Ipv4Addr::new(192, 168, 8, 8);
+        let mut nics = [(2, 4, c, 24), (1, 3, b, 24), (1, 3, a, 24)];
+        order_egress(&mut nics, None, Some(3), Some(0));
+        assert_eq!(nics[0].1, 4);
+        order_egress(&mut nics, None, Some(3), Some(1));
+        assert_eq!(nics[0].1, 3);
+        for (turn, index) in [(0, 3), (1, 4), (2, 3)] {
+            order_egress(&mut nics, None, Some(7), Some(turn));
+            assert_eq!(nics[0].1, index);
+        }
+        order_egress(&mut nics, Some(b), Some(4), None);
+        assert_eq!(nics[0].2, b);
+        order_egress(&mut [], None, None, Some(usize::MAX));
     }
 
     #[test]
