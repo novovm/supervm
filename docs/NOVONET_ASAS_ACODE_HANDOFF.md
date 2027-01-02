@@ -1,5 +1,14 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 08:41:35.871–08:43:14.068 UTC · A Windows 200f35d2 自动选路至 Y
+
+原隔离客户端 0a6c7a6d…c3bfb，3011000 → 301200 原配对，仅子进程 ACODE_PHYSICAL_UDP=auto、ACODE_ASAS_ROUTE_LOG=1。以下为相对启动时间。
+
+- 3.083 s 已验记录并建流，5.086 s carrier-auth，7.246 s relay 首次 capabilities 成功。同 PID 抽样见已建立 TCP 443 一条。
+- 12.732 s udp-challenge，14.697 s udp-handshake（route-ms 分别 352、2317）。36 条 UDP 报告累计握手发送 27、收包 15、挑战标志 1，拒绝及收发错误 0。16.128 s promoted native-udp，距首响应 8.882 s。
+- 首末响应间隔 90.404 s，10/10 返回模型列表且服务和设备标识一致。提升后九次响应耗时依次为 636、384、384、557、495、396、3359、372、392 ms。未主动断流，未验证断线接管。退出码 0，原六份会话 ID、消息和回执合计摘要及原连接配置摘要未变。无模型请求或系统改动。
+- 本地脱敏时间线 SHA256 AD26BA15A55F73FAAD35F30A17321EA9308BD5610DB3BE410595A06461137279。
+
 ## 2027-01-02 08:36 UTC · A 200f35d2 Linux 超时回归、Android ARM64 AAR 和 Windows 至 Y
 
 提交 200f35d2410260f5c6c26f6f0ab6c14e9dd22940，tree b8a10a0b839df3d8715fb4060133b07a1a7bf508，Rust 1.100.1，Release locked offline。根锁与 sdk/mobile 锁和 127567d7 一致，SHA256 分别为 0f29aec3a6aefefbc9e93187f55dc21b1533ba5afe87eb10948db006bd8d6bdd、17a43ad311d379c1366e7b509b74a54f2492c455f36325678bbce285cf713a61。
