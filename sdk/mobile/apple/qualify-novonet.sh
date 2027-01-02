@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from any SUPERVM clone. Never switch the operator's worktree or push.
 set -euo pipefail
-base=127567d7263ef15563968c5571b307ef68efab56
+base=200f35d2410260f5c6c26f6f0ab6c14e9dd22940
 [[ "$(uname -s)" == Darwin ]] || { echo 'macOS with Xcode required' >&2; exit 1; }
 git cat-file -e "$base^{commit}"
 git merge-base --is-ancestor "$base" origin/main
@@ -15,7 +15,7 @@ udid="$(xcrun simctl list devices booted -j | python3 -c 'import json,sys
 devices = json.load(sys.stdin)["devices"]
 print(next((d["udid"] for k, ds in devices.items() if ".iOS-" in k for d in ds if d["state"] == "Booted"), ""))')"
 [[ -n "$udid" ]] || { echo 'Start one iPhone simulator in Xcode first.' >&2; exit 1; }
-out="$(mktemp -d "$HOME/novonet-127567d7.XXXXXX")"
+out="$(mktemp -d "$HOME/novonet-200f35d2.XXXXXX")"
 echo "Output $out"
 mkdir "$out/source" "$out/sdk"
 git archive "$base" | tar -xf - -C "$out/source"
