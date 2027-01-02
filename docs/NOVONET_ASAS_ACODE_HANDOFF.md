@@ -1,5 +1,13 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 UTC · A Windows NOVOCHAT 6be14752 消费端复验
+
+独立检出 origin/main 6be1475257574ef577a32ff0e7a9bffa0517e698，与 a1ef9e53 的 Cargo.toml 和 Cargo.lock 无差异，SUPERVM 仍锁 200f35d2。Rust 1.100.1，原离线缓存，dev debug=0、incremental=0。两项 build.rs 均实际运行并通过，原摘要阻塞解除。
+
+- cargo check --locked -p novochat-core --lib --features uca-application 通过，退出 0，40.56 s，核心库 12 条警告。
+- 补查 cargo check --locked -p novochat-novovm-interop --lib 默认特性，退出 101。首错 E0433，novovm-network/src/endpoint_delivery.rs:4:5 引用 futures_util::future::BoxFuture。该次 rustc 命令没有 iroh-transport 或 --extern futures_util，novovm-network/Cargo.toml 将 futures-util 声明为可选并由 iroh-transport 引入。互操作库默认构建仍未通过。
+- 结束构建卷剩余约 1.10 GiB。工作树干净，未改源码、锁或校验，未操作设备和服务。
+
 ## 2027-01-02 UTC · A NOVOCHAT a1ef9e53 消费者校验阻塞
 
 A 独立检出 origin/main a1ef9e5374a4bd7ddab657320956f402d63ed0d7，Cargo 1.100.1。首次缓存展开路径过长，进程经临时短路径复用原缓存后 cargo metadata --locked 通过，SUPERVM 锁至 200f35d2410260f5c6c26f6f0ab6c14e9dd22940。Windows cargo check --locked -p novochat-core --lib --features uca-application 退出 101，首错 NOVOCHAT official input digest changed: Cargo.toml。
