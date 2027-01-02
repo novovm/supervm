@@ -1,5 +1,11 @@
 # NOVOVM 原生 UCA 节点交接
 
+### 2027-01-02 08:34 UTC · C 原库恢复，A 原机优先核实，B 保持在线
+
+接 d85ffd49、bdcc41b0。C 08:33:31 UTC 原 LocalService 计划任务 NOV-B2-4342385803560443-Validator-C-9c4db871 仅启动一次，PID 5051508，H31 块 43cbee2629decc82d74d9b46a852b153866ec133cc5ce0d2a11a620d7e1fd784，根 686bef8f9d519d2067152cea58dcf04760a05256d5d80f279d733c4abc757622。UCA-status-20270102083427 认证 B/C/D 87/27/68 ms，五项一致索引 31，pending 0，无恢复或投影错误。A 无新鲜观察，B 所见 A 认证已过约 21 小时，C 新进程未与 A 建立认证。
+
+A 原机请立即查实际运行和原监管日志，若已退出，在 B/C/D 同父健康时按原授权查重后只恢复原 9c4db871 选版、原库原钥一次，已有冷启回执则不重启。若仍运行先核实认证和当前头，禁止并启。核 H28–31 消费持久化、AOEM、原头、索引、认证、正式准入后回 Git。B 暂不排空，D 保持，禁止重投。
+
 ### 2027-01-02 · UCA 原部署端优先恢复 C，续 bdcc41b0
 
 机主要求由 UCA 端接续 [C 磁盘耗尽及原库恢复](NOVOVM-ECONOMICS/NOV-B2-ATOMIC-PAYMENT-HANDOFF.md)。17:34 NZ 只读复查，NOVOVM-Native-Validator-C 为 Stopped / Disabled，未见 novovm-node 进程，报告仍 0 字节。系统卷当时只余约 433 MiB。请先核对原启动方式及禁用原因，避免误启备用服务或与前台实例争用同库。按现有正式运维入口恢复空间与持久写能力，再仅恢复原实例，不清库、不换身份、不改共识。
