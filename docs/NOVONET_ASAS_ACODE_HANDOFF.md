@@ -1,5 +1,16 @@
 # NOVONET 双端寻址和中继共享交接
 
+## 2027-01-02 08:23 UTC · A Windows 127567d7 原生客户端至 Y 实测
+
+独立干净 127567d7263ef15563968c5571b307ef68efab56，Rust 1.100.1 Windows x64 MSVC，cargo build --offline --locked --release -p novovm-relay --features virtual-nic,tls-transport --bin novovm-asas-client，159 秒。EXE SHA256 4b09cfeb004ff3056ed9b1ff229043c9bce658f46435e922b48264ccf5b11303。A 未找到 AOEM-CODE 官方打包脚本，可访问的 AOEM-Core/ACODE 为仅发布仓。以下为独立原生 CLI 验收，未生成或改写升级清单，未验收新版 Acode 桌面整包。
+
+A 3011000 → Y 301200，原已配对配置和原发现摘要，未指定地址。按发起进程到首个有效 capabilities 响应计时，以下为 A 端 UTC。
+
+- PID 19944，08:23:14.799 收到能力，7935 ms。carrier-stream / auth / login 累计 2902 / 4967 / 7464 ms。4 次只读成功，29.415 退出 0。
+- 原进程正常退出后 PID 3948，08:23:41.601 收到能力，8352 ms。累计 3690 / 6364 / 8188 ms。4 次只读成功，56.509 退出 0。
+- 两轮均选 relay，同 PID 已见 TCP 443，未见 UDP 提升或自然断流，不能确认自动恢复。六份会话、消息、回执摘要一致。未触发模型任务、切网、注册、授权或修改规则。Y 在线，未改测 C。
+- Android SDK 35、36 和 Build Tools 36.0.0 在机；NDK r28c + aarch64-linux-android 最小 Rust cdylib 已实际链接，ELF 机器类型 AArch64。未做 Android 全量构建。
+
 ## 2027-01-02 UTC · A Linux 127567d7 Release 构建及定向回归
 
 Ubuntu 24.04 WSL，Rust 1.100.1，x86_64-unknown-linux-gnu。独立 Git 快照 127567d7263ef15563968c5571b307ef68efab56，tree f5045e686e91d1b923be2782666a89bfa3c5ceca，包含 fa822125 与 133c5028。均 --release --locked --offline，产物仅存 A 本地。SHA256 如下。
