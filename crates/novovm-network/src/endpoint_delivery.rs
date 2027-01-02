@@ -1,10 +1,11 @@
 //! Optional live-device delivery on the existing authenticated native session.
 //! No custody database or storage receipt: the application owns E2EE and ACKs.
 use anyhow::{ensure, Result};
-use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -40,11 +41,11 @@ pub enum EndpointDeliveryResultV1 {
     Unavailable,
     Rejected,
 }
-pub type EndpointDeliveryHandlerV1 = Arc<
-    dyn Fn(EndpointDeliveryRequestV1) -> BoxFuture<'static, Result<EndpointDeliveryResultV1>>
-        + Send
-        + Sync,
->;
+// Native delivery is available even when the optional Iroh carrier is absent.
+type DeliveryFuture =
+    Pin<Box<dyn Future<Output = Result<EndpointDeliveryResultV1>> + Send + 'static>>;
+pub type EndpointDeliveryHandlerV1 =
+    Arc<dyn Fn(EndpointDeliveryRequestV1) -> DeliveryFuture + Send + Sync>;
 
 struct Route {
     generation: u64,
