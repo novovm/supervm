@@ -2,10 +2,21 @@
 
 统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`，NOVOCHAT `2238ef71bc8987983b09b9c6b3ed266b8ad15b91`，AOEM-CODE `92769e661cac9f5d7df2d7c4ae19cb89ecbda041`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
 
+## 2027-01-02 UTC · 6881111c 的 Windows 和 Android 实测
+
+- C 在 6881111c 上用 AOEM-CODE 92769e66 构建 Windows x64 Release 客户端，耗时 152 秒。程序 SHA256 b482ac5951aec872b149ca6f56ed5540c7793d1a3d2b58d6b2c41caca06ffc53，清单 17f9222d646759fcce0da43f86ec00cbaab1612531071019c41345a79561c32b。核对 30 项源码输入和 37 项历史摘要，原桌面升级与文件校验均通过。验件回执 51bbedcdf980d882330ba98fae87736f06bce36491089b1c131b78fb79e2f7a8。只构建了原生客户端，未制作或发布新整包。
+- 09:19:33 C 用上述客户端和既有验收配置副本，通过 DesktopWorkbench 自动连接 Y。7 次 UDP 观测均未见挑战。目录 2 两次打开，记录 3 次 missing，目录 1、2 均有超时。25.437 秒结束时仍未认证。维护通道显示 Y 最后在线 08:40 UTC，无法据此区分目标停机、网络丢包或地址未续登。未发送业务请求，启动前后原会话、配置及副本摘要一致。原始日志 SHA256 fbef819a6bf6d618e3b77502aab5715bd83631c5a50b2d85c759d7bd821270bf，文件比对回执 357ad5c40f0ea65ec5152e0b3e729361f86bb6d91df9623b673fd567f8b07946。
+- C 在 3a439a18 的 Windows x64 缓存锁定构建共享 SDK，相关生产源码与 6881111c 一致，差异仅端点测试和 Apple 验收脚本。dev 版 libnovovm_novonet.rlib SHA256 5b78d51afb17f2d891dabd3fd7e060b53fb9e8640553f207b0098ebd009503d3。桥接与失效状态回归 1/1 通过。
+- A 以原 Windows NDK 增量构建 6881111c 的 Android ARM64 Release AAR，SHA256 f11094d8ade5ff16220a2ae2ee52a61eec041d27d8cc43e55e0716e5fa0174bc。09:26:53 C 独立核验并在 Android 15 API 35 真机执行 ART，包内动态库 SHA256 1723821b8f97353adff6ea8e0946c8b65fd87e57a1ebb21e0c841d4dd3212d3a。网络类型、重试、心跳时效断言通过，临时文件清理成功。回执 SHA256 b448ba38c548706ce75919e0cc5a9f37f686069267a1110abff273ec9ae05208。
+- NOVOCHAT bd47f68eadce52e64fec02d1e380791388bbfbd8 为文档更新，记录手机已装 206。对应 4256681 的构建回执仍指向 SUPERVM 46aa3ac6。上面的 JNI 检查没有升级应用，未验证新版应用跨网通信。
+
+- C 同缓存对 novovm-node --lib --features iroh-transport 执行锁定离线检查，51.02 秒通过，库有 37 条警告。未切换节点或运行控制台。
+- A 在 Windows 上复验 NOVOCHAT 2238ef71，原 build.rs 与锁检查均保留。默认 novochat-novovm-interop --lib 9.04 秒通过，原 E0433 未再出现。novochat-core --lib --features uca-application 39.03 秒通过，12 条警告。仍需完整应用验收。
+
 ## 2027-01-02 UTC · 当前候选
 
 - NOVOCHAT 6be1475 的两处构建输入校验及 Windows 核心库检查已通过。默认互操作库因原生投递回调直接引用 Iroh 可选依赖而失败。SUPERVM 6881111c 用等价的标准库异步类型替换该引用，保持回调签名及授权检查。C 用原依赖分别验证无该引用的模块和新旧类型双向赋值。8cc776d3 只调整测试，原生授权、撤销和容量 3/3 在 C 独立模块实跑通过，RPC 两项保留在提供该入口的 Iroh 特性下。完整库验收另见 [A 平台回执](NOVONET_ASAS_ACODE_HANDOFF.md)。
-- NOVOCHAT 2238ef7 同步到 6881111c。工作区 Cargo.toml 和 Cargo.lock 的 LF 摘要依次为 635bb4a0ee7e4a6d36f5f627fd191b1bd01ee370d0eea617ddab12f4105010f4、e91bceee17f1c4ac3121f6f5d6d92d1bf5e26a7e5e946f68225f99c498c8821b。C 完成不展开依赖的锁定元数据检查和 iOS 交接脚本回归。需复核整库、默认互操作库、同签名移动应用及真机 Direct/Relay。
+- NOVOCHAT 2238ef7 同步到 6881111c。工作区 Cargo.toml 和 Cargo.lock 的 LF 摘要依次为 635bb4a0ee7e4a6d36f5f627fd191b1bd01ee370d0eea617ddab12f4105010f4、e91bceee17f1c4ac3121f6f5d6d92d1bf5e26a7e5e946f68225f99c498c8821b。C 完成不展开依赖的锁定元数据检查和 iOS 交接脚本回归。A 的互操作库与核心库检查见上。需复核同签名移动应用及真机 Direct/Relay。
 - AOEM-CODE 92769e66 的构建脚本以锁定模式读取元数据。C 确认 30 个输入与 6881111c 对应，原 27 个输入与 200f35d2 客户端记录相同，新增 Cargo.lock、网络库清单和 endpoint_delivery.rs。Acode 本地连接、登录、会话与换路回归 93/93 通过。未据此认定已重新构建 Windows 整包。
 - C 到 Y 的验收配置只有一个中继。下一轮应分别核实运行中直连中断后的 443 接管、已认证 UDP 恢复、另一个已批准的中继接管和会话连续性。两条发现目录记录不能充当两个中继。不得沿用已执行完的历史单流中断授权。
 
