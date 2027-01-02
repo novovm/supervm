@@ -1,5 +1,14 @@
 # NOVONET 出口选择与回切验收
 
+统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`，NOVOCHAT `2238ef71bc8987983b09b9c6b3ed266b8ad15b91`，AOEM-CODE `92769e661cac9f5d7df2d7c4ae19cb89ecbda041`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
+
+## 2027-01-02 UTC · 当前候选
+
+- NOVOCHAT 6be1475 的两处构建输入校验及 Windows 核心库检查已通过。默认互操作库因原生投递回调直接引用 Iroh 可选依赖而失败。SUPERVM 6881111c 用等价的标准库异步类型替换该引用，保持回调签名及授权检查。C 用原依赖分别验证无该引用的模块和新旧类型双向赋值。8cc776d3 只调整测试，原生授权、撤销和容量 3/3 在 C 独立模块实跑通过，RPC 两项保留在提供该入口的 Iroh 特性下。完整库验收另见 [A 平台回执](NOVONET_ASAS_ACODE_HANDOFF.md)。
+- NOVOCHAT 2238ef7 同步到 6881111c。工作区 Cargo.toml 和 Cargo.lock 的 LF 摘要依次为 635bb4a0ee7e4a6d36f5f627fd191b1bd01ee370d0eea617ddab12f4105010f4、e91bceee17f1c4ac3121f6f5d6d92d1bf5e26a7e5e946f68225f99c498c8821b。C 完成不展开依赖的锁定元数据检查和 iOS 交接脚本回归。需复核整库、默认互操作库、同签名移动应用及真机 Direct/Relay。
+- AOEM-CODE 92769e66 的构建脚本以锁定模式读取元数据。C 确认 30 个输入与 6881111c 对应，原 27 个输入与 200f35d2 客户端记录相同，新增 Cargo.lock、网络库清单和 endpoint_delivery.rs。Acode 本地连接、登录、会话与换路回归 93/93 通过。未据此认定已重新构建 Windows 整包。
+- C 到 Y 的验收配置只有一个中继。下一轮应分别核实运行中直连中断后的 443 接管、已认证 UDP 恢复、另一个已批准的中继接管和会话连续性。两条发现目录记录不能充当两个中继。不得沿用已执行完的历史单流中断授权。
+
 ## 2027-01-02 UTC · A Linux 8cc776d3 端点投递回归与 6881111c 发行构建
 
 Ubuntu 24.04 WSL x86_64，Rust 1.100.1，离线锁定。临时目录和 Cargo metadata 实际 target_directory 均在 tmpfs。Git 归档采用 Windows CRLF，按 LF 核对根锁 0f29aec3…、移动锁 17a43ad3… 跟前版一致。
@@ -7,8 +16,6 @@ Ubuntu 24.04 WSL x86_64，Rust 1.100.1，离线锁定。临时目录和 Cargo me
 - 测试提交 8cc776d37785f5367c940b71db2c4af8df3cbb53，novovm-network --lib endpoint_delivery 默认特性 3/3，显式 iroh-transport 5/5。默认组重复执行一次，未重复计数。新增原生撤销后其他授权仍可用的用例两组均命中。
 - 发行提交 6881111c705f9fb59db8d798e7a4b442de62ed85，tree 48c6a324a01049431fa00e3618fb579f7b183b58。Release novovm-asas-client（iroh-transport，ELF x86-64）68 s，SHA256 ddf7ccb522f4b840dd878f4aa79763dfc64f2e1f1551977306c58aa9639062fa。sdk/mobile 默认 libnovovm_novonet.rlib 37.93 s，SHA256 db6d4eaac0da4c63962fe3a51c901265b2f0de500e6edee053ac9c4b14cd4323。仅内存盘验证，未持久交付二进制。
 - WSL 未找到 NOVOCHAT Linux 仓和 SUPERVM Cargo Git 检出，未执行 2238ef71 的 interop 检查。未登录或操作网络、设备，仅交摘要。
-
-统一源码为 SUPERVM `6881111c705f9fb59db8d798e7a4b442de62ed85`。实际运行和构建必须注明各自的提交及平台，不能把旧版真机回执并入本轮。只提交脱敏摘要和制品哈希，原始日志及二进制留在构建机。全程使用原配对和会话，禁止更换身份、重放应用请求或改动系统网络安全策略。
 
 ## E 机 macOS
 
