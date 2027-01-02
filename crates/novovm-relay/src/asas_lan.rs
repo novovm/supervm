@@ -105,6 +105,17 @@ pub(crate) fn on_link(addr: SocketAddr) -> bool {
     interfaces().is_ok_and(|local| matches_link(ip, index, &local))
 }
 
+// Used only for a previous authenticated UDP path. An address received from
+// the carrier must still pass on_link(), which excludes this host itself.
+pub(crate) fn owns_private_address(addr: SocketAddr) -> bool {
+    let IpAddr::V4(ip) = addr.ip() else {
+        return false;
+    };
+    addr.port() >= 1024 && interfaces().is_ok_and(|local| {
+        local.iter().any(|&(_, _, host, prefix)| host == ip && subnet(ip, prefix).is_some())
+    })
+}
+
 #[cfg(windows)]
 fn preferred_interface(ip: Ipv4Addr) -> Option<u32> {
     route_to(ip).0

@@ -1217,6 +1217,20 @@ fn bind_lan_udp(peer: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::bind(SocketAddr::from(([0; 4], 0)))
 }
 
+// Retry only the transport we actually authenticated before the interruption.
+// A manual address on this machine is eligible only on that exact match.
+fn previous_lan_target(
+    bind: SocketAddr,
+    manual: Option<SocketAddr>,
+    previous: Option<SocketAddr>,
+    on_link: impl Fn(SocketAddr) -> bool,
+    owned: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    local_recovery_target(true, bind, manual, None, previous, |peer| {
+        on_link(peer) || (manual == Some(peer) && owned(peer))
+    })
+}
+
 // A reverse IPv4 probe can race a known-working dial tuple. Keep that
 // tuple as a single independent alternative, not as a new observation.
 fn displaced_dial_hint(
@@ -3056,6 +3070,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut alternate = route.alternate_address.take().filter(|_| !returning);
                     let mut private_retry = false;
                     let mut private_hint = None;
+                    let mut recheck_lan = false;
                     // A retired peer may continue sending ciphertext. Reserve
                     // its tuple through STUN and the authenticated exchange.
                     if let Some((mut old, usable, worker)) = reuse {
@@ -3228,6 +3243,25 @@ impl<'a> ClientOwnerV1<'a> {
                                     break;
                                 }
                                 immediate = true;
+                                // A NAT observation can stay silent even after the LAN
+                                // recovers. Alternate on the existing paired repair pulses,
+                                // never on a timer or after an authentication rejection.
+                                if std::mem::take(&mut recheck_lan)
+                                    && !route.published_native && route.paired_key.is_some()
+                                {
+                                    if let Some(peer) = previous_lan_target(
+                                        cfg.bind_address, cfg.server_address, last_native,
+                                        crate::asas_lan::on_link, crate::asas_lan::owns_private_address,
+                                    ) {
+                                        if let Ok(socket) = bind_lan_udp(peer) {
+                                            flight.ipv4 = Some(socket);
+                                            flight.handoff = None;
+                                            route.address = Some(peer);
+                                            eprintln!("ASAS on-link probe started");
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if let Some((next, at)) = paired::renew_private(
                                     &mut flight,
                                     cfg.bind_address,
@@ -3246,6 +3280,7 @@ impl<'a> ClientOwnerV1<'a> {
                                     // No usable private tuple. Leave the authenticated
                                     // carrier in charge and wait for the next repair pulse.
                                     egress.unavailable();
+                                    recheck_lan = last_native.is_some();
                                 }
                                 continue;
                             }
@@ -3364,6 +3399,7 @@ impl<'a> ClientOwnerV1<'a> {
                                     && private_hint.is_some_and(|(peer, _, _)| peer == addr)
                                 {
                                     egress.unavailable();
+                                    recheck_lan = last_native.is_some();
                                 }
                                 if std::mem::take(&mut private_retry) && flight.can_rebind() {
                                     // Both eligible failures end the previous flight.
@@ -3452,6 +3488,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 continue;
                             }
                             Ok(mut direct) => {
+                                recheck_lan = false;
                                 repair.authenticated();
                                 if !route.current()? {
                                     continue;
@@ -4623,6 +4660,23 @@ mod tests {
         assert_eq!(pick(false,auto,None,Some(moved),Some(last)),None);
         assert_eq!(pick(true,last,None,Some(moved),Some(last)),None);
         assert_eq!(local_recovery_target(true,auto,None,None,Some(last), |_| false),None);
+    }
+
+    #[test]
+    fn paired_return_rechecks_only_the_previously_authenticated_lan_tuple() {
+        let auto = SocketAddr::from(([0; 4], 0));
+        let old = SocketAddr::from(([192, 168, 8, 7], 5000));
+        let moved = SocketAddr::from(([192, 168, 8, 7], 5001));
+        let pick = |bind, manual, last, link, own| {
+            previous_lan_target(bind, manual, last, |_| link, |_| own)
+        };
+        assert_eq!(pick(auto, None, Some(old), true, false), Some(old));
+        assert_eq!(pick(auto, None, Some(old), false, true), None);
+        assert_eq!(pick(auto, Some(old), None, true, true), None);
+        assert_eq!(pick(auto, Some(old), Some(old), false, true), Some(old));
+        assert_eq!(pick(auto, Some(moved), Some(old), true, true), None);
+        assert_eq!(pick(auto, Some(old), Some(old), false, false), None);
+        assert_eq!(pick(moved, Some(old), Some(old), true, true), None);
     }
 
     #[test]
